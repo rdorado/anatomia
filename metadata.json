@@ -1,0 +1,6 @@
+{
+  "name": "Remix Anatomia",
+  "description": "Interactive 3D parametric face and bust mesh generator with anatomical sculpting controls and Wavefront OBJ export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}

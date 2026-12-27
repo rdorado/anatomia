@@ -1,0 +1,2 @@
+# Anatomia Python Backend
+# Uses only the Python 3.10+ standard library — no external packages required.

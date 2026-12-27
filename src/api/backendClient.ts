@@ -1,0 +1,355 @@
+import * as THREE from 'three';
+import type {
+  BodyParams,
+  CharacterParams,
+  CharacterPreset,
+  FaceParams,
+  MeshResolution,
+} from '../types/faceParams';
+
+let cachedBaseUrl: string | null = null;
+let resolvingBaseUrl: Promise<string> | null = null;
+
+export async function getBackendBaseUrl(): Promise<string> {
+  if (cachedBaseUrl !== null) return cachedBaseUrl;
+  if (resolvingBaseUrl) return resolvingBaseUrl;
+
+  resolvingBaseUrl = (async () => {
+    if (typeof window !== 'undefined' && window.electronAPI?.getBackendUrl) {
+      const url = await window.electronAPI.getBackendUrl();
+      if (url) {
+        cachedBaseUrl = url.replace(/\/+$/, '');
+        return cachedBaseUrl;
+      }
+    }
+    cachedBaseUrl = '';
+    return '';
+  })();
+
+  return resolvingBaseUrl;
+}
+
+async function apiRequest<T>(
+  path: string,
+  options: RequestInit = {}
+): Promise<T> {
+  const baseUrl = await getBackendBaseUrl();
+  const res = await fetch(`${baseUrl}${path}`, {
+    ...options,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(options.headers || {}),
+    },
+  });
+
+  if (!res.ok) {
+    let message = `Backend request failed (${res.status})`;
+    try {
+      const data = await res.json();
+      if (data && typeof data.error === 'string') {
+        message = data.error;
+      }
+    } catch {
+      // ignore non-json error body
+    }
+    throw new Error(message);
+  }
+
+  return (await res.json()) as T;
+}
+
+interface RawMeshPayload {
+  vertexCount: number;
+  triangleCount: number;
+  positions: string;
+  uvs: string;
+  indices: string;
+  normals?: string;
+  colors?: string;
+  bboxMin: [number, number, number];
+  bboxMax: [number, number, number];
+}
+
+interface RawEyeTransform {
+  position: [number, number, number];
+  radius: number;
+}
+
+interface GenerateMeshResponse {
+  resolution: MeshResolution;
+  includeBody: boolean;
+  vertexCount: number;
+  triangleCount: number;
+  groundY: number;
+  generationMs: number;
+  head: {
+    bust: RawMeshPayload;
+    leftEar: RawMeshPayload;
+    rightEar: RawMeshPayload;
+    leftBrow: RawMeshPayload;
+    rightBrow: RawMeshPayload;
+    leftLash: RawMeshPayload;
+    rightLash: RawMeshPayload;
+    leftEye: RawEyeTransform;
+    rightEye: RawEyeTransform;
+    bustBottomY: number;
+  };
+  body?: {
+    torso: RawMeshPayload;
+    leftArm: RawMeshPayload;
+    rightArm: RawMeshPayload;
+    leftLeg: RawMeshPayload;
+    rightLeg: RawMeshPayload;
+    soleY: number;
+    topY: number;
+  };
+}
+
+export interface DecodedCharacterMesh {
+  vertexCount: number;
+  triangleCount: number;
+  groundY: number;
+  generationMs: number;
+  head: {
+    bust: THREE.BufferGeometry;
+    leftEar: THREE.BufferGeometry;
+    rightEar: THREE.BufferGeometry;
+    leftBrow: THREE.BufferGeometry;
+    rightBrow: THREE.BufferGeometry;
+    leftLash: THREE.BufferGeometry;
+    rightLash: THREE.BufferGeometry;
+    leftEye: { position: THREE.Vector3; radius: number };
+    rightEye: { position: THREE.Vector3; radius: number };
+    bustBottomY: number;
+  };
+  body?: {
+    torso: THREE.BufferGeometry;
+    leftArm: THREE.BufferGeometry;
+    rightArm: THREE.BufferGeometry;
+    leftLeg: THREE.BufferGeometry;
+    rightLeg: THREE.BufferGeometry;
+    soleY: number;
+    topY: number;
+  };
+}
+
+function decodeBase64ToBytes(b64: string): Uint8Array {
+  const binary = atob(b64);
+  const len = binary.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function decodeFloat32(b64: string): Float32Array {
+  const bytes = decodeBase64ToBytes(b64);
+  return new Float32Array(bytes.buffer, bytes.byteOffset, Math.floor(bytes.byteLength / 4));
+}
+
+function decodeUint32(b64: string): Uint32Array {
+  const bytes = decodeBase64ToBytes(b64);
+  return new Uint32Array(bytes.buffer, bytes.byteOffset, Math.floor(bytes.byteLength / 4));
+}
+
+function buildBufferGeometry(raw: RawMeshPayload): THREE.BufferGeometry {
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(decodeFloat32(raw.positions), 3));
+  geo.setAttribute('uv', new THREE.BufferAttribute(decodeFloat32(raw.uvs), 2));
+  if (raw.normals) {
+    geo.setAttribute('normal', new THREE.BufferAttribute(decodeFloat32(raw.normals), 3));
+  }
+  if (raw.colors) {
+    geo.setAttribute('color', new THREE.BufferAttribute(decodeFloat32(raw.colors), 3));
+  }
+  geo.setIndex(new THREE.BufferAttribute(decodeUint32(raw.indices), 1));
+  if (!raw.normals) {
+    geo.computeVertexNormals();
+  }
+  geo.boundingBox = new THREE.Box3(
+    new THREE.Vector3(...raw.bboxMin),
+    new THREE.Vector3(...raw.bboxMax)
+  );
+  geo.computeBoundingSphere();
+  return geo;
+}
+
+export async function generateCharacterMesh(
+  params: {
+    face: FaceParams;
+    body: BodyParams;
+    resolution: MeshResolution;
+    includeBody: boolean;
+    lipColor: string;
+    lipIntensity: number;
+    skinTone: string;
+  },
+  signal?: AbortSignal
+): Promise<DecodedCharacterMesh> {
+  const data = await apiRequest<GenerateMeshResponse>('/api/mesh/generate', {
+    method: 'POST',
+    body: JSON.stringify(params),
+    signal,
+  });
+
+  return {
+    vertexCount: data.vertexCount,
+    triangleCount: data.triangleCount,
+    groundY: data.groundY,
+    generationMs: data.generationMs,
+    head: {
+      bust: buildBufferGeometry(data.head.bust),
+      leftEar: buildBufferGeometry(data.head.leftEar),
+      rightEar: buildBufferGeometry(data.head.rightEar),
+      leftBrow: buildBufferGeometry(data.head.leftBrow),
+      rightBrow: buildBufferGeometry(data.head.rightBrow),
+      leftLash: buildBufferGeometry(data.head.leftLash),
+      rightLash: buildBufferGeometry(data.head.rightLash),
+      leftEye: {
+        position: new THREE.Vector3(...data.head.leftEye.position),
+        radius: data.head.leftEye.radius,
+      },
+      rightEye: {
+        position: new THREE.Vector3(...data.head.rightEye.position),
+        radius: data.head.rightEye.radius,
+      },
+      bustBottomY: data.head.bustBottomY,
+    },
+    body: data.body
+      ? {
+          torso: buildBufferGeometry(data.body.torso),
+          leftArm: buildBufferGeometry(data.body.leftArm),
+          rightArm: buildBufferGeometry(data.body.rightArm),
+          leftLeg: buildBufferGeometry(data.body.leftLeg),
+          rightLeg: buildBufferGeometry(data.body.rightLeg),
+          soleY: data.body.soleY,
+          topY: data.body.topY,
+        }
+      : undefined,
+  };
+}
+
+export async function randomizeOnBackend(
+  currentGender?: number
+): Promise<CharacterParams> {
+  return apiRequest<CharacterParams>('/api/randomize', {
+    method: 'POST',
+    body: JSON.stringify(
+      currentGender !== undefined ? { currentGender } : {}
+    ),
+  });
+}
+
+export async function fetchCustomPresets(): Promise<CharacterPreset[]> {
+  const res = await apiRequest<{ presets: CharacterPreset[] }>('/api/presets', {
+    method: 'GET',
+  });
+  return Array.isArray(res.presets) ? res.presets : [];
+}
+
+export async function createCustomPreset(
+  name: string,
+  face: FaceParams,
+  body: BodyParams
+): Promise<CharacterPreset> {
+  const res = await apiRequest<{ preset: CharacterPreset }>('/api/presets', {
+    method: 'POST',
+    body: JSON.stringify({ name, face, body }),
+  });
+  return res.preset;
+}
+
+export async function removeCustomPreset(id: string): Promise<void> {
+  await apiRequest<{ deleted: boolean }>(`/api/presets/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+}
+
+export interface ExportStats {
+  vertices: number;
+  triangles: number;
+  approxMB: number;
+}
+
+export async function estimateExportOnBackend(
+  params: {
+    resolution: MeshResolution;
+    includeBody: boolean;
+    includeEars: boolean;
+    includeEyes: boolean;
+    includeBrows: boolean;
+    includeLashes: boolean;
+  },
+  signal?: AbortSignal
+): Promise<ExportStats> {
+  return apiRequest<ExportStats>('/api/mesh/stats', {
+    method: 'POST',
+    body: JSON.stringify(params),
+    signal,
+  });
+}
+
+export interface ObjExportResponse {
+  filename: string;
+  mtlFilename: string | null;
+  objContent: string;
+  mtlContent: string | null;
+  vertexCount: number;
+  triangleCount: number;
+  byteSize: number;
+}
+
+export async function exportObjOnBackend(params: {
+  face: FaceParams;
+  body: BodyParams;
+  resolution: MeshResolution;
+  includeBody: boolean;
+  includeEars: boolean;
+  includeEyes: boolean;
+  includeBrows: boolean;
+  includeLashes: boolean;
+  includeMtl: boolean;
+  filename: string;
+}): Promise<ObjExportResponse> {
+  return apiRequest<ObjExportResponse>('/api/export/obj', {
+    method: 'POST',
+    body: JSON.stringify(params),
+  });
+}
+
+function browserDownload(filename: string, content: string): void {
+  const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+export async function saveExportResult(
+  result: ObjExportResponse
+): Promise<{ canceled: boolean; savedPath?: string }> {
+  if (typeof window !== 'undefined' && window.electronAPI?.saveExportFiles) {
+    const saved = await window.electronAPI.saveExportFiles({
+      filename: result.filename,
+      objContent: result.objContent,
+      mtlContent: result.mtlContent,
+    });
+    return {
+      canceled: saved.canceled,
+      savedPath: saved.objPath,
+    };
+  }
+
+  browserDownload(result.filename, result.objContent);
+  if (result.mtlFilename && result.mtlContent) {
+    setTimeout(() => {
+      browserDownload(result.mtlFilename!, result.mtlContent!);
+    }, 200);
+  }
+  return { canceled: false, savedPath: result.filename };
+}

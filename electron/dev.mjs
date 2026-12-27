@@ -5,10 +5,12 @@
  */
 
 import { spawn } from 'node:child_process';
+import { createRequire } from 'node:module';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+const require = createRequire(import.meta.url);
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const rootDir = path.resolve(__dirname, '..');
@@ -49,14 +51,19 @@ async function waitForPort(port, timeoutMs = 15000) {
 async function run() {
   const port = await findFreePort();
   const devUrl = `http://127.0.0.1:${port}`;
-  const binDir = path.join(rootDir, 'node_modules', '.bin');
-  const viteBin = path.join(binDir, process.platform === 'win32' ? 'vite.cmd' : 'vite');
-  const electronBin = path.join(binDir, process.platform === 'win32' ? 'electron.cmd' : 'electron');
+  const viteEntry = path.join(rootDir, 'node_modules', 'vite', 'bin', 'vite.js');
+  const electronBinary = require('electron');
 
-  const viteProc = spawn(viteBin, ['--host', '127.0.0.1', '--port', String(port), '--strictPort'], {
-    cwd: rootDir,
-    stdio: 'inherit',
-  });
+  // Spawn Vite via the current Node binary and Electron via its native executable
+  // so Windows never tries to spawn .cmd shims directly (which causes EINVAL on Node 20.12+/22+).
+  const viteProc = spawn(
+    process.execPath,
+    [viteEntry, '--host', '127.0.0.1', '--port', String(port), '--strictPort'],
+    {
+      cwd: rootDir,
+      stdio: 'inherit',
+    }
+  );
 
   const cleanup = () => {
     try {
@@ -74,7 +81,7 @@ async function run() {
 
   await waitForPort(port);
 
-  const electronProc = spawn(electronBin, ['.'], {
+  const electronProc = spawn(electronBinary, ['.'], {
     cwd: rootDir,
     stdio: 'inherit',
     env: {
@@ -88,14 +95,17 @@ async function run() {
     process.exit(code ?? 0);
   });
 
-  process.on('SIGINT', () => {
-    electronProc.kill('SIGTERM');
+  const stopAll = () => {
+    try {
+      electronProc.kill('SIGTERM');
+    } catch {
+      // ignore
+    }
     cleanup();
-  });
-  process.on('SIGTERM', () => {
-    electronProc.kill('SIGTERM');
-    cleanup();
-  });
+  };
+
+  process.on('SIGINT', stopAll);
+  process.on('SIGTERM', stopAll);
 }
 
 run().catch((err) => {

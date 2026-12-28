@@ -22,8 +22,8 @@ Interactive 3D parametric human head, bust, and full-body character mesh generat
   - `schemas/{parameter_schema,model_schema}.py` — typed validation & component graph checks.
   - `plugins/human/{plugin,metrics,head,body}.py` — `HumanFamilyPlugin`, `HumanHeadPlugin` (`bust`, ears, brows, lashes, eye transforms), `HumanBodyPlugin` (torso, arms/hands+digits, legs/feet+toes).
 - **Frontend (`src/`):**
-  - `App.tsx` — global `activeWorkspace` (`'sculpt' | 'developer'`), Sculpt state (`modelDetail`, `face`, `body`, `extraValues`, `appearance`, 25-step undo, Sculpt-scoped shortcuts), and isolated `developerState`.
-  - `workspaces/` — `WorkspaceTypes.ts`, `WorkspaceManager.tsx` (`WorkspaceSelector` + `WorkspaceManager` keeping `SculptWorkspace` mounted/hidden across switches), `sculpt/SculptWorkspace.tsx`, `developer/{DeveloperWorkspaceState.ts,DeveloperToolbar.tsx,DeveloperWorkspace.tsx}` (planned-tools shell; no mesh editing yet).
+  - `App.tsx` — global `activeWorkspace` (`'sculpt' | 'developer'`), `catalogState` (`fetchModelCatalog()`), `modelDetailsById` cache, `sculptSelection` (per-model customization & 25-step undo/redo, default `'human'`, Sculpt-scoped shortcuts), and isolated `developerState` (independent `selectedModelId: null`).
+  - `workspaces/` — `WorkspaceTypes.ts`, `WorkspaceManager.tsx` (`WorkspaceSelector` + `WorkspaceManager` keeping `SculptWorkspace` mounted/hidden across switches), `modelSelectionState.ts` (pure selection/history/validation helpers), `sculpt/SculptWorkspace.tsx`, `developer/{DeveloperWorkspaceState.ts,DeveloperToolbar.tsx,DeveloperWorkspace.tsx}` (planned-tools shell; no mesh editing yet).
   - `api/backendClient.ts` — typed API client, model catalog fetcher (`fetchModelCatalog`), + base64 `Float32Array`/`Uint32Array` → `THREE.BufferGeometry` decoder (canonical `ParameterOption { value, label }`, `vectorSize`).
   - `components/{Viewport3D,ControlDock,SchemaParameterControl,ExportModal}.tsx` — shared Three.js scene (`ViewportConfiguration` toggles Sculpt vs Developer grid/axes + per-workspace cameras without rebuilding geometry; on-demand rendering, software-GL fallback, 65ms debounce + `AbortController`), schema-driven dock, OBJ export modal.
   - `three/materials.ts` — procedural `CanvasTexture` PBR maps & eye albedo generator.
@@ -38,7 +38,7 @@ Interactive 3D parametric human head, bust, and full-body character mesh generat
 3. **Safe YAML rules:** no tabs, tags, anchors, aliases, duplicate keys, or `.inf`/`.nan`; quote flow-mapping strings with commas.
 4. **Known gaps (post-Milestone 1.3):**
    - `ControlDock.tsx` does not gate top-level flags like `randomization`, `customPresets`, `materials`, `resolution`, `genderQuickSelect`, `symmetry`.
-   - `App.tsx` hardcodes `human`; `Viewport3D.tsx` renders fixed head/body mesh names.
+   - `App.tsx` maintains independent per-workspace `selectedModelId` and per-model Sculpt state (ANAT-202), but visible model selector UI is not implemented yet (ANAT-203/204); `Viewport3D.tsx` renders fixed head/body mesh names.
    - Latent `visibleWhen` schema format discrepancy between `parameter_schema.py` and `SchemaParameterControl.tsx`.
    - Developer Mode tools (mesh import, selection, regions, bindings, parameters, deformers, model library) are **not implemented yet** (shell only).
    - No Git repo (`.git` missing); Electron GUI cannot launch in headless Linux.
@@ -46,7 +46,7 @@ Interactive 3D parametric human head, bust, and full-body character mesh generat
 ## Verification Commands
 ```bash
 npm run test:backend                                        # 44 unittest tests
-npm run test:frontend                                       # 11 node:test tests via tsx
+npm run test:frontend                                       # 17 node:test tests via tsx
 npm run test:e2e                                            # 1 backend lifecycle E2E test
 npm run lint                                                # tsc --noEmit
 npm run build                                               # vite build

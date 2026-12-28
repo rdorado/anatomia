@@ -2,6 +2,19 @@
 
 > **Git history notice:** This workspace does not contain a `.git` repository (`git log` returns `fatal: not a git repository`). No historical commits or release dates can be reconstructed from Git. Entries below reflect only changes directly evidenced by the current codebase and documentation.
 
+## [ANAT-202 — Workspace-Specific Model Selection State] — 2026-12-28
+
+### Added
+- Pure React state module `src/workspaces/modelSelectionState.ts` managing `ModelCatalogState`, `SculptModelSelectionState` (default `'human'`, published-only validation, per-model `byModelId` customizations and 25-step undo/redo stacks), and `selectDeveloperModel()` (allowing draft/deprecated models, nullable selection).
+- Added `selectedModelId: string | null` and `selectionError: ModelSelectionError | null` to `DeveloperWorkspaceState` (`src/workspaces/developer/DeveloperWorkspaceState.ts`).
+- Refactored `src/App.tsx` to load the catalog via `fetchModelCatalog()`, cache `modelDetailsById`, preserve per-model Sculpt parameters/UI/history/presets/meshStats, scope async handlers and drag snapshots to the captured `modelId`, support `Ctrl/Cmd+Shift+Z` redo, and avoid redundant geometry rebuilds via `mergeMissingExtraDefaults()` reference stability.
+- Frontend tests in `tests/frontend/model_selection_state.test.ts` (6 new tests; 17 total frontend tests, 44 backend, 1 E2E).
+
+### Unchanged
+- No visible model selector UI, no backend endpoints, no geometry/export/`baseline.json` changes, and no new state-management dependency.
+
+---
+
 ## [ANAT-201 — Model Catalog Contract and Discovery] — 2026-12-28
 
 ### Added

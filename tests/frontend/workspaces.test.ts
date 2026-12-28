@@ -205,16 +205,20 @@ describe('Workspace state preservation and isolation', () => {
     const s2 = createInitialDeveloperState();
     assert.deepEqual(s1, {
       activeTool: 'none',
+      selectedModelId: null,
+      selectionError: null,
       selectedDocumentId: null,
       isDirty: false,
     });
     assert.notEqual(s1, s2);
 
     // Mutating one developer state snapshot does not affect another
-    const mutatable: { activeTool: 'none'; selectedDocumentId: string | null; isDirty: boolean } =
+    const mutatable: ReturnType<typeof createInitialDeveloperState> =
       createInitialDeveloperState();
+    mutatable.selectedModelId = 'beta';
     mutatable.selectedDocumentId = 'doc-1';
     mutatable.isDirty = true;
+    assert.equal(s2.selectedModelId, null);
     assert.equal(s2.selectedDocumentId, null);
     assert.equal(s2.isDirty, false);
 

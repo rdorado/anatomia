@@ -19,12 +19,15 @@ flowchart TD
 
 ## Key Modules
 
-### `src/App.tsx` (484 lines)
-- Owns canonical UI state: `modelDetail` (fetched from `GET /api/models/human` on mount alongside `fetchCustomPresets('human')`), `face` (`FaceParams`), `body` (`BodyParams`), `extraValues` (for any schema parameter not in static `DEFAULT_FACE_PARAMS`/`DEFAULT_BODY_PARAMS`), `appearance` (`MaterialAppearance`), `resolution` (`low | medium | high`), `sculptMode` (`face | body | surface`), `activeCategory`, `dockOpen`, `exportOpen`, `cameraView`, `cameraTrigger`, and `meshStats`.
-- Coalesces continuous slider drags into a single undo snapshot (`450ms` timer) and caps history at 25 snapshots (`prev.slice(-24)` + new).
-- Switching modes automatically switches default category and `showBody`: `face` → `identity` / `showBody: false`; `body` → `build` / `showBody: true`; `surface` → `surface`.
-- Registers keyboard shortcuts (`1`–`5` cameras, `H` dock toggle, `Ctrl/Cmd+Z` undo, `Esc` close export dialog), ignoring keys while typing in inputs/textareas.
-- Renders a 3-zone floating top header (`Anatomia` wordmark | 5 camera buttons | `Export OBJ` button).
+### `src/App.tsx` & `src/workspaces/modelSelectionState.ts`
+- Loads the model catalog via `fetchModelCatalog()` (ANAT-201) into `catalogState` without blocking initial `human` sculpting.
+- Maintains independent model selection state per workspace using pure React state helpers (`src/workspaces/modelSelectionState.ts`):
+  - **Sculpt:** `sculptSelection` (`selectedModelId` defaulting to `'human'`, `error`, and `byModelId[modelId]` storing `face`, `body`, `extraValues`, `history`/`future` capped at 25 snapshots, `sculptMode`, `activeCategory`, `appearance`, `resolution`, `customPresets`, and `meshStats`). Published-only validation protects Sculpt selection while keeping current state intact on invalid/missing/unavailable IDs.
+  - **Developer:** `developerState` (`selectedModelId` defaulting to `null`, `selectionError`, allowing draft/deprecated models without affecting Sculpt or `Viewport3D`).
+- Caches `ModelDetail` objects in `modelDetailsById` and preserves `extraValues` object references via `mergeMissingExtraDefaults()` so loading metadata or switching workspaces never triggers unnecessary geometry regeneration.
+- Coalesces continuous slider drags into a single undo snapshot (`450ms` timer, cleared on model switch) scoped to the target `modelId`; async randomize/preset handlers also write back to their captured `modelId`.
+- Registers Sculpt-scoped keyboard shortcuts (`1`–`5` cameras, `H` dock toggle, `Ctrl/Cmd+Z` undo, `Ctrl/Cmd+Shift+Z` redo, `Esc` close export dialog), ignoring keys while typing in inputs/textareas.
+- Renders a 3-zone floating top header (`Anatomia` wordmark + `WorkspaceSelector` | 5 camera buttons in Sculpt | `Export OBJ` button in Sculpt). No visible model selector UI is rendered yet (deferred to ANAT-203/204).
 
 ### `src/api/backendClient.ts` (557 lines)
 - Resolves backend base URL once via `getBackendBaseUrl()`:

@@ -15,6 +15,7 @@ Anatomia uses a lightweight React-state workspace architecture with two workspac
 src/workspaces/
   WorkspaceTypes.ts                     # WorkspaceId, ViewportConfiguration, defaults
   WorkspaceManager.tsx                  # WorkspaceSelector (tabs) & WorkspaceManager
+  modelSelectionState.ts                # Independent Sculpt/Developer selection & per-model customization/history
   sculpt/
     SculptWorkspace.tsx                 # Houses ControlDock & ExportModal
   developer/
@@ -47,11 +48,11 @@ The top header in `src/App.tsx` hosts a persistent `WorkspaceSelector` (`Sculpt 
 
 | Layer | Owner | State |
 | :--- | :--- | :--- |
-| **Global Application State** | `src/App.tsx` | `activeWorkspace: WorkspaceId` |
-| **Sculpt Workspace State** | `src/App.tsx` (passed to `SculptWorkspace` & `Viewport3D`) | `modelDetail`, `face`, `body`, `extraValues`, `history` (25-step undo), `sculptMode`, `activeCategory`, `dockOpen`, `exportOpen`, `cameraView`, `cameraTrigger`, `resolution`, `appearance`, `customPresets`, `meshStats` |
-| **Developer Workspace State** | `src/App.tsx` (passed strictly to `DeveloperWorkspace`) | `developerState: DeveloperWorkspaceState` (`{ activeTool: 'none', selectedDocumentId: null, isDirty: false }`) |
+| **Global Application State** | `src/App.tsx` | `activeWorkspace: WorkspaceId`, `catalogState: ModelCatalogState` (from `fetchModelCatalog()`), `modelDetailsById` cache |
+| **Sculpt Workspace State** | `src/App.tsx` (`sculptSelection: SculptModelSelectionState`) | `selectedModelId` (default `'human'`, published-only validation), `error`, and per-model `byModelId[modelId]` holding `face`, `body`, `extraValues`, `history`/`future` (25-step undo/redo), `sculptMode`, `activeCategory`, `resolution`, `appearance`, `customPresets`, `meshStats` |
+| **Developer Workspace State** | `src/App.tsx` (passed strictly to `DeveloperWorkspace`) | `developerState: DeveloperWorkspaceState` (`{ activeTool: 'none', selectedModelId: null, selectionError: null, selectedDocumentId: null, isDirty: false }`) |
 
-`DeveloperWorkspace` receives **no** Sculpt props, callbacks, undo history, presets, or backend generation clients. It cannot mutate Sculpt state.
+`DeveloperWorkspace` receives **no** Sculpt props, callbacks, undo history, presets, or backend generation clients. Changing `developerState.selectedModelId` (which allows draft/deprecated models) never alters Sculpt's `selectedModelId`, customizations, or `Viewport3D` geometry.
 
 ---
 

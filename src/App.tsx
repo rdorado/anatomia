@@ -19,6 +19,23 @@ import {
   type DeveloperWorkspaceState,
 } from './workspaces/developer/DeveloperWorkspaceState';
 import {
+  DEFAULT_SCULPT_MODEL_ID,
+  type ModelCatalogState,
+  type SculptHistorySnapshot,
+  type SculptModelSelectionState,
+  createInitialCatalogState,
+  createInitialSculptSelectionState,
+  extractExtraDefaults,
+  getActiveSculptCustomization,
+  mergeMissingExtraDefaults,
+  pushSculptHistory,
+  redoSculptHistory,
+  selectDeveloperModel,
+  selectSculptModel,
+  undoSculptHistory,
+  updateSculptCustomizationForModel,
+} from './workspaces/modelSelectionState';
+import {
   BODY_SLIDERS,
   BodyParams,
   CameraViewId,
@@ -28,20 +45,16 @@ import {
   DEFAULT_FACE_PARAMS,
   FACE_SLIDERS,
   FaceParams,
-  HAIR_COLORS,
-  IRIS_COLORS,
-  LIP_COLORS,
   MaterialAppearance,
   MeshResolution,
-  SKIN_TONES,
   SculptMode,
 } from './types/faceParams';
 import {
   ModelDetail,
   ModelParameterValue,
-  ModelPresetDTO,
   createCustomPreset,
   fetchCustomPresets,
+  fetchModelCatalog,
   fetchModelDetail,
   randomizeOnBackend,
   removeCustomPreset,
@@ -55,261 +68,457 @@ const CAMERA_NAV_ITEMS: { id: CameraViewId; label: string; key: string }[] = [
   { id: 'top', label: 'Top', key: '5' },
 ];
 
-interface HistorySnapshot extends CharacterParams {
-  extra: Record<string, ModelParameterValue>;
-}
-
 export default function App() {
   const [activeWorkspace, setActiveWorkspace] = useState<WorkspaceId>(DEFAULT_WORKSPACE);
+  const [catalogState, setCatalogState] = useState<ModelCatalogState>(() =>
+    createInitialCatalogState()
+  );
+  const [sculptSelection, setSculptSelection] = useState<SculptModelSelectionState>(() =>
+    createInitialSculptSelectionState(DEFAULT_SCULPT_MODEL_ID)
+  );
   const [developerState, setDeveloperState] = useState<DeveloperWorkspaceState>(() =>
     createInitialDeveloperState()
   );
-  const [modelDetail, setModelDetail] = useState<ModelDetail | null>(null);
-  const [face, setFace] = useState<FaceParams>(() => ({ ...DEFAULT_FACE_PARAMS }));
-  const [body, setBody] = useState<BodyParams>(() => ({ ...DEFAULT_BODY_PARAMS }));
-  const [extraValues, setExtraValues] = useState<Record<string, ModelParameterValue>>({});
-  const [history, setHistory] = useState<HistorySnapshot[]>([]);
-  const [sculptMode, setSculptMode] = useState<SculptMode>('face');
-  const [activeCategory, setActiveCategory] = useState<ControlCategory>('identity');
+  const [modelDetailsById, setModelDetailsById] = useState<Record<string, ModelDetail>>({});
   const [dockOpen, setDockOpen] = useState(true);
   const [exportOpen, setExportOpen] = useState(false);
   const [cameraView, setCameraView] = useState<CameraViewId>('threeQuarter');
   const [cameraTrigger, setCameraTrigger] = useState(0);
-  const [resolution, setResolution] = useState<MeshResolution>('medium');
-  const [meshStats, setMeshStats] = useState<MeshStats | null>(null);
-  const [customPresets, setCustomPresets] = useState<ModelPresetDTO[]>([]);
 
+  const activeModelId = sculptSelection.selectedModelId;
+  const activeSculpt = getActiveSculptCustomization(sculptSelection);
+  const modelDetail = modelDetailsById[activeModelId] ?? null;
+
+  const {
+    face,
+    body,
+    extraValues,
+    history,
+    sculptMode,
+    activeCategory,
+    appearance,
+    resolution,
+    customPresets,
+    meshStats,
+  } = activeSculpt;
+
+  // Load model catalog from backend (ANAT-201) without blocking initial human sculpt
   useEffect(() => {
     let active = true;
-    Promise.allSettled([fetchModelDetail('human'), fetchCustomPresets('human')]).then(
-      ([detailRes, presetsRes]) => {
+    fetchModelCatalog()
+      .then((catalog) => {
         if (!active) return;
-        if (detailRes.status === 'fulfilled') {
-          const detail = detailRes.value;
-          setModelDetail(detail);
-          const nextExtra: Record<string, ModelParameterValue> = {};
-          for (const pdef of detail.parameters) {
-            if (!(pdef.id in DEFAULT_FACE_PARAMS) && !(pdef.id in DEFAULT_BODY_PARAMS)) {
-              nextExtra[pdef.id] = pdef.default;
-            }
-          }
-          setExtraValues(nextExtra);
-        }
-        if (presetsRes.status === 'fulfilled') {
-          setCustomPresets(presetsRes.value);
-        }
-      }
-    );
+        setCatalogState({
+          models: catalog.models,
+          errors: catalog.errors,
+          loaded: true,
+        });
+      })
+      .catch(() => {
+        // Keep unloaded catalog state so default human workflow remains resilient
+      });
     return () => {
       active = false;
     };
   }, []);
 
-  const [appearance, setAppearance] = useState<MaterialAppearance>({
-    finish: 'clay',
-    skinTone: SKIN_TONES[1].hex,
-    irisColor: IRIS_COLORS[0].hex,
-    hairColor: HAIR_COLORS[1].hex,
-    lipColor: LIP_COLORS[0].hex,
-    lipIntensity: 0.72,
-    wireframe: false,
-    showEyes: true,
-    showEars: true,
-    showBrows: true,
-    showLashes: true,
-    showBody: false,
-  });
+  // Load model detail and presets for the selected Sculpt model (cached per modelId)
+  const loadedPresetsRef = useRef<Record<string, boolean>>({});
+  useEffect(() => {
+    const targetModelId = activeModelId;
+    if (modelDetailsById[targetModelId] && loadedPresetsRef.current[targetModelId]) {
+      return;
+    }
+    let active = true;
+    const needsDetail = !modelDetailsById[targetModelId];
+    const needsPresets = !loadedPresetsRef.current[targetModelId];
+    Promise.allSettled([
+      needsDetail ? fetchModelDetail(targetModelId) : Promise.resolve(modelDetailsById[targetModelId]),
+      needsPresets ? fetchCustomPresets(targetModelId) : Promise.resolve(null),
+    ]).then(([detailRes, presetsRes]) => {
+      if (!active) return;
+      if (detailRes.status === 'fulfilled' && needsDetail) {
+        const detail = detailRes.value;
+        setModelDetailsById((prev) =>
+          prev[targetModelId] ? prev : { ...prev, [targetModelId]: detail }
+        );
+        const defaults = extractExtraDefaults(detail);
+        setSculptSelection((prev) =>
+          updateSculptCustomizationForModel(prev, targetModelId, (curr) => {
+            const merged = mergeMissingExtraDefaults(curr.extraValues, defaults);
+            return merged === curr.extraValues ? curr : { ...curr, extraValues: merged };
+          })
+        );
+      } else if (detailRes.status === 'rejected' && needsDetail) {
+        const message =
+          detailRes.reason instanceof Error
+            ? detailRes.reason.message
+            : `Unable to load model '${targetModelId}'.`;
+        setSculptSelection((prev) =>
+          prev.selectedModelId === targetModelId
+            ? {
+                ...prev,
+                error: {
+                  modelId: targetModelId,
+                  reason: 'unavailable',
+                  message,
+                },
+              }
+            : prev
+        );
+      }
+      if (presetsRes.status === 'fulfilled' && presetsRes.value !== null) {
+        loadedPresetsRef.current[targetModelId] = true;
+        const presets = presetsRes.value;
+        setSculptSelection((prev) =>
+          updateSculptCustomizationForModel(prev, targetModelId, (curr) => ({
+            ...curr,
+            customPresets: presets,
+          }))
+        );
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [activeModelId, modelDetailsById]);
 
-  // Coalesce continuous slider drags into a single undo snapshot
+  // Coalesce continuous slider drags into a single undo snapshot scoped to active model
   const dragSnapshotTimer = useRef<number | null>(null);
-  const charRef = useRef<HistorySnapshot>({ face, body, extra: extraValues });
-  charRef.current = { face, body, extra: extraValues };
+  const charRef = useRef<{ modelId: string } & SculptHistorySnapshot>({
+    modelId: activeModelId,
+    face,
+    body,
+    extra: extraValues,
+  });
+  const activeModelIdRef = useRef(activeModelId);
+  activeModelIdRef.current = activeModelId;
+  charRef.current = { modelId: activeModelId, face, body, extra: extraValues };
 
-  const pushHistory = useCallback((snapshot: HistorySnapshot) => {
-    setHistory((prev) => [
-      ...prev.slice(-24),
-      {
-        face: { ...snapshot.face },
-        body: { ...snapshot.body },
-        extra: { ...snapshot.extra },
-      },
-    ]);
+  const clearDragSnapshotTimer = useCallback(() => {
+    if (dragSnapshotTimer.current !== null) {
+      window.clearTimeout(dragSnapshotTimer.current);
+      dragSnapshotTimer.current = null;
+    }
   }, []);
 
+  useEffect(() => {
+    clearDragSnapshotTimer();
+  }, [activeModelId, clearDragSnapshotTimer]);
+
   const scheduleDragSnapshot = useCallback(() => {
+    const targetModelId = charRef.current.modelId;
     if (dragSnapshotTimer.current === null) {
-      pushHistory(charRef.current);
+      const snapshot: SculptHistorySnapshot = {
+        face: charRef.current.face,
+        body: charRef.current.body,
+        extra: charRef.current.extra,
+      };
+      setSculptSelection((prev) =>
+        updateSculptCustomizationForModel(prev, targetModelId, (curr) =>
+          pushSculptHistory(curr, snapshot)
+        )
+      );
     } else {
       window.clearTimeout(dragSnapshotTimer.current);
     }
     dragSnapshotTimer.current = window.setTimeout(() => {
       dragSnapshotTimer.current = null;
     }, 450);
-  }, [pushHistory]);
+  }, []);
+
+  // Independent workspace model selection handlers (wired for ANAT-203/204/207)
+  const handleSelectSculptModel = useCallback(
+    (nextModelId: string) => {
+      clearDragSnapshotTimer();
+      setSculptSelection((prev) => selectSculptModel(prev, nextModelId, catalogState));
+    },
+    [catalogState, clearDragSnapshotTimer]
+  );
+
+  const handleSelectDeveloperModel = useCallback(
+    (nextModelId: string | null) => {
+      setDeveloperState((prev) => selectDeveloperModel(prev, nextModelId, catalogState));
+    },
+    [catalogState]
+  );
+
+  // Prevent unused-local noise until ANAT-203/204 attach selector UI
+  void handleSelectSculptModel;
+  void handleSelectDeveloperModel;
 
   const handleChangeFaceParam = useCallback(
     (key: keyof FaceParams, value: number) => {
+      const targetModelId = activeModelIdRef.current;
       scheduleDragSnapshot();
-      setFace((prev) => ({ ...prev, [key]: value }));
+      setSculptSelection((prev) =>
+        updateSculptCustomizationForModel(prev, targetModelId, (curr) => ({
+          ...curr,
+          face: { ...curr.face, [key]: value },
+        }))
+      );
     },
     [scheduleDragSnapshot]
   );
 
   const handleChangeBodyParam = useCallback(
     (key: keyof BodyParams, value: number) => {
+      const targetModelId = activeModelIdRef.current;
       scheduleDragSnapshot();
-      setBody((prev) => ({ ...prev, [key]: value }));
+      setSculptSelection((prev) =>
+        updateSculptCustomizationForModel(prev, targetModelId, (curr) => ({
+          ...curr,
+          body: { ...curr.body, [key]: value },
+        }))
+      );
     },
     [scheduleDragSnapshot]
   );
 
   const handleChangeExtraParam = useCallback(
     (id: string, value: ModelParameterValue) => {
+      const targetModelId = activeModelIdRef.current;
       scheduleDragSnapshot();
-      setExtraValues((prev) => ({ ...prev, [id]: value }));
+      setSculptSelection((prev) =>
+        updateSculptCustomizationForModel(prev, targetModelId, (curr) => ({
+          ...curr,
+          extraValues: { ...curr.extraValues, [id]: value },
+        }))
+      );
     },
     [scheduleDragSnapshot]
   );
 
   const handleCommitCharacter = useCallback(
     (next: CharacterParams, extra?: Record<string, ModelParameterValue>) => {
-      if (dragSnapshotTimer.current !== null) {
-        window.clearTimeout(dragSnapshotTimer.current);
-        dragSnapshotTimer.current = null;
-      }
-      pushHistory(charRef.current);
-      setFace(next.face);
-      setBody(next.body);
-      if (extra) {
-        setExtraValues(extra);
-      }
+      clearDragSnapshotTimer();
+      const targetModelId = activeModelIdRef.current;
+      const snapshot: SculptHistorySnapshot = {
+        face: charRef.current.face,
+        body: charRef.current.body,
+        extra: charRef.current.extra,
+      };
+      setSculptSelection((prev) =>
+        updateSculptCustomizationForModel(prev, targetModelId, (curr) => {
+          const withHistory = pushSculptHistory(curr, snapshot);
+          return {
+            ...withHistory,
+            face: next.face,
+            body: next.body,
+            extraValues: extra ?? withHistory.extraValues,
+          };
+        })
+      );
     },
-    [pushHistory]
+    [clearDragSnapshotTimer]
   );
 
   const handleResetCategory = useCallback(
     (cat: string) => {
-      pushHistory(charRef.current);
-      if (modelDetail) {
-        const defs = modelDetail.parameters.filter((p) => p.category === cat);
-        setFace((prev) => {
-          const next = { ...prev };
-          for (const d of defs) {
-            if (d.id in DEFAULT_FACE_PARAMS && typeof d.default === 'number') {
-              next[d.id as keyof FaceParams] = d.default;
+      clearDragSnapshotTimer();
+      const targetModelId = activeModelIdRef.current;
+      const detail = modelDetailsById[targetModelId] ?? null;
+      const snapshot: SculptHistorySnapshot = {
+        face: charRef.current.face,
+        body: charRef.current.body,
+        extra: charRef.current.extra,
+      };
+      setSculptSelection((prev) =>
+        updateSculptCustomizationForModel(prev, targetModelId, (curr) => {
+          const withHistory = pushSculptHistory(curr, snapshot);
+          if (detail) {
+            const defs = detail.parameters.filter((p) => p.category === cat);
+            const nextFace = { ...withHistory.face };
+            const nextBody = { ...withHistory.body };
+            const nextExtra = { ...withHistory.extraValues };
+            for (const d of defs) {
+              if (d.id in DEFAULT_FACE_PARAMS && typeof d.default === 'number') {
+                nextFace[d.id as keyof FaceParams] = d.default;
+              } else if (d.id in DEFAULT_BODY_PARAMS && typeof d.default === 'number') {
+                nextBody[d.id as keyof BodyParams] = d.default;
+              } else {
+                nextExtra[d.id] = d.default;
+              }
             }
+            return {
+              ...withHistory,
+              face: nextFace,
+              body: nextBody,
+              extraValues: nextExtra,
+            };
           }
-          return next;
-        });
-        setBody((prev) => {
-          const next = { ...prev };
-          for (const d of defs) {
-            if (d.id in DEFAULT_BODY_PARAMS && typeof d.default === 'number') {
-              next[d.id as keyof BodyParams] = d.default;
+          if (cat in FACE_SLIDERS) {
+            const defs = FACE_SLIDERS[cat as keyof typeof FACE_SLIDERS];
+            const nextFace = { ...withHistory.face };
+            for (const d of defs) {
+              nextFace[d.key] = DEFAULT_FACE_PARAMS[d.key];
             }
+            return { ...withHistory, face: nextFace };
           }
-          return next;
-        });
-        setExtraValues((prev) => {
-          const next = { ...prev };
-          for (const d of defs) {
-            if (!(d.id in DEFAULT_FACE_PARAMS) && !(d.id in DEFAULT_BODY_PARAMS)) {
-              next[d.id] = d.default;
+          if (cat in BODY_SLIDERS) {
+            const defs = BODY_SLIDERS[cat as keyof typeof BODY_SLIDERS];
+            const nextBody = { ...withHistory.body };
+            for (const d of defs) {
+              nextBody[d.key] = DEFAULT_BODY_PARAMS[d.key];
             }
+            return { ...withHistory, body: nextBody };
           }
-          return next;
-        });
-        return;
-      }
-      if (cat in FACE_SLIDERS) {
-        const defs = FACE_SLIDERS[cat as keyof typeof FACE_SLIDERS];
-        setFace((prev) => {
-          const next = { ...prev };
-          for (const d of defs) {
-            next[d.key] = DEFAULT_FACE_PARAMS[d.key];
-          }
-          return next;
-        });
-      } else if (cat in BODY_SLIDERS) {
-        const defs = BODY_SLIDERS[cat as keyof typeof BODY_SLIDERS];
-        setBody((prev) => {
-          const next = { ...prev };
-          for (const d of defs) {
-            next[d.key] = DEFAULT_BODY_PARAMS[d.key];
-          }
-          return next;
-        });
-      }
+          return withHistory;
+        })
+      );
     },
-    [modelDetail, pushHistory]
+    [clearDragSnapshotTimer, modelDetailsById]
   );
 
   const handleResetAll = useCallback(() => {
-    pushHistory(charRef.current);
-    setFace({ ...DEFAULT_FACE_PARAMS });
-    setBody({ ...DEFAULT_BODY_PARAMS });
-    if (modelDetail) {
-      const nextExtra: Record<string, ModelParameterValue> = {};
-      for (const pdef of modelDetail.parameters) {
-        if (!(pdef.id in DEFAULT_FACE_PARAMS) && !(pdef.id in DEFAULT_BODY_PARAMS)) {
-          nextExtra[pdef.id] = pdef.default;
-        }
-      }
-      setExtraValues(nextExtra);
-    } else {
-      setExtraValues({});
-    }
-  }, [modelDetail, pushHistory]);
+    clearDragSnapshotTimer();
+    const targetModelId = activeModelIdRef.current;
+    const detail = modelDetailsById[targetModelId] ?? null;
+    const snapshot: SculptHistorySnapshot = {
+      face: charRef.current.face,
+      body: charRef.current.body,
+      extra: charRef.current.extra,
+    };
+    setSculptSelection((prev) =>
+      updateSculptCustomizationForModel(prev, targetModelId, (curr) => {
+        const withHistory = pushSculptHistory(curr, snapshot);
+        return {
+          ...withHistory,
+          face: { ...DEFAULT_FACE_PARAMS },
+          body: { ...DEFAULT_BODY_PARAMS },
+          extraValues: detail ? extractExtraDefaults(detail) : {},
+        };
+      })
+    );
+  }, [clearDragSnapshotTimer, modelDetailsById]);
 
   const handleRandomize = useCallback(() => {
-    const modelId = modelDetail?.modelId || 'human';
-    void randomizeOnBackend(undefined, modelId)
+    const targetModelId = activeModelIdRef.current;
+    const detail = modelDetailsById[targetModelId] ?? null;
+    void randomizeOnBackend(undefined, targetModelId)
       .then((next) => {
-        pushHistory(charRef.current);
-        setFace(next.face);
-        setBody(next.body);
-        if (next.values && modelDetail) {
-          const nextExtra: Record<string, ModelParameterValue> = {};
-          for (const pdef of modelDetail.parameters) {
-            if (!(pdef.id in DEFAULT_FACE_PARAMS) && !(pdef.id in DEFAULT_BODY_PARAMS)) {
-              nextExtra[pdef.id] =
-                pdef.id in next.values ? next.values[pdef.id] : pdef.default;
+        setSculptSelection((prev) =>
+          updateSculptCustomizationForModel(prev, targetModelId, (curr) => {
+            const withHistory = pushSculptHistory(curr, {
+              face: curr.face,
+              body: curr.body,
+              extra: curr.extraValues,
+            });
+            let nextExtra = withHistory.extraValues;
+            if (next.values && detail) {
+              nextExtra = {};
+              for (const pdef of detail.parameters) {
+                if (!(pdef.id in DEFAULT_FACE_PARAMS) && !(pdef.id in DEFAULT_BODY_PARAMS)) {
+                  nextExtra[pdef.id] =
+                    pdef.id in next.values ? next.values[pdef.id] : pdef.default;
+                }
+              }
             }
-          }
-          setExtraValues(nextExtra);
-        }
+            return {
+              ...withHistory,
+              face: next.face,
+              body: next.body,
+              extraValues: nextExtra,
+            };
+          })
+        );
       })
       .catch(() => {
         // Ignore transient randomization failure
       });
-  }, [modelDetail, pushHistory]);
+  }, [modelDetailsById]);
 
   const handleUndo = useCallback(() => {
-    setHistory((prev) => {
-      if (prev.length === 0) return prev;
-      const last = prev[prev.length - 1];
-      setFace(last.face);
-      setBody(last.body);
-      setExtraValues(last.extra);
-      return prev.slice(0, -1);
-    });
-  }, []);
+    clearDragSnapshotTimer();
+    const targetModelId = activeModelIdRef.current;
+    setSculptSelection((prev) =>
+      updateSculptCustomizationForModel(prev, targetModelId, undoSculptHistory)
+    );
+  }, [clearDragSnapshotTimer]);
+
+  const handleRedo = useCallback(() => {
+    clearDragSnapshotTimer();
+    const targetModelId = activeModelIdRef.current;
+    setSculptSelection((prev) =>
+      updateSculptCustomizationForModel(prev, targetModelId, redoSculptHistory)
+    );
+  }, [clearDragSnapshotTimer]);
 
   const handleChangeAppearance = useCallback((patch: Partial<MaterialAppearance>) => {
-    setAppearance((prev) => ({ ...prev, ...patch }));
+    const targetModelId = activeModelIdRef.current;
+    setSculptSelection((prev) =>
+      updateSculptCustomizationForModel(prev, targetModelId, (curr) => ({
+        ...curr,
+        appearance: { ...curr.appearance, ...patch },
+      }))
+    );
+  }, []);
+
+  const handleChangeResolution = useCallback((nextResolution: MeshResolution) => {
+    const targetModelId = activeModelIdRef.current;
+    setSculptSelection((prev) =>
+      updateSculptCustomizationForModel(prev, targetModelId, (curr) =>
+        curr.resolution === nextResolution ? curr : { ...curr, resolution: nextResolution }
+      )
+    );
+  }, []);
+
+  const handleSelectCategory = useCallback((nextCategory: ControlCategory) => {
+    const targetModelId = activeModelIdRef.current;
+    setSculptSelection((prev) =>
+      updateSculptCustomizationForModel(prev, targetModelId, (curr) =>
+        curr.activeCategory === nextCategory ? curr : { ...curr, activeCategory: nextCategory }
+      )
+    );
   }, []);
 
   const handleSelectMode = useCallback((mode: SculptMode) => {
-    setSculptMode(mode);
-    if (mode === 'face') {
-      setActiveCategory('identity');
-      setAppearance((prev) => (prev.showBody ? { ...prev, showBody: false } : prev));
-    } else if (mode === 'body') {
-      setActiveCategory('build');
-      setAppearance((prev) => (!prev.showBody ? { ...prev, showBody: true } : prev));
-    } else {
-      setActiveCategory('surface');
-    }
+    const targetModelId = activeModelIdRef.current;
+    setSculptSelection((prev) =>
+      updateSculptCustomizationForModel(prev, targetModelId, (curr) => {
+        if (mode === 'face') {
+          return {
+            ...curr,
+            sculptMode: mode,
+            activeCategory: 'identity',
+            appearance: curr.appearance.showBody
+              ? { ...curr.appearance, showBody: false }
+              : curr.appearance,
+          };
+        }
+        if (mode === 'body') {
+          return {
+            ...curr,
+            sculptMode: mode,
+            activeCategory: 'build',
+            appearance: !curr.appearance.showBody
+              ? { ...curr.appearance, showBody: true }
+              : curr.appearance,
+          };
+        }
+        return {
+          ...curr,
+          sculptMode: mode,
+          activeCategory: 'surface',
+        };
+      })
+    );
+  }, []);
+
+  const handleStatsChange = useCallback((stats: MeshStats) => {
+    const targetModelId = activeModelIdRef.current;
+    setSculptSelection((prev) =>
+      updateSculptCustomizationForModel(prev, targetModelId, (curr) => {
+        if (
+          curr.meshStats &&
+          curr.meshStats.vertices === stats.vertices &&
+          curr.meshStats.triangles === stats.triangles
+        ) {
+          return curr;
+        }
+        return { ...curr, meshStats: stats };
+      })
+    );
   }, []);
 
   const handleSelectCamera = useCallback((view: CameraViewId) => {
@@ -317,39 +526,43 @@ export default function App() {
     setCameraTrigger((n) => n + 1);
   }, []);
 
-  const handleSavePreset = useCallback(
-    (name: string) => {
-      const modelId = modelDetail?.modelId || 'human';
-      void createCustomPreset(
-        name,
-        charRef.current.face,
-        charRef.current.body,
-        charRef.current.extra,
-        modelId
-      )
-        .then((created) => {
-          setCustomPresets((prev) => [...prev, created]);
-        })
-        .catch(() => {
-          // Ignore failed preset write
-        });
-    },
-    [modelDetail]
-  );
+  const handleSavePreset = useCallback((name: string) => {
+    const targetModelId = activeModelIdRef.current;
+    void createCustomPreset(
+      name,
+      charRef.current.face,
+      charRef.current.body,
+      charRef.current.extra,
+      targetModelId
+    )
+      .then((created) => {
+        setSculptSelection((prev) =>
+          updateSculptCustomizationForModel(prev, targetModelId, (curr) => ({
+            ...curr,
+            customPresets: [...curr.customPresets, created],
+          }))
+        );
+      })
+      .catch(() => {
+        // Ignore failed preset write
+      });
+  }, []);
 
-  const handleDeletePreset = useCallback(
-    (id: string) => {
-      const modelId = modelDetail?.modelId || 'human';
-      void removeCustomPreset(id, modelId)
-        .then(() => {
-          setCustomPresets((prev) => prev.filter((p) => p.id !== id));
-        })
-        .catch(() => {
-          // Ignore failed preset delete
-        });
-    },
-    [modelDetail]
-  );
+  const handleDeletePreset = useCallback((id: string) => {
+    const targetModelId = activeModelIdRef.current;
+    void removeCustomPreset(id, targetModelId)
+      .then(() => {
+        setSculptSelection((prev) =>
+          updateSculptCustomizationForModel(prev, targetModelId, (curr) => ({
+            ...curr,
+            customPresets: curr.customPresets.filter((p) => p.id !== id),
+          }))
+        );
+      })
+      .catch(() => {
+        // Ignore failed preset delete
+      });
+  }, []);
 
   // Studio keyboard shortcuts (scoped strictly to Sculpt Mode)
   useEffect(() => {
@@ -368,7 +581,11 @@ export default function App() {
 
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault();
-        handleUndo();
+        if (e.shiftKey) {
+          handleRedo();
+        } else {
+          handleUndo();
+        }
         return;
       }
       if (e.key === 'Escape' && exportOpen) {
@@ -387,7 +604,7 @@ export default function App() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeWorkspace, exportOpen, handleSelectCamera, handleUndo]);
+  }, [activeWorkspace, exportOpen, handleRedo, handleSelectCamera, handleUndo]);
 
   const viewportConfig = getViewportConfigForWorkspace(activeWorkspace);
   const isSculptWorkspace = activeWorkspace === 'sculpt';
@@ -397,7 +614,7 @@ export default function App() {
       {/* Shared Full-Viewport 3D Studio Canvas */}
       <div className="fixed inset-0 z-0">
         <Viewport3D
-          modelId={modelDetail?.modelId || 'human'}
+          modelId={activeModelId}
           face={face}
           body={body}
           extraValues={extraValues}
@@ -407,7 +624,7 @@ export default function App() {
           cameraTrigger={cameraTrigger}
           dockOpen={dockOpen}
           viewportConfig={viewportConfig}
-          onStatsChange={setMeshStats}
+          onStatsChange={handleStatsChange}
         />
       </div>
 
@@ -479,7 +696,7 @@ export default function App() {
             sculptMode={sculptMode}
             onSelectMode={handleSelectMode}
             activeCategory={activeCategory}
-            onSelectCategory={setActiveCategory}
+            onSelectCategory={handleSelectCategory}
             face={face}
             body={body}
             extraValues={extraValues}
@@ -495,7 +712,7 @@ export default function App() {
             appearance={appearance}
             onChangeAppearance={handleChangeAppearance}
             resolution={resolution}
-            onChangeResolution={setResolution}
+            onChangeResolution={handleChangeResolution}
             customPresets={customPresets}
             onSavePreset={handleSavePreset}
             onDeletePreset={handleDeletePreset}

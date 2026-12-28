@@ -1,0 +1,65 @@
+# Changelog
+
+> **Git history notice:** This workspace does not contain a `.git` repository (`git log` returns `fatal: not a git repository`). No historical commits or release dates can be reconstructed from Git. Entries below reflect only changes directly evidenced by the current codebase and documentation.
+
+## [Milestone 1.1 — Stabilize the Foundation] — 2026-12-28
+
+### Added
+- Automated testing suite (40 tests total, zero new dependencies):
+  - Backend `unittest` modules (`python_backend/tests/`): `test_core_unit.py`, `test_components_and_export.py`, `test_persistence_and_security.py`, `test_api_and_e2e.py`, and `test_performance_baseline.py` (alongside existing `test_regression.py`).
+  - Frontend tests (`tests/frontend/schema_and_client.test.ts`) using `node:test` + `tsx` + `react-dom/server`.
+  - Standalone backend HTTP E2E smoke test (`tests/e2e/web_smoke.test.ts`).
+- `package.json` scripts: `test`, `test:backend`, `test:frontend`, and `test:e2e`.
+- Documentation: [`LEGACY_CODE_AUDIT.md`](LEGACY_CODE_AUDIT.md) and [`REGRESSION_BASELINE.md`](REGRESSION_BASELINE.md); updated `TESTING.md`, `CURRENT_STATUS.md`, and `CHANGELOG.md`.
+
+### Removed
+- `python_backend/obj_exporter.py` (`VERIFIED UNUSED`; replaced by `services/generation_service.py`).
+- Unused npm dependencies `@google/genai` and `dotenv` from `package.json` (`bun.lock` syncs on next install).
+
+### Changed / Retained
+- Retained `python_backend/{face_generator,body_generator,params,mesh_utils}.py` (`TEST-ONLY` / `COMPATIBILITY`), `fixtures/baseline.json` (unmodified), and legacy `/api/*` compatibility routes.
+
+---
+
+## [Current State] — 2026-12-28 (Human Model `1.0.0`, Schema `1.0`)
+
+### Added / Refactored (Evidenced in Repository)
+- **YAML-driven model definitions (`data/models/human/`):**
+  - Added `manifest.yaml`, `parameters.yaml` (12 categories, 78 float parameters), `anatomy.yaml` (60 `derivedHeadMetrics`, 24 `derivedBodyMetrics`, feature sculpting constants), `profiles.yaml`, `materials.yaml`, `components/{head,body}.yaml`, and 6 sparse built-in presets (`balanced`, `feminine`, `masculine`, `athletic`, `editorial`, `sylvan`).
+- **Core backend infrastructure (`python_backend/core/`, `schemas/`, `models/`):**
+  - Added zero-dependency strict safe YAML loader (`core/serialization/yaml_loader.py`).
+  - Added AST-validated safe expression graph evaluator (`core/expressions.py`).
+  - Extracted reusable math and mesh primitives (`core/math_utils.py`, `core/mesh.py`).
+  - Added typed parameter/model/component schemas (`schemas/parameter_schema.py`, `schemas/model_schema.py`).
+  - Added neutral `AttachmentPoint` contract (`models/attachments.py`), `PluginRegistry` (`models/registry.py`), mtime-cached `ModelLoader` (`models/loader.py` supporting `str | Path` and `force_reload`), and dependency-aware LRU `CompositionEngine` (`models/composition.py`).
+- **Human family plugin (`python_backend/plugins/human/`):**
+  - Implemented `HumanFamilyPlugin`, `HumanHeadPlugin`, `HumanBodyPlugin`, and cached `metrics.py`.
+  - Decoupled body generator from head generator via `neck_base` `AttachmentPoint`.
+- **Services & API router (`python_backend/services/`, `python_backend/api/`):**
+  - Added `ModelService`, `PresetService` (sparse `schemaVersion: "1.0"` storage + automatic legacy `{face, body}` migration), `GenerationService`, and `APIRouter`.
+  - Added `/api/models/*` endpoints while preserving legacy `/api/*` compatibility routes.
+  - Updated `python_backend/server.py` to support `--models-dir` / `ANATOMIA_MODELS_DIR`.
+- **Schema-driven frontend (`src/`):**
+  - Updated `src/api/backendClient.ts` with typed model metadata fetchers and `/api/models/{id}/*` routing.
+  - Added `src/components/SchemaParameterControl.tsx`.
+  - Updated `ControlDock.tsx`, `ExportModal.tsx`, `Viewport3D.tsx`, and `App.tsx` to load `ModelDetail` and pass `extraValues`.
+- **Electron packaging (`package.json`):**
+  - Added `data/**/*` and `python_backend/**/*.py` (`!tests/**`) to `build.extraResources`.
+- **Regression test suite (`python_backend/tests/`):**
+  - Added `capture_baseline.py`, `fixtures/baseline.json` (11 cases), and `test_regression.py` (11 tests covering SHA-256 equivalence, caching, security, extensibility, preset migration, and HTTP API smoke tests).
+- **Documentation (`docs/`, `AGENTS.md`, `README.md`):**
+  - Created maintainable documentation suite reflecting the current implemented state.
+
+### Legacy Still Retained
+- Pre-refactor modules `python_backend/{face_generator.py,body_generator.py,obj_exporter.py,params.py}` remain on disk (unreferenced by `server.py`); `mesh_utils.py` is now a compatibility re-export shim.
+
+---
+
+## How to Maintain This Changelog
+
+When modifying Anatomia:
+1. Initialize Git if moving to long-term team development so commit history backs releases.
+2. Add user-visible or architectural changes under an `## [Unreleased]` section grouped by `Added`, `Changed`, `Fixed`, `Deprecated`, `Removed`, or `Security`.
+3. Reference affected files, API paths, or ADR numbers.
+4. When bumping `data/models/human/manifest.yaml` `model_version`, record matching parameter `migrations` entries and update `docs/architecture/DATA_MODEL.md`.
+5. Never invent past dates or claim tests passed without running them.

@@ -1,0 +1,118 @@
+# Generation Pipeline
+
+This document traces the **actual implemented** procedural mesh generation, caching, transport, rendering, and OBJ export pipeline.
+
+## End-to-End Flow
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant UI as ControlDock / App.tsx
+  participant VP as Viewport3D.tsx
+  participant Client as backendClient.ts
+  participant API as APIRouter / GenerationService
+  participant Comp as CompositionEngine
+  participant Head as HumanHeadPlugin
+  participant Body as HumanBodyPlugin
+
+  UI->>VP: Updated face/body/extra/appearance/resolution
+  VP->>VP: Debounce 65ms (skip on initial mount) + Abort previous
+  VP->>Client: generateCharacterMesh(...)
+  Client->>API: POST /api/models/human/generate
+  API->>API: Merge face < body < values & sanitize
+  API->>Comp: generate(model, values, GenerationOptions)
+  Comp->>Comp: Resolve deps & topological order [head, body]
+
+  alt Head cache miss
+    Comp->>Head: generate(model, params, options, {})
+    Head->>Head: compute_head_metrics() (cached CompiledMetricGraph)
+    Head->>Head: Build bust, ears, brows, lashes, eye transforms
+    Head->>Head: Emit neck_base AttachmentPoint
+    Head-->>Comp: ComponentOutput(head)
+    Comp->>Comp: MeshData.validate() & cache
+  else Head cache hit
+    Comp-->>Comp: Reuse cached ComponentOutput(head)
+  end
+
+  opt Body enabled
+    Comp->>Comp: Validate neck_base (name, kind, space)
+    alt Body cache miss
+      Comp->>Body: generate(model, params, options, {neck_base})
+      Body->>Body: compute_body_metrics() (cached CompiledMetricGraph)
+      Body->>Body: Build torso, leftArm, rightArm, leftLeg, rightLeg
+      Body-->>Comp: ComponentOutput(body)
+      Comp->>Comp: MeshData.validate() & cache
+    else Body cache hit
+      Comp-->>Comp: Reuse cached ComponentOutput(body)
+    end
+  end
+
+  Comp-->>API: AssemblyResult (cacheHits, cacheMisses, groundY, ms)
+  API->>API: Pack Float32/Uint32 arrays as base64 payloads
+  API-->>Client: JSON response (components + legacy head/body)
+  Client->>VP: Decoded THREE.BufferGeometry meshes
+  VP->>VP: Dispose old geometries, swap, re-ground floor, requestRender()
+```
+
+## Procedural Geometry Systems (What Actually Exists)
+
+### 1. Head & Bust (`python_backend/plugins/human/head.py`)
+`HumanHeadPlugin.generate()` consumes `anatomy.yaml` (`derivedHeadMetrics`, `eyebrows`, `eyelashes`, `ears`, `headSculpt`) and `profiles.yaml` (`head`):
+- **Cross-section lofting:** `_build_profile_stations()` constructs `ProfileStation` keyframes along the vertical profile (`s ∈ [0, 1]`), interpolated via Catmull-Rom splines (`_sample_station`). Cross-sections use asymmetric superellipse-like shaping (`_evaluate_cross_section`) with distinct front (`faceFlat`) and back (`backFullness`) exponents.
+- **Anatomical sculpting:** Per-vertex deformation applies localized Gaussian/smoothstep displacements for brow ridge, eye sockets/lids, nose bridge/bump/tip/nostrils, philtrum, lips (with vertex-color lip tint blended against `skin_tone_hex`, `lip_color_hex`, and `lip_intensity`), cheekbones, jaw angle, chin, Adam's apple, sternocleidomastoid/neck contours, and clavicles.
+- **Trimming for assembly:** When `options.include_body` is `True` (`trimForAssembly` capability), the bust terminates at the neck base instead of extending down to the shoulders/chest, and emits `neck_base` (`AttachmentPoint`, `kind="elliptic_ring"`, `space="world"`).
+- **Sub-meshes:**
+  - `bust` (head + neck, or head + bust when body disabled)
+  - `leftEar` / `rightEar` (`_build_ear_geometry()` placed via `_find_side_surface_x_at()`)
+  - `leftBrow` / `rightBrow` (`_build_eyebrow_geometry()` strand ribbons anchored via `_find_front_surface_at()`)
+  - `leftLash` / `rightLash` (`_build_eyelash_geometry()` upper/lower curved strand ribbons)
+- **Eye transforms (not a mesh from head plugin):** Returned in `metadata["leftEye"]` and `metadata["rightEye"]` as `{ "position": [x, y, z], "radius": r }`. Three.js renders these with a shared unit sphere scaled by `radius`; Wavefront OBJ export generates spheres using `build_uv_sphere()`.
+
+### 2. Full Body (`python_backend/plugins/human/body.py`)
+`HumanBodyPlugin.generate()` consumes `anatomy.yaml` (`derivedBodyMetrics`, `bodySculpt`), `profiles.yaml` (`body`), and the upstream `neck_base` `AttachmentPoint`:
+- **Torso (`_build_torso`):** 9-station Catmull-Rom loft (`LoftStation`) anchored directly to `neck_base.position` and `dimensions` (`rx`, `rzFront`, `rzBack`), deformed for clavicles, trapezius, pectorals, bust volume, waist/ribs, glutes, and pelvic cleft.
+- **Arms & Hands (`_build_arm`):** Lofted shoulder→elbow→wrist→palm tube plus 5 tapered articulated digits (4 fingers + thumb via `build_tapered_tube()`), merged via `merge_meshes()`.
+- **Legs & Feet (`_build_leg`):** Lofted hip→thigh→knee→calf→ankle→foot tube plus 5 tapered toes, merged via `merge_meshes()`.
+- **Grounding metadata:** Returns `soleY` and `topY` in `ComponentOutput.metadata`. `CompositionEngine` sets `ground_y = soleY` when `body` is present (else `head.bust.bbox_min[1]`).
+
+### 3. Shared Geometry Primitives (`python_backend/core/mesh.py`)
+- `MeshData` stores flat `array('f')` positions/uvs/normals/colors and `array('I')` triangle indices.
+- `finalize()` computes area-weighted smooth vertex normals (`compute_vertex_normals()`) and axis-aligned bounding box (`compute_bounding_box()`).
+- `validate()` verifies divisible-by-3 lengths, UV/normal/color counts, in-bounds indices, and finite bbox coordinates.
+- `to_payload()` base64-encodes little-endian binary buffers directly from `array.tobytes()`.
+
+### 4. Caching & Partial Regeneration (`python_backend/models/composition.py`)
+- Per-component LRU cache (`max_cache_entries = 32`), thread-safe via `threading.Lock`.
+- Cache key is SHA-256 of:
+  - model data fingerprint (`model_id`, `model_version`, `anatomy`, `profiles`, `resolutions`)
+  - component ID
+  - relevant parameter subset (`component == cid` OR `cid in affects_components` OR `scope == "global"`)
+  - capability-gated options (`resolution`; `trimForAssembly` for `include_body`; `lipTint` for lip/skin hex & intensity)
+  - serialized upstream attachments
+- **Practical effect:** Editing a body-only parameter (e.g., `waistWidth`, `armLength`) hits the cached `head` output and rebuilds only `body`. Editing a head parameter that shifts `neck_base` invalidates both `head` and `body`. *(Note: `height`, `muscleTone`, and `bodyWeight` are currently `scope: global`, so they also invalidate `head` — see [TECHNICAL_DEBT.md](../project/TECHNICAL_DEBT.md).)*
+
+### 5. Wavefront OBJ & MTL Export (`services/generation_service.py`)
+`GenerationService.export_obj()`:
+1. Reuses `CompositionEngine.generate(..., use_cache=True)` so exporting the current viewport state hits the component cache when resolution/parameters match.
+2. Formats named objects (`Head_Neck` or `Head_Bust`, `Ear_Left/Right`, `Eye_Left/Right`, `Eyebrow_Left/Right`, `Eyelash_Left/Right`, `Torso`, `Arm_Left/Right`, `Leg_Left/Right`, plus fallback `{cid}_{meshName}` for custom families) with 1-based `v/vt/vn` indices and `5` decimal places.
+3. Generates eyeballs on demand using `build_uv_sphere(radius, eyeSegs, eyeSegs, position, -pi/2)`.
+4. Optionally writes `.mtl` definitions from `data/models/human/materials.yaml` (`mtl` section: `Skin_Sculpt`, `Eye_Surface`, `Hair_Sculpt`).
+5. **Known scope:** Vertex colors (e.g., lip tint) are **not** exported to `.obj`/`.mtl`; `.mtl` uses static YAML material colors rather than the active UI finish/skin/lip/hair swatches.
+
+### 6. Rendering Pipeline (`src/components/Viewport3D.tsx`)
+- Decodes base64 buffers into `THREE.BufferGeometry` (`Float32Array` / `Uint32Array`).
+- Renders on-demand with `ACESFilmicToneMapping`, `RoomEnvironment` IBL, 5 lights (+ `RectAreaLight` on hardware GL), procedural `CanvasTexture` PBR maps (`src/three/materials.ts`), optional wireframe overlay (`scale: 1.0015`), and dynamic floor/plinth repositioning from `groundY`.
+- Uses `detectSoftwareGL()` to fall back cleanly on SwiftShader/llvmpipe environments.
+
+## Performance Baseline (Verified Locally)
+
+Measured by `python3 -m unittest discover -s python_backend/tests -v` on Python `3.11.2`:
+
+| Case | Vertices | Triangles | Refactored Time | Pre-Refactor Baseline (`baseline.json`) |
+| :--- | ---: | ---: | ---: | ---: |
+| `defaults_low_head` | 7,286 | 12,284 | 298.1 ms | 311.69 ms |
+| `defaults_medium_full` | 34,361 | 65,036 | 862.3 ms | 929.45 ms |
+| `defaults_high_head` | 31,654 | 60,448 | 1,067.2 ms | 1,403.85 ms |
+| `defaults_high_full` | 54,589 | 105,076 | 1,374.1 ms | 1,926.91 ms |
+
+Exact numerical equivalence holds across all 11 baseline cases (112/112 meshes, SHA-256 identical). See [TESTING.md](../development/TESTING.md) for anomalies in two `baseline.json` timing entries.

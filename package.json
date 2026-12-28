@@ -15,7 +15,11 @@
     "electron:build": "npm run build && electron-builder",
     "python:backend": "python3 python_backend/server.py --port 8765",
     "clean": "rm -rf dist release server.js",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "test": "npm run test:backend && npm run test:frontend && npm run test:e2e",
+    "test:backend": "python3 -m unittest discover -s python_backend/tests -v",
+    "test:frontend": "tsx --test tests/frontend/*.test.ts",
+    "test:e2e": "tsx --test tests/e2e/*.test.ts"
   },
   "build": {
     "appId": "com.anatomia.studio",
@@ -58,11 +62,9 @@
     }
   },
   "dependencies": {
-    "@google/genai": "^2.4.0",
     "@tailwindcss/vite": "^4.3.3",
     "@types/three": "^0.188.0",
     "@vitejs/plugin-react": "^6.1.1",
-    "dotenv": "^17.2.3",
     "express": "^4.21.2",
     "lucide-react": "^0.546.0",
     "react": "^19.0.1",

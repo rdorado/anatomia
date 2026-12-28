@@ -7,6 +7,9 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from .parameter_schema import CategoryDefinition, ParameterDefinition, SchemaValidationError
 
+VALID_MODEL_STATUSES: Tuple[str, ...] = ("published", "draft", "deprecated")
+DEFAULT_MODEL_STATUS = "published"
+
 
 @dataclass(frozen=True)
 class CoordinateSystemSpec:
@@ -152,6 +155,7 @@ class ModelDefinition:
     migrations: List[MigrationSpec]
     variation: Optional[str] = None
     source_dir: str = ""
+    status: str = DEFAULT_MODEL_STATUS
 
     def default_values(self) -> Dict[str, Any]:
         return {pid: pdef.default for pid, pdef in self.parameters.items()}
@@ -180,14 +184,17 @@ class ModelDefinition:
             "modelVersion": self.model_version,
             "family": self.family,
             "variation": self.variation,
+            "name": self.label,
             "label": self.label,
             "description": self.description,
+            "status": self.status,
             "plugin": self.plugin,
             "coordinateSystem": self.coordinate_system.to_json(),
             "capabilities": dict(self.capabilities),
             "resolutions": list(self.resolutions.keys()),
             "modes": [dict(m) for m in self.modes],
             "componentIds": list(self.components.keys()),
+            "components": [c.to_json() for c in self.components.values()],
         }
 
     def to_detail_json(self) -> Dict[str, Any]:

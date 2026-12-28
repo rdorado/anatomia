@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import sys
 from http import HTTPStatus
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import unquote
 
 from ..core.expressions import ExpressionError
@@ -38,7 +38,11 @@ class APIRouter:
         self.generation = generation_service
         self.default_model_id = default_model_id
 
-    def handle_get(self, path: str) -> Tuple[int, Dict[str, Any]]:
+    def handle_get(
+        self,
+        path: str,
+        query: Optional[Dict[str, List[str]]] = None,
+    ) -> Tuple[int, Dict[str, Any]]:
         if path == "/api/health":
             return HTTPStatus.OK, {
                 "status": "ok",
@@ -49,7 +53,18 @@ class APIRouter:
             }
 
         if path == "/api/models":
-            return HTTPStatus.OK, {"models": self.models.list_models()}
+            q = query or {}
+            status_vals = q.get("status")
+            status_filter = status_vals[0] if status_vals else None
+            pub_vals = q.get("publishedOnly")
+            published_only = bool(pub_vals and pub_vals[0].lower() in ("1", "true", "yes"))
+            try:
+                return HTTPStatus.OK, self.models.list_catalog(
+                    status=status_filter,
+                    published_only=published_only,
+                )
+            except ValueError as exc:
+                return HTTPStatus.BAD_REQUEST, {"error": str(exc)}
 
         parts = [unquote(p) for p in path.strip("/").split("/") if p]
         if len(parts) >= 3 and parts[0] == "api" and parts[1] == "models":

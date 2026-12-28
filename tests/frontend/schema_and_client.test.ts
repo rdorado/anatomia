@@ -6,6 +6,7 @@ import {
   createCustomPreset,
   exportObjOnBackend,
   fetchCustomPresets,
+  fetchModelCatalog,
   fetchModelDetail,
   fetchModels,
   generateCharacterMesh,
@@ -212,7 +213,34 @@ describe('backendClient API transport and mesh decoding', () => {
       calls.push({ url, method });
 
       if (url === '/api/models') {
-        return new Response(JSON.stringify({ models: [{ modelId: 'human' }] }), { status: 200 });
+        return new Response(
+          JSON.stringify({
+            models: [
+              { modelId: 'human', name: 'Human', label: 'Human', status: 'published', available: true, components: [] },
+              { modelId: 'draft-1', name: 'Draft', label: 'Draft', status: 'draft', available: true, components: [] },
+            ],
+            errors: [{ modelId: 'bad', code: 'invalid_model', error: 'Broken manifest' }],
+          }),
+          { status: 200 }
+        );
+      }
+      if (url === '/api/models?publishedOnly=true') {
+        return new Response(
+          JSON.stringify({
+            models: [{ modelId: 'human', name: 'Human', label: 'Human', status: 'published', available: true, components: [] }],
+            errors: [],
+          }),
+          { status: 200 }
+        );
+      }
+      if (url === '/api/models?status=draft') {
+        return new Response(
+          JSON.stringify({
+            models: [{ modelId: 'draft-1', name: 'Draft', label: 'Draft', status: 'draft', available: true, components: [] }],
+            errors: [],
+          }),
+          { status: 200 }
+        );
       }
       if (url === '/api/models/human') {
         return new Response(JSON.stringify({ modelId: 'human', parameters: [], presets: [] }), { status: 200 });
@@ -284,6 +312,20 @@ describe('backendClient API transport and mesh decoding', () => {
     }) as typeof fetch;
 
     try {
+      const catalog = await fetchModelCatalog();
+      assert.equal(catalog.models.length, 2);
+      assert.equal(catalog.errors.length, 1);
+      assert.equal(catalog.errors[0].code, 'invalid_model');
+
+      const published = await fetchModels({ publishedOnly: true });
+      assert.equal(published.length, 1);
+      assert.equal(published[0].modelId, 'human');
+      assert.equal(published[0].status, 'published');
+
+      const drafts = await fetchModels({ status: 'draft' });
+      assert.equal(drafts.length, 1);
+      assert.equal(drafts[0].modelId, 'draft-1');
+
       const models = await fetchModels();
       assert.equal(models[0].modelId, 'human');
 

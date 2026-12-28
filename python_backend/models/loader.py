@@ -9,6 +9,8 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 from ..core.expressions import CompiledMetricGraph, ExpressionError
 from ..core.serialization.yaml_loader import load_yaml_file
 from ..schemas.model_schema import (
+    DEFAULT_MODEL_STATUS,
+    VALID_MODEL_STATUSES,
     CoordinateSystemSpec,
     MigrationSpec,
     ModelDefinition,
@@ -189,6 +191,16 @@ def load_model_definition(model_dir: Path) -> ModelDefinition:
     if not isinstance(modes, list):
         raise SchemaValidationError(f"{manifest_path}: 'modes' must be a list.")
 
+    raw_status = manifest.get("status")
+    if raw_status is None:
+        status = DEFAULT_MODEL_STATUS
+    elif isinstance(raw_status, str) and raw_status.strip() in VALID_MODEL_STATUSES:
+        status = raw_status.strip()
+    else:
+        raise SchemaValidationError(
+            f"{manifest_path}: invalid status {raw_status!r}. Allowed: {list(VALID_MODEL_STATUSES)}."
+        )
+
     return ModelDefinition(
         schema_version=manifest["schema_version"],
         model_id=manifest["model_id"],
@@ -211,6 +223,7 @@ def load_model_definition(model_dir: Path) -> ModelDefinition:
         presets=presets,
         migrations=migrations,
         source_dir=str(model_dir),
+        status=status,
     )
 
 

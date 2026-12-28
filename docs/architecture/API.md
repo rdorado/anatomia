@@ -19,7 +19,7 @@ All HTTP endpoints are served by `python_backend/server.py` (`ThreadingHTTPServe
 | Method | Path | Description |
 | :--- | :--- | :--- |
 | `GET` | `/api/health` | Health check: `{ status, engine: "python", pythonVersion, presetsFile, models }` |
-| `GET` | `/api/models` | List discovered YAML models: `{ models: ModelSummary[] }` |
+| `GET` | `/api/models` | List discovered YAML model catalog: `{ models: ModelSummary[], errors: ModelCatalogError[] }`. Supports optional `?status=published\|draft\|deprecated` and `?publishedOnly=true\|1\|yes` (invalid `status` returns `400`). |
 | `GET` | `/api/models/{id}` | Full `ModelDetail`: summary + `categories`, `parameters`, `components`, `materials`, `presets` |
 | `GET` | `/api/models/{id}/parameters` | `{ modelId, modelVersion, categories, parameters, defaults }` |
 | `GET` | `/api/models/{id}/components` | `{ modelId, modelVersion, components }` |
@@ -48,6 +48,15 @@ All forward to the same services targeting `DEFAULT_MODEL_ID = "human"`:
 | `POST` | `/api/export/obj` | `POST /api/models/human/export/obj` |
 
 ## Key Request & Response Shapes
+
+### `GET /api/models`
+Optional query parameters:
+- `status`: `published`, `draft`, or `deprecated` (invalid value returns HTTP `400`).
+- `publishedOnly`: `true`, `1`, or `yes` to return only published models.
+
+**Response body:**
+- `models`: array of canonical `ModelSummary` objects preserving all existing fields (`schemaVersion`, `modelId`, `modelVersion`, `family`, `variation`, `label`, `description`, `plugin`, `coordinateSystem`, `capabilities`, `resolutions`, `modes`, `componentIds`) plus `name`, `status` (defaults to `"published"` when omitted from manifest), `available` (`true`), and `components` (full component metadata descriptors).
+- `errors`: array of controlled `ModelCatalogError` objects isolating broken entries without failing the catalog or `/api/health`. Error codes: `duplicate_model_id`, `plugin_unavailable`, `invalid_model`.
 
 ### `POST /api/models/{id}/generate`
 **Request body:**

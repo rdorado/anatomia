@@ -112,14 +112,30 @@ export interface ModelPresetDTO extends CharacterPreset {
   values?: Record<string, ModelParameterValue>;
 }
 
+export type ModelStatus = 'published' | 'draft' | 'deprecated';
+
+export interface ModelCatalogError {
+  modelId: string;
+  code: string;
+  error: string;
+}
+
+export interface ModelCatalogFilter {
+  status?: ModelStatus;
+  publishedOnly?: boolean;
+}
+
 export interface ModelSummary {
   schemaVersion: string;
   modelId: string;
   modelVersion: string;
   family: string;
   variation?: string | null;
+  name?: string;
   label: string;
   description: string;
+  status?: ModelStatus;
+  available?: boolean;
   plugin: string;
   coordinateSystem: {
     units: string;
@@ -132,6 +148,12 @@ export interface ModelSummary {
   resolutions: MeshResolution[];
   modes: ModelModeSchema[];
   componentIds: string[];
+  components?: ComponentDescriptorSchema[];
+}
+
+export interface ModelCatalogResponse {
+  models: ModelSummary[];
+  errors: ModelCatalogError[];
 }
 
 export interface ModelDetail extends ModelSummary {
@@ -193,11 +215,29 @@ async function apiRequest<T>(
   return (await res.json()) as T;
 }
 
-export async function fetchModels(): Promise<ModelSummary[]> {
-  const res = await apiRequest<{ models: ModelSummary[] }>('/api/models', {
+export async function fetchModelCatalog(
+  filter?: ModelCatalogFilter
+): Promise<ModelCatalogResponse> {
+  const params = new URLSearchParams();
+  if (filter?.publishedOnly) {
+    params.set('publishedOnly', 'true');
+  } else if (filter?.status) {
+    params.set('status', filter.status);
+  }
+  const qs = params.toString();
+  const path = qs ? `/api/models?${qs}` : '/api/models';
+  const res = await apiRequest<Partial<ModelCatalogResponse>>(path, {
     method: 'GET',
   });
-  return Array.isArray(res.models) ? res.models : [];
+  return {
+    models: Array.isArray(res.models) ? res.models : [],
+    errors: Array.isArray(res.errors) ? res.errors : [],
+  };
+}
+
+export async function fetchModels(filter?: ModelCatalogFilter): Promise<ModelSummary[]> {
+  const catalog = await fetchModelCatalog(filter);
+  return catalog.models;
 }
 
 export async function fetchModelDetail(modelId = 'human'): Promise<ModelDetail> {

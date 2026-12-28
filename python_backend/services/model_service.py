@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
-from ..models.loader import ModelLoader
-from ..models.registry import PluginRegistry
-from ..schemas.model_schema import ModelDefinition
+from ..core.expressions import ExpressionError
+from ..core.serialization.yaml_loader import YAMLLoadError
+from ..models.loader import ModelLoader, ModelNotFoundError
+from ..models.registry import PluginNotFoundError, PluginRegistry
+from ..schemas.model_schema import ModelDefinition, VALID_MODEL_STATUSES
+from ..schemas.parameter_schema import SchemaValidationError
 
 
 class ModelService:
@@ -16,12 +19,84 @@ class ModelService:
         self._loader = loader
         self._registry = registry
 
-    def list_models(self) -> List[Dict[str, Any]]:
-        summaries: List[Dict[str, Any]] = []
-        for model_id in self._loader.list_model_ids():
-            model = self._loader.load(model_id)
-            summaries.append(model.to_summary_json())
-        return summaries
+    def _check_plugin_availability(self, model: ModelDefinition) -> None:
+        """Ensure the model's family and component plugins are registered."""
+        self._registry.get_family(model.plugin)
+        for comp in model.components.values():
+            self._registry.get_component(comp.plugin)
+
+    def _normalize_status_filter(self, status: Optional[str]) -> Optional[str]:
+        if status is None:
+            return None
+        cleaned = status.strip()
+        if not cleaned:
+            return None
+        if cleaned not in VALID_MODEL_STATUSES:
+            raise ValueError(
+                f"Invalid status filter '{cleaned}'. Allowed: {sorted(VALID_MODEL_STATUSES)}."
+            )
+        return cleaned
+
+    def list_catalog(
+        self,
+        status: Optional[str] = None,
+        published_only: bool = False,
+    ) -> Dict[str, Any]:
+        """Discover, validate, and optionally filter all models under the models directory."""
+        status_filter = "published" if published_only else self._normalize_status_filter(status)
+
+        models: List[Dict[str, Any]] = []
+        errors: List[Dict[str, str]] = []
+        seen_ids: Dict[str, str] = {}
+
+        for dir_name in self._loader.list_model_ids():
+            try:
+                model = self._loader.load(dir_name)
+                if model.model_id in seen_ids:
+                    errors.append({
+                        "modelId": dir_name,
+                        "code": "duplicate_model_id",
+                        "error": (
+                            f"Duplicate model_id '{model.model_id}' also declared by "
+                            f"'{seen_ids[model.model_id]}'."
+                        ),
+                    })
+                    continue
+                self._check_plugin_availability(model)
+            except PluginNotFoundError as exc:
+                errors.append({
+                    "modelId": dir_name,
+                    "code": "plugin_unavailable",
+                    "error": str(exc),
+                })
+                continue
+            except (SchemaValidationError, YAMLLoadError, ExpressionError, ModelNotFoundError) as exc:
+                errors.append({
+                    "modelId": dir_name,
+                    "code": "invalid_model",
+                    "error": str(exc),
+                })
+                continue
+
+            seen_ids[model.model_id] = dir_name
+            if status_filter is not None and model.status != status_filter:
+                continue
+
+            summary = model.to_summary_json()
+            summary["available"] = True
+            models.append(summary)
+
+        return {"models": models, "errors": errors}
+
+    def list_models(
+        self,
+        status: Optional[str] = None,
+        published_only: bool = False,
+    ) -> List[Dict[str, Any]]:
+        return self.list_catalog(status=status, published_only=published_only)["models"]
+
+    def list_published_models(self) -> List[Dict[str, Any]]:
+        return self.list_models(published_only=True)
 
     def get_model(self, model_id: str) -> ModelDefinition:
         return self._loader.load(model_id)

@@ -2,6 +2,35 @@
 
 > **Git history notice:** This workspace does not contain a `.git` repository (`git log` returns `fatal: not a git repository`). No historical commits or release dates can be reconstructed from Git. Entries below reflect only changes directly evidenced by the current codebase and documentation.
 
+## [ANAT-201 — Model Catalog Contract and Discovery] — 2026-12-28
+
+### Added
+- Canonical model status lifecycle (`published`, `draft`, `deprecated`; defaulting omitted manifest `status` to `published` so `data/models/human/manifest.yaml` remains unchanged) in `python_backend/schemas/model_schema.py` and `python_backend/models/loader.py`.
+- Extended `ModelDefinition.to_summary_json()` with `name`, `status`, and `components` alongside existing fields (`label`, `componentIds`, `capabilities`, etc.).
+- Catalog discovery, validation, and filtering in `python_backend/services/model_service.py`: `list_catalog(status, published_only)` returning `{ models, errors }` with `available: true` on valid entries, `duplicate_model_id` detection, `PluginRegistry` availability checks (`plugin_unavailable`), and corrupt model isolation (`invalid_model`); added `list_published_models()`.
+- Query parameter forwarding in `python_backend/server.py` (`parse_qs`) and `python_backend/api/router.py` (`GET /api/models?status=&publishedOnly=`, returning `400` on invalid `status`).
+- Frontend catalog types and `fetchModelCatalog(filter?)` in `src/api/backendClient.ts` (`fetchModels(filter?)` now delegates to it).
+- Automated backend tests in `python_backend/tests/test_model_catalog.py` (3 tests; 44 total backend tests) and expanded catalog assertions in `tests/frontend/schema_and_client.test.ts`.
+
+### Unchanged
+- `data/models/human/manifest.yaml`, procedural geometry algorithms, `baseline.json`, and `App.tsx` selection state (model selection UI is deferred to ANAT-202–207).
+
+---
+
+## [Milestone 1.3 — Developer Mode Infrastructure] — 2026-12-28
+
+### Added
+- Workspace architecture under `src/workspaces/`: `WorkspaceTypes.ts`, `WorkspaceManager.tsx` (`WorkspaceSelector` + `WorkspaceManager`), `sculpt/SculptWorkspace.tsx`, and `developer/{DeveloperWorkspaceState.ts,DeveloperToolbar.tsx,DeveloperWorkspace.tsx}`.
+- Top-level `Sculpt | Developer` workspace navigation in `src/App.tsx` (defaulting to `sculpt`, hiding Sculpt camera/export chrome in Developer Mode, scoping Sculpt keyboard shortcuts to `activeWorkspace === 'sculpt'`).
+- Shared `ViewportConfiguration` support in `src/components/Viewport3D.tsx` (`workspace`, `showGrid`, `showAxes`) with per-workspace saved camera state, `GridHelper`/`AxesHelper` for Developer Mode, and zero geometry disposal or regeneration on switch.
+- Frontend tests in `tests/frontend/workspaces.test.ts` (7 new tests; 11 total frontend tests, 41 backend, 1 E2E).
+- Architecture documentation: [`DEVELOPER_MODE.md`](../architecture/DEVELOPER_MODE.md).
+
+### Unchanged
+- Zero Python backend or API endpoint changes; no Phase 2 mesh import, selection, binding, or deformation functionality introduced.
+
+---
+
 ## [Milestone 1.2 — Architecture and Data Integrity Validation] — 2026-12-28
 
 ### Fixed

@@ -12,7 +12,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, Optional
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 # Support running both as `python3 -m python_backend.server` and `python3 python_backend/server.py`
 if __package__ in (None, ""):
@@ -122,9 +122,11 @@ class AnatomiaRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self) -> None:  # noqa: N802
-        path = urlparse(self.path).path.rstrip("/") or "/"
+        parsed = urlparse(self.path)
+        path = parsed.path.rstrip("/") or "/"
+        query = parse_qs(parsed.query)
         try:
-            status, payload = self.router.handle_get(path)
+            status, payload = self.router.handle_get(path, query=query)
             self._send_json(status, payload)
         except Exception as exc:  # pragma: no cover - defensive runtime boundary
             sys.stderr.write(f"[anatomia-python] GET {path} error: {exc}\n")

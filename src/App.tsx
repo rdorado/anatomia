@@ -6,8 +6,18 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Download } from 'lucide-react';
 import Viewport3D, { MeshStats } from './components/Viewport3D';
-import ControlDock from './components/ControlDock';
-import ExportModal from './components/ExportModal';
+import WorkspaceManager, { WorkspaceSelector } from './workspaces/WorkspaceManager';
+import {
+  DEFAULT_WORKSPACE,
+  getViewportConfigForWorkspace,
+  type WorkspaceId,
+} from './workspaces/WorkspaceTypes';
+import SculptWorkspace from './workspaces/sculpt/SculptWorkspace';
+import DeveloperWorkspace from './workspaces/developer/DeveloperWorkspace';
+import {
+  createInitialDeveloperState,
+  type DeveloperWorkspaceState,
+} from './workspaces/developer/DeveloperWorkspaceState';
 import {
   BODY_SLIDERS,
   BodyParams,
@@ -50,6 +60,10 @@ interface HistorySnapshot extends CharacterParams {
 }
 
 export default function App() {
+  const [activeWorkspace, setActiveWorkspace] = useState<WorkspaceId>(DEFAULT_WORKSPACE);
+  const [developerState, setDeveloperState] = useState<DeveloperWorkspaceState>(() =>
+    createInitialDeveloperState()
+  );
   const [modelDetail, setModelDetail] = useState<ModelDetail | null>(null);
   const [face, setFace] = useState<FaceParams>(() => ({ ...DEFAULT_FACE_PARAMS }));
   const [body, setBody] = useState<BodyParams>(() => ({ ...DEFAULT_BODY_PARAMS }));
@@ -337,8 +351,9 @@ export default function App() {
     [modelDetail]
   );
 
-  // Studio keyboard shortcuts
+  // Studio keyboard shortcuts (scoped strictly to Sculpt Mode)
   useEffect(() => {
+    if (activeWorkspace !== 'sculpt') return;
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       if (
@@ -372,11 +387,14 @@ export default function App() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [exportOpen, handleSelectCamera, handleUndo]);
+  }, [activeWorkspace, exportOpen, handleSelectCamera, handleUndo]);
+
+  const viewportConfig = getViewportConfigForWorkspace(activeWorkspace);
+  const isSculptWorkspace = activeWorkspace === 'sculpt';
 
   return (
     <div className="relative h-screen w-screen overflow-hidden bg-[#141518] text-[#eceef2]">
-      {/* Full-Viewport 3D Studio Canvas */}
+      {/* Shared Full-Viewport 3D Studio Canvas */}
       <div className="fixed inset-0 z-0">
         <Viewport3D
           modelId={modelDetail?.modelId || 'human'}
@@ -388,95 +406,108 @@ export default function App() {
           cameraView={cameraView}
           cameraTrigger={cameraTrigger}
           dockOpen={dockOpen}
+          viewportConfig={viewportConfig}
           onStatsChange={setMeshStats}
         />
       </div>
 
-      {/* Top Navigation Bar (Strict 3-zone contract: Wordmark | Camera Links | Export Action) */}
-      <header className="pointer-events-none fixed inset-x-0 top-0 z-20 flex items-center justify-between gap-8 px-6 py-4">
-        <div className="pointer-events-auto font-display text-base font-semibold tracking-tight text-[#eceef2] whitespace-nowrap shrink-0">
-          Anatomia
+      {/* Top Navigation Bar (Wordmark + Workspace Selector | Context Links | Primary Action) */}
+      <header className="pointer-events-none fixed inset-x-0 top-0 z-20 flex h-[60px] items-center justify-between gap-6 px-6">
+        <div className="pointer-events-auto flex items-center gap-4 shrink-0">
+          <div className="font-display text-base font-semibold tracking-tight text-[#eceef2] whitespace-nowrap shrink-0">
+            Anatomia
+          </div>
+          <WorkspaceSelector
+            activeWorkspace={activeWorkspace}
+            onSelectWorkspace={setActiveWorkspace}
+          />
         </div>
 
-        <nav
-          aria-label="Camera views"
-          className="pointer-events-auto hidden sm:flex items-center gap-5 text-xs font-medium"
-        >
-          {CAMERA_NAV_ITEMS.map((item) => {
-            const active = cameraView === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => handleSelectCamera(item.id)}
-                className={`relative py-1 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-                  active ? 'text-[#eceef2]' : 'text-[#8c93a0] hover:text-[#dce0e8]'
-                }`}
-              >
-                {item.label}
-                {active && (
-                  <span className="absolute inset-x-0 -bottom-0.5 h-[1.5px] bg-[#d98a5c]" />
-                )}
-              </button>
-            );
-          })}
-        </nav>
+        {isSculptWorkspace ? (
+          <nav
+            aria-label="Camera views"
+            className="pointer-events-auto hidden sm:flex items-center gap-5 text-xs font-medium"
+          >
+            {CAMERA_NAV_ITEMS.map((item) => {
+              const active = cameraView === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => handleSelectCamera(item.id)}
+                  className={`relative py-1 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                    active ? 'text-[#eceef2]' : 'text-[#8c93a0] hover:text-[#dce0e8]'
+                  }`}
+                >
+                  {item.label}
+                  {active && (
+                    <span className="absolute inset-x-0 -bottom-0.5 h-[1.5px] bg-[#d98a5c]" />
+                  )}
+                </button>
+              );
+            })}
+          </nav>
+        ) : (
+          <div className="hidden sm:block text-xs font-medium text-[#8c93a0] whitespace-nowrap">
+            Authoring Shell · Read-only Preview
+          </div>
+        )}
 
-        <button
-          type="button"
-          onClick={() => setExportOpen(true)}
-          className="pointer-events-auto flex items-center gap-2 rounded-lg bg-[#d98a5c] px-4 py-2 text-xs font-semibold text-[#141518] hover:bg-[#e59a6e] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-        >
-          <Download className="h-3.5 w-3.5" />
-          <span>Export OBJ</span>
-        </button>
+        {isSculptWorkspace ? (
+          <button
+            type="button"
+            onClick={() => setExportOpen(true)}
+            className="pointer-events-auto flex items-center gap-2 rounded-lg bg-[#d98a5c] px-4 py-2 text-xs font-semibold text-[#141518] hover:bg-[#e59a6e] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Download className="h-3.5 w-3.5" />
+            <span>Export OBJ</span>
+          </button>
+        ) : (
+          <div className="w-[108px] shrink-0" aria-hidden="true" />
+        )}
       </header>
 
-      {/* Collapsible Bottom Sculpting Dock */}
-      <ControlDock
-        open={dockOpen}
-        onToggleOpen={() => setDockOpen((o) => !o)}
-        modelDetail={modelDetail}
-        sculptMode={sculptMode}
-        onSelectMode={handleSelectMode}
-        activeCategory={activeCategory}
-        onSelectCategory={setActiveCategory}
-        face={face}
-        body={body}
-        extraValues={extraValues}
-        onChangeFaceParam={handleChangeFaceParam}
-        onChangeBodyParam={handleChangeBodyParam}
-        onChangeExtraParam={handleChangeExtraParam}
-        onCommitCharacter={handleCommitCharacter}
-        onResetCategory={handleResetCategory}
-        onResetAll={handleResetAll}
-        onRandomize={handleRandomize}
-        onUndo={handleUndo}
-        canUndo={history.length > 0}
-        appearance={appearance}
-        onChangeAppearance={handleChangeAppearance}
-        resolution={resolution}
-        onChangeResolution={setResolution}
-        customPresets={customPresets}
-        onSavePreset={handleSavePreset}
-        onDeletePreset={handleDeletePreset}
-        meshStats={meshStats}
-      />
-
-      {/* Export OBJ Dialog */}
-      <ExportModal
-        open={exportOpen}
-        onClose={() => setExportOpen(false)}
-        modelDetail={modelDetail}
-        face={face}
-        body={body}
-        extraValues={extraValues}
-        defaultResolution={resolution}
-        defaultIncludeBody={appearance.showBody}
-        defaultIncludeEars={appearance.showEars}
-        defaultIncludeEyes={appearance.showEyes}
-        defaultIncludeBrows={appearance.showBrows}
-        defaultIncludeLashes={appearance.showLashes}
+      <WorkspaceManager
+        activeWorkspace={activeWorkspace}
+        sculptWorkspace={
+          <SculptWorkspace
+            dockOpen={dockOpen}
+            onToggleDockOpen={() => setDockOpen((o) => !o)}
+            exportOpen={exportOpen}
+            onCloseExport={() => setExportOpen(false)}
+            modelDetail={modelDetail}
+            sculptMode={sculptMode}
+            onSelectMode={handleSelectMode}
+            activeCategory={activeCategory}
+            onSelectCategory={setActiveCategory}
+            face={face}
+            body={body}
+            extraValues={extraValues}
+            onChangeFaceParam={handleChangeFaceParam}
+            onChangeBodyParam={handleChangeBodyParam}
+            onChangeExtraParam={handleChangeExtraParam}
+            onCommitCharacter={handleCommitCharacter}
+            onResetCategory={handleResetCategory}
+            onResetAll={handleResetAll}
+            onRandomize={handleRandomize}
+            onUndo={handleUndo}
+            canUndo={history.length > 0}
+            appearance={appearance}
+            onChangeAppearance={handleChangeAppearance}
+            resolution={resolution}
+            onChangeResolution={setResolution}
+            customPresets={customPresets}
+            onSavePreset={handleSavePreset}
+            onDeletePreset={handleDeletePreset}
+            meshStats={meshStats}
+          />
+        }
+        developerWorkspace={
+          <DeveloperWorkspace
+            state={developerState}
+            onUpdateState={setDeveloperState}
+          />
+        }
       />
     </div>
   );

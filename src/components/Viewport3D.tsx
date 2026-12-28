@@ -20,6 +20,12 @@ import {
   createProceduralTextures,
 } from '../three/materials';
 
+import {
+  DEFAULT_SCULPT_VIEWPORT_CONFIG,
+  type ViewportConfiguration,
+  type WorkspaceId,
+} from '../workspaces/WorkspaceTypes';
+
 export interface MeshStats {
   vertices: number;
   triangles: number;
@@ -35,6 +41,7 @@ interface Viewport3DProps {
   cameraView: CameraViewId;
   cameraTrigger: number;
   dockOpen: boolean;
+  viewportConfig?: ViewportConfiguration;
   onStatsChange?: (stats: MeshStats) => void;
 }
 
@@ -90,6 +97,7 @@ export default function Viewport3D({
   cameraView,
   cameraTrigger,
   dockOpen,
+  viewportConfig = DEFAULT_SCULPT_VIEWPORT_CONFIG,
   onStatsChange,
 }: Viewport3DProps) {
   const mountRef = useRef<HTMLDivElement | null>(null);
@@ -108,13 +116,34 @@ export default function Viewport3D({
     updateAppearance: (app: MaterialAppearance) => void;
     setCameraPreset: (view: CameraViewId, isDockOpen: boolean, isBody: boolean) => void;
     setDockOffset: (isDockOpen: boolean, isBody: boolean) => void;
+    applyViewportConfig: (cfg: ViewportConfiguration) => void;
   } | null>(null);
 
   const onStatsRef = useRef(onStatsChange);
   onStatsRef.current = onStatsChange;
 
-  const latestPropsRef = useRef({ modelId, face, body, extraValues, appearance, resolution, dockOpen, cameraView });
-  latestPropsRef.current = { modelId, face, body, extraValues, appearance, resolution, dockOpen, cameraView };
+  const latestPropsRef = useRef({
+    modelId,
+    face,
+    body,
+    extraValues,
+    appearance,
+    resolution,
+    dockOpen,
+    cameraView,
+    viewportConfig,
+  });
+  latestPropsRef.current = {
+    modelId,
+    face,
+    body,
+    extraValues,
+    appearance,
+    resolution,
+    dockOpen,
+    cameraView,
+    viewportConfig,
+  };
 
   useEffect(() => {
     const container = mountRef.current;
@@ -262,6 +291,26 @@ export default function Viewport3D({
     const characterGroup = new THREE.Group();
     scene.add(characterGroup);
 
+    // Developer Mode reference helpers (grid & origin axes; read-only, no selection)
+    const devHelpersGroup = new THREE.Group();
+    const devGrid = new THREE.GridHelper(12, 12, '#3d4452', '#242832');
+    const devAxes = new THREE.AxesHelper(2.2);
+    devHelpersGroup.add(devGrid, devAxes);
+    devHelpersGroup.visible = false;
+    scene.add(devHelpersGroup);
+
+    let currentWorkspace: WorkspaceId = 'sculpt';
+    const cameraStates: Record<WorkspaceId, { pos: THREE.Vector3; target: THREE.Vector3 }> = {
+      sculpt: {
+        pos: camera.position.clone(),
+        target: controls.target.clone(),
+      },
+      developer: {
+        pos: new THREE.Vector3(5.2, 3.6, 5.8),
+        target: new THREE.Vector3(0, 0, 0),
+      },
+    };
+
     // Materials
     let headMat = createHeadMaterial(
       latestPropsRef.current.appearance.finish,
@@ -359,7 +408,7 @@ export default function Viewport3D({
 
     const updateLightingAndFloor = (isBody: boolean, groundY: number) => {
       if (isBody) {
-        fog.density = 0.011;
+        if (currentWorkspace === 'sculpt') fog.density = 0.011;
         floorGroup.scale.set(2.3, 1, 2.3);
         floorGroup.position.y = groundY + 1.78;
         if (!isSoftwareGl) {
@@ -375,7 +424,7 @@ export default function Viewport3D({
           keyLight.shadow.camera.updateProjectionMatrix();
         }
       } else {
-        fog.density = 0.055;
+        if (currentWorkspace === 'sculpt') fog.density = 0.055;
         floorGroup.scale.set(1, 1, 1);
         floorGroup.position.y = groundY + 1.78;
         if (!isSoftwareGl) {
@@ -720,11 +769,33 @@ export default function Viewport3D({
       requestRender();
     };
 
+    const applyViewportConfig = (cfg: ViewportConfiguration) => {
+      const nextWorkspace = cfg.workspace;
+      if (nextWorkspace !== currentWorkspace) {
+        cameraStates[currentWorkspace].pos.copy(camera.position);
+        cameraStates[currentWorkspace].target.copy(controls.target);
+        currentWorkspace = nextWorkspace;
+        camera.position.copy(cameraStates[nextWorkspace].pos);
+        controls.target.copy(cameraStates[nextWorkspace].target);
+        transitionActive = false;
+        controls.update();
+      }
+      const isDev = nextWorkspace === 'developer';
+      characterGroup.visible = !isDev;
+      floorGroup.visible = !isDev;
+      devHelpersGroup.visible = isDev;
+      devGrid.visible = isDev && Boolean(cfg.showGrid);
+      devAxes.visible = isDev && Boolean(cfg.showAxes);
+      fog.density = isDev ? 0.025 : latestPropsRef.current.appearance.showBody ? 0.011 : 0.055;
+      requestRender();
+    };
+
     apiRef.current = {
       rebuildGeometry,
       updateAppearance,
       setCameraPreset,
       setDockOffset,
+      applyViewportConfig,
     };
 
     rebuildGeometry(
@@ -801,6 +872,18 @@ export default function Viewport3D({
       plinthMat.dispose();
       ringGeo.dispose();
       ringMat.dispose();
+      devGrid.geometry.dispose();
+      if (Array.isArray(devGrid.material)) {
+        devGrid.material.forEach((m) => m.dispose());
+      } else {
+        devGrid.material.dispose();
+      }
+      devAxes.geometry.dispose();
+      if (Array.isArray(devAxes.material)) {
+        devAxes.material.forEach((m) => m.dispose());
+      } else {
+        devAxes.material.dispose();
+      }
       headMat.dispose();
       eyeMat.dispose();
       hairMat.dispose();
@@ -861,11 +944,21 @@ export default function Viewport3D({
     apiRef.current?.setDockOffset(dockOpen, appearance.showBody);
   }, [dockOpen]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // Switch shared viewport configuration without regenerating Sculpt geometry
+  const mountedViewportRef = useRef(false);
+  useEffect(() => {
+    if (!mountedViewportRef.current) {
+      mountedViewportRef.current = true;
+      if (viewportConfig.workspace === 'sculpt') return;
+    }
+    apiRef.current?.applyViewportConfig(viewportConfig);
+  }, [viewportConfig.workspace, viewportConfig.showGrid, viewportConfig.showAxes]); // eslint-disable-line react-hooks/exhaustive-deps
+
   return (
     <div className="relative h-full w-full overflow-hidden bg-[#141518]">
       <div ref={mountRef} className="h-full w-full" />
 
-      {backendError && !contextLost && (
+      {backendError && !contextLost && viewportConfig.workspace === 'sculpt' && (
         <div className="pointer-events-auto fixed left-1/2 top-16 z-30 -translate-x-1/2 rounded-lg border border-red-400/30 bg-[#221618]/95 px-4 py-2 text-xs text-red-200 shadow-lg">
           {backendError}
         </div>

@@ -115,6 +115,25 @@ class PersistenceAndMigrationTests(unittest.TestCase):
         self.assertNotIn("deprecatedParam", migrated)
         self.assertEqual(migrated["chinWidth"], 0.2)
 
+    def test_create_preset_rejects_unknown_params_and_invalid_values(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = PresetService(tmp)
+            pfile = Path(svc.storage_path())
+
+            with self.assertRaisesRegex(ValueError, "unknownFoo"):
+                svc.create_preset(self.model, name="Bad1", raw_values={"unknownFoo": 0.2})
+            with self.assertRaisesRegex(ValueError, "unknownFace"):
+                svc.create_preset(self.model, name="Bad2", face={"unknownFace": 0.2})
+            with self.assertRaisesRegex(ValueError, "unknownBody"):
+                svc.create_preset(self.model, name="Bad3", body={"unknownBody": 0.2})
+
+            for bad_val in (5.0, float("nan"), float("inf"), True, "high"):
+                with self.assertRaisesRegex(ValueError, "gender", msg=str(bad_val)):
+                    svc.create_preset(self.model, name="BadVal", raw_values={"gender": bad_val})
+
+            # Rejected calls must never create or corrupt presets.json
+            self.assertFalse(pfile.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -94,7 +94,7 @@ export default function SchemaParameterControl({
   }
 
   if (def.type === 'enum' && Array.isArray(def.options) && def.options.length > 0) {
-    const current = String(value ?? def.default ?? def.options[0]);
+    const current = String(value ?? def.default ?? def.options[0].value);
     if (def.options.length <= 3) {
       return (
         <div className="flex flex-col gap-1 min-w-0">
@@ -108,16 +108,16 @@ export default function SchemaParameterControl({
           <div className="flex items-center gap-0.5 rounded-md bg-[#111216] p-0.5 border border-white/[0.07]">
             {def.options.map((opt) => (
               <button
-                key={opt}
+                key={opt.value}
                 type="button"
-                onClick={() => onChange(opt)}
-                className={`flex-1 px-2 py-0.5 rounded text-[11px] font-medium capitalize truncate transition-colors cursor-pointer ${
-                  current === opt
+                onClick={() => onChange(opt.value)}
+                className={`flex-1 px-2 py-0.5 rounded text-[11px] font-medium truncate transition-colors cursor-pointer ${
+                  current === opt.value
                     ? 'bg-white/[0.14] text-[#eceef2]'
                     : 'text-[#89909e] hover:text-[#dce0e8]'
                 }`}
               >
-                {opt}
+                {opt.label}
               </button>
             ))}
           </div>
@@ -141,8 +141,8 @@ export default function SchemaParameterControl({
           className="rounded-md border border-white/12 bg-[#111216] px-2 py-1 text-[11px] text-[#eceef2] focus:border-[#d98a5c] focus:outline-none"
         >
           {def.options.map((opt) => (
-            <option key={opt} value={opt}>
-              {opt}
+            <option key={opt.value} value={opt.value}>
+              {opt.label}
             </option>
           ))}
         </select>

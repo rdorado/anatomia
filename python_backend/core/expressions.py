@@ -125,17 +125,34 @@ def _eval_node(node: ast.AST, env: Dict[str, float], metric_name: str) -> float:
         right = _eval_node(node.right, env, metric_name)
         if isinstance(node.op, ast.Div) and right == 0.0:
             raise ExpressionError(f"Metric '{metric_name}': division by zero.")
-        val = _BIN_OPS[type(node.op)](left, right)
+        try:
+            val = float(_BIN_OPS[type(node.op)](left, right))
+        except ZeroDivisionError as exc:
+            raise ExpressionError(f"Metric '{metric_name}': division by zero.") from exc
+        except OverflowError as exc:
+            raise ExpressionError(f"Metric '{metric_name}': arithmetic overflow.") from exc
+        except ValueError as exc:
+            raise ExpressionError(f"Metric '{metric_name}': invalid arithmetic domain: {exc}.") from exc
         if not math.isfinite(val):
             raise ExpressionError(f"Metric '{metric_name}': non-finite arithmetic result.")
         return val
     if isinstance(node, ast.UnaryOp):
-        return _UNARY_OPS[type(node.op)](_eval_node(node.operand, env, metric_name))
+        val = float(_UNARY_OPS[type(node.op)](_eval_node(node.operand, env, metric_name)))
+        if not math.isfinite(val):
+            raise ExpressionError(f"Metric '{metric_name}': non-finite unary result.")
+        return val
     if isinstance(node, ast.Call):
         assert isinstance(node.func, ast.Name)
         fn, _ = _SAFE_FUNCS[node.func.id]
         args = [_eval_node(a, env, metric_name) for a in node.args]
-        val = float(fn(*args))
+        try:
+            val = float(fn(*args))
+        except ZeroDivisionError as exc:
+            raise ExpressionError(f"Metric '{metric_name}': division by zero in '{node.func.id}'.") from exc
+        except OverflowError as exc:
+            raise ExpressionError(f"Metric '{metric_name}': arithmetic overflow in '{node.func.id}'.") from exc
+        except ValueError as exc:
+            raise ExpressionError(f"Metric '{metric_name}': invalid domain for '{node.func.id}': {exc}.") from exc
         if not math.isfinite(val):
             raise ExpressionError(f"Metric '{metric_name}': function '{node.func.id}' produced non-finite value.")
         return val
@@ -208,7 +225,12 @@ class CompiledMetricGraph:
         self.order: List[str] = order
 
     def evaluate(self, inputs: Dict[str, float]) -> Dict[str, float]:
-        env = dict(inputs)
+        env: Dict[str, float] = {}
+        for k, v in inputs.items():
+            fval = float(v)
+            if not math.isfinite(fval):
+                raise ExpressionError(f"Input '{k}' must be finite, got {v!r}.")
+            env[k] = fval
         out: Dict[str, float] = {}
         for name in self.order:
             val = _eval_node(self._nodes[name], env, name)

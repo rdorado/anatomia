@@ -8,18 +8,60 @@ never rebuilds the head mesh and vice-versa.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import threading
 import time
+from array import array
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+from ..core.mesh import MeshData
 from ..schemas.model_schema import ModelDefinition, validate_component_graph
 from .attachments import AttachmentError, AttachmentPoint, validate_attachment_compatibility
 from .base import ComponentOutput, GenerationOptions
 from .registry import PluginRegistry
+
+
+def _clone_mesh(mesh: MeshData) -> MeshData:
+    return MeshData(
+        positions=array(mesh.positions.typecode, mesh.positions),
+        uvs=array(mesh.uvs.typecode, mesh.uvs),
+        indices=array(mesh.indices.typecode, mesh.indices),
+        normals=array(mesh.normals.typecode, mesh.normals) if mesh.normals is not None else None,
+        colors=array(mesh.colors.typecode, mesh.colors) if mesh.colors is not None else None,
+        bbox_min=mesh.bbox_min,
+        bbox_max=mesh.bbox_max,
+    )
+
+
+def _clone_attachment(att: AttachmentPoint) -> AttachmentPoint:
+    return AttachmentPoint(
+        name=att.name,
+        kind=att.kind,
+        position=att.position,
+        rotation=att.rotation,
+        scale=att.scale,
+        dimensions=dict(att.dimensions),
+        space=att.space,
+        units=att.units,
+        up_axis=att.up_axis,
+        forward_axis=att.forward_axis,
+        handedness=att.handedness,
+    )
+
+
+def _clone_component_output(out: ComponentOutput) -> ComponentOutput:
+    return ComponentOutput(
+        component_id=out.component_id,
+        meshes={k: _clone_mesh(m) for k, m in out.meshes.items()},
+        attachments={k: _clone_attachment(a) for k, a in out.attachments.items()},
+        metadata=copy.deepcopy(out.metadata),
+        vertex_count=out.vertex_count,
+        triangle_count=out.triangle_count,
+    )
 
 
 @dataclass
@@ -177,7 +219,7 @@ class CompositionEngine:
                 with self._lock:
                     if ckey in self._cache:
                         self._cache.move_to_end(ckey)
-                        cached_out = self._cache[ckey]
+                        cached_out = _clone_component_output(self._cache[ckey])
 
             if cached_out is not None:
                 comp_out = cached_out
@@ -188,8 +230,9 @@ class CompositionEngine:
                 for mname, mesh in comp_out.meshes.items():
                     mesh.validate(f"{cid}.{mname}")
                 if use_cache:
+                    cached_copy = _clone_component_output(comp_out)
                     with self._lock:
-                        self._cache[ckey] = comp_out
+                        self._cache[ckey] = cached_copy
                         self._cache.move_to_end(ckey)
                         while len(self._cache) > self._max_cache_entries:
                             self._cache.popitem(last=False)

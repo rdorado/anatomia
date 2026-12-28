@@ -156,6 +156,115 @@ class BaselineRegressionTests(unittest.TestCase):
         self.assertEqual(r5.cache_hits, [])
         self.assertEqual(sorted(r5.cache_misses), ["body", "head"])
 
+    def test_parameter_scope_invalidation_mutation_safety_and_concurrency(self) -> None:
+        from python_backend.plugins.human import metrics as human_metrics
+
+        engine = CompositionEngine(self.registry)
+        base = self.model.default_values()
+        opts = GenerationOptions(resolution="low", enabled_components=("head", "body"), include_body=True)
+
+        # Warm cache
+        r0 = engine.generate(self.model, base, opts, use_cache=True)
+        orig_pos0 = r0.components["head"].meshes["bust"].positions[0]
+        orig_sole_y = r0.components["body"].metadata["soleY"]
+        orig_rx = r0.components["head"].attachments["neck_base"].dimensions["rx"]
+
+        # Mutating returned outputs must NOT corrupt cached entries
+        r0.components["head"].meshes["bust"].positions[0] = 999.0
+        r0.components["body"].metadata["soleY"] = -999.0
+        r0.components["head"].attachments["neck_base"].dimensions["rx"] = 999.0
+        r_hit = engine.generate(self.model, base, opts, use_cache=True)
+        self.assertEqual(sorted(r_hit.cache_hits), ["body", "head"])
+        self.assertEqual(r_hit.components["head"].meshes["bust"].positions[0], orig_pos0)
+        self.assertEqual(r_hit.components["body"].metadata["soleY"], orig_sole_y)
+        self.assertEqual(r_hit.components["head"].attachments["neck_base"].dimensions["rx"], orig_rx)
+
+        # Fixed body-only params (height, muscleTone, bodyWeight) hit head cache and rebuild only body
+        for body_only in ("height", "muscleTone", "bodyWeight"):
+            cur = dict(base)
+            cur[body_only] = 0.7
+            r = engine.generate(self.model, cur, opts, use_cache=True)
+            self.assertEqual(r.cache_hits, ["head"], body_only)
+            self.assertEqual(r.cache_misses, ["body"], body_only)
+
+        # Shared params invalidate both head and body
+        for shared in ("collarbone", "neckLength", "neckWidth", "neckDepth"):
+            cur = dict(base)
+            cur[shared] = 0.6
+            r = engine.generate(self.model, cur, opts, use_cache=True)
+            self.assertEqual(r.cache_hits, [], shared)
+            self.assertEqual(sorted(r.cache_misses), ["body", "head"], shared)
+
+        # Head-only param (age) hits body cache when neck_base is unchanged
+        age_changed = dict(base)
+        age_changed["age"] = 0.8
+        r_age = engine.generate(self.model, age_changed, opts, use_cache=True)
+        self.assertEqual(r_age.cache_hits, ["body"])
+        self.assertEqual(r_age.cache_misses, ["head"])
+
+        # chinHeight moves neck_base attachment Y -> head rebuilds and body invalidates via attachment change
+        chin_changed = dict(base)
+        chin_changed["chinHeight"] = 0.85
+        r_chin = engine.generate(self.model, chin_changed, opts, use_cache=True)
+        self.assertEqual(r_chin.cache_hits, [])
+        self.assertEqual(sorted(r_chin.cache_misses), ["body", "head"])
+
+        # Resolution change invalidates both components
+        med_opts = GenerationOptions(resolution="medium", enabled_components=("head", "body"), include_body=True)
+        r_med = engine.generate(self.model, base, med_opts, use_cache=True)
+        self.assertEqual(r_med.cache_hits, [])
+        self.assertEqual(sorted(r_med.cache_misses), ["body", "head"])
+
+        # Concurrent generate calls stay consistent
+        errors: list[BaseException] = []
+        results: list[tuple[int, float]] = []
+        lock = threading.Lock()
+
+        def worker() -> None:
+            try:
+                res = engine.generate(self.model, base, opts, use_cache=True)
+                with lock:
+                    results.append((res.vertex_count, res.components["head"].meshes["bust"].positions[0]))
+            except BaseException as exc:
+                with lock:
+                    errors.append(exc)
+
+        threads = [threading.Thread(target=worker) for _ in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), 6)
+        self.assertTrue(all(v == results[0][0] and p == results[0][1] for v, p in results))
+
+        # Bounded metric graph cache and clear helper
+        human_metrics.clear_graph_cache()
+        self.assertEqual(len(human_metrics._GRAPH_CACHE), 0)
+        for idx in range(human_metrics._MAX_GRAPH_CACHE + 10):
+            human_metrics._get_compiled_graph({"y": f"x + {idx}"}, {"x"}, f"test:{idx}")
+        self.assertLessEqual(len(human_metrics._GRAPH_CACHE), human_metrics._MAX_GRAPH_CACHE)
+        human_metrics.clear_graph_cache()
+
+    def test_human_model_schema_integrity(self) -> None:
+        m = self.model
+        self.assertEqual(len(m.parameters), 78)
+        self.assertEqual(len(m.presets), 6)
+        for pid in ("height", "muscleTone", "bodyWeight"):
+            self.assertEqual(m.parameters[pid].scope, "component", pid)
+            self.assertEqual(m.parameters[pid].affects_components, ("body",), pid)
+        for pdef in m.parameters.values():
+            pj = pdef.to_json()
+            if pdef.type == "enum":
+                for opt in pj["options"]:
+                    self.assertIsInstance(opt, dict)
+                    self.assertIn("value", opt)
+                    self.assertIn("label", opt)
+        for preset in m.presets:
+            for k, v in preset.values.items():
+                self.assertIn(k, m.parameters, f"{preset.id}.{k}")
+                m.parameters[k].validate_value(v)
+
     def test_benchmarks_against_baseline(self) -> None:
         samples = [
             ("defaults_low_head", False, "low"),

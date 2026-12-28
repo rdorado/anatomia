@@ -89,10 +89,10 @@ parameters:
   shoulderWidth: {type: float, scope: family, group: face, component: head, affectsComponents: [head, body], category: neck, order: 4, label: Shoulder Width, description: Shared shoulder span for bust and full-body torso, default: 0.0, min: -1.0, max: 1.0, step: 0.01}
   collarbone: {type: float, scope: family, group: face, component: head, affectsComponents: [head, body], category: neck, order: 5, label: Collarbone, description: Shared clavicle definition across bust and torso, default: 0.18, min: -1.0, max: 1.0, step: 0.01}
 
-  # Global Body Build Parameters
-  height: {type: float, scope: global, group: body, component: body, affectsComponents: [body], category: build, order: 0, label: Height, default: 0.0, min: -1.0, max: 1.0, step: 0.01}
-  muscleTone: {type: float, scope: global, group: body, component: body, affectsComponents: [body], category: build, order: 1, label: Muscle Tone, default: 0.35, min: 0.0, max: 1.0, step: 0.01}
-  bodyWeight: {type: float, scope: global, group: body, component: body, affectsComponents: [body], category: build, order: 2, label: Body Mass, default: 0.0, min: -1.0, max: 1.0, step: 0.01}
+  # Body Build Parameters (body-only; do not affect head geometry)
+  height: {type: float, scope: component, group: body, component: body, affectsComponents: [body], category: build, order: 0, label: Height, default: 0.0, min: -1.0, max: 1.0, step: 0.01}
+  muscleTone: {type: float, scope: component, group: body, component: body, affectsComponents: [body], category: build, order: 1, label: Muscle Tone, default: 0.35, min: 0.0, max: 1.0, step: 0.01}
+  bodyWeight: {type: float, scope: component, group: body, component: body, affectsComponents: [body], category: build, order: 2, label: Body Mass, default: 0.0, min: -1.0, max: 1.0, step: 0.01}
   stanceWidth: {type: float, scope: component, group: body, component: body, affectsComponents: [body], category: build, order: 3, label: Stance Width, default: 0.0, min: -1.0, max: 1.0, step: 0.01}
 
   # Torso

@@ -116,24 +116,48 @@ describe('SchemaParameterControl visibility and rendering', () => {
 
     const enumSegHtml = renderToStaticMarkup(
       React.createElement(SchemaParameterControl, {
-        def: { ...common, id: 'style', type: 'enum', label: 'Style', default: 'soft', options: ['soft', 'sharp'] },
+        def: {
+          ...common,
+          id: 'style',
+          type: 'enum',
+          label: 'Style',
+          default: 'soft',
+          options: [
+            { value: 'soft', label: 'Soft Edge' },
+            { value: 'sharp', label: 'Sharp Edge' },
+          ],
+        },
         value: 'sharp',
         onChange: noop,
         onReset: noop,
       })
     );
-    assert.match(enumSegHtml, />soft</);
-    assert.match(enumSegHtml, />sharp</);
+    assert.match(enumSegHtml, />Soft Edge</);
+    assert.match(enumSegHtml, />Sharp Edge</);
 
     const enumSelectHtml = renderToStaticMarkup(
       React.createElement(SchemaParameterControl, {
-        def: { ...common, id: 'preset', type: 'enum', label: 'Finish', default: 'a', options: ['a', 'b', 'c', 'd'] },
+        def: {
+          ...common,
+          id: 'preset',
+          type: 'enum',
+          label: 'Finish',
+          default: 'a',
+          options: [
+            { value: 'a', label: 'Matte A' },
+            { value: 'b', label: 'Satin B' },
+            { value: 'c', label: 'Gloss C' },
+            { value: 'd', label: 'Clay D' },
+          ],
+        },
         value: 'c',
         onChange: noop,
         onReset: noop,
       })
     );
     assert.match(enumSelectHtml, /<select/);
+    assert.match(enumSelectHtml, /value="c"/);
+    assert.match(enumSelectHtml, />Gloss C</);
 
     const colorHtml = renderToStaticMarkup(
       React.createElement(SchemaParameterControl, {
@@ -148,7 +172,7 @@ describe('SchemaParameterControl visibility and rendering', () => {
 
     const vecHtml = renderToStaticMarkup(
       React.createElement(SchemaParameterControl, {
-        def: { ...common, id: 'offset', type: 'vector', label: 'Offset', default: [0, 0, 0] },
+        def: { ...common, id: 'offset', type: 'vector', label: 'Offset', default: [0, 0, 0], vectorSize: 3 },
         value: [1, 2, 3],
         onChange: noop,
         onReset: noop,

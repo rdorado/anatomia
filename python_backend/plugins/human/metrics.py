@@ -10,13 +10,21 @@ from __future__ import annotations
 import hashlib
 import json
 import threading
+from collections import OrderedDict
 from typing import Any, Dict, Set, Tuple
 
 from ...core.expressions import CompiledMetricGraph
 from ...schemas.model_schema import ModelDefinition
 
+_MAX_GRAPH_CACHE = 64
 _GRAPH_LOCK = threading.Lock()
-_GRAPH_CACHE: Dict[Tuple[str, str], CompiledMetricGraph] = {}
+_GRAPH_CACHE: "OrderedDict[Tuple[str, str], CompiledMetricGraph]" = OrderedDict()
+
+
+def clear_graph_cache() -> None:
+    """Clear all cached compiled metric graphs."""
+    with _GRAPH_LOCK:
+        _GRAPH_CACHE.clear()
 
 
 def _get_compiled_graph(
@@ -33,6 +41,11 @@ def _get_compiled_graph(
         if graph is None:
             graph = CompiledMetricGraph(expressions, allowed_inputs)
             _GRAPH_CACHE[key] = graph
+            _GRAPH_CACHE.move_to_end(key)
+            while len(_GRAPH_CACHE) > _MAX_GRAPH_CACHE:
+                _GRAPH_CACHE.popitem(last=False)
+        else:
+            _GRAPH_CACHE.move_to_end(key)
         return graph
 
 

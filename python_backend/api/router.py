@@ -11,6 +11,7 @@ from urllib.parse import unquote
 from ..core.expressions import ExpressionError
 from ..core.serialization.yaml_loader import YAMLLoadError
 from ..models.attachments import AttachmentError
+from ..models.loader import ModelNotFoundError
 from ..schemas.parameter_schema import SchemaValidationError
 from ..services.generation_service import GenerationService
 from ..services.model_service import ModelService
@@ -68,7 +69,7 @@ class APIRouter:
                 if sub == "presets":
                     model = self.models.get_model(model_id)
                     return HTTPStatus.OK, {"presets": self.presets.list_presets(model)}
-            except FileNotFoundError:
+            except (ModelNotFoundError, FileNotFoundError):
                 return HTTPStatus.NOT_FOUND, {"error": f"Model '{model_id}' not found."}
             except (YAMLLoadError, SchemaValidationError, ExpressionError) as exc:
                 return HTTPStatus.UNPROCESSABLE_ENTITY, {"error": str(exc)}
@@ -157,9 +158,10 @@ class APIRouter:
                 return HTTPStatus.OK, self.generation.export_obj(model, body)
 
             return HTTPStatus.NOT_FOUND, {"error": "Endpoint not found."}
-        except FileNotFoundError:
-            return HTTPStatus.NOT_FOUND, {"error": "Model not found."}
-        except (ValueError, KeyError, AttachmentError, SchemaValidationError, YAMLLoadError, ExpressionError) as exc:
+        except (ModelNotFoundError, FileNotFoundError) as exc:
+            msg = f"Model '{exc.model_id}' not found." if isinstance(exc, ModelNotFoundError) else "Model not found."
+            return HTTPStatus.NOT_FOUND, {"error": msg}
+        except (ValueError, AttachmentError, SchemaValidationError, YAMLLoadError, ExpressionError) as exc:
             return HTTPStatus.BAD_REQUEST, {"error": str(exc)}
 
     def handle_delete(self, path: str) -> Tuple[int, Dict[str, Any]]:

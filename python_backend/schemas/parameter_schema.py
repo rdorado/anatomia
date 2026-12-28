@@ -103,6 +103,78 @@ class ParameterDefinition:
 
         return self.default
 
+    def validate_value(self, value: Any) -> Any:
+        """Strictly validate a single parameter value, raising ValueError on invalid input."""
+        if self.type == "float":
+            if not isinstance(value, (int, float)) or isinstance(value, bool):
+                raise ValueError(f"Parameter '{self.id}' must be a finite number.")
+            fval = float(value)
+            if not math.isfinite(fval):
+                raise ValueError(f"Parameter '{self.id}' must be finite.")
+            if self.min_value is not None and fval < self.min_value:
+                raise ValueError(f"Parameter '{self.id}' ({fval}) is below minimum {self.min_value}.")
+            if self.max_value is not None and fval > self.max_value:
+                raise ValueError(f"Parameter '{self.id}' ({fval}) exceeds maximum {self.max_value}.")
+            return fval
+
+        if self.type == "integer":
+            if not isinstance(value, (int, float)) or isinstance(value, bool):
+                raise ValueError(f"Parameter '{self.id}' must be an integer.")
+            fval = float(value)
+            if not math.isfinite(fval) or not fval.is_integer():
+                raise ValueError(f"Parameter '{self.id}' must be a finite integer.")
+            ival = int(fval)
+            if self.min_value is not None and ival < int(self.min_value):
+                raise ValueError(f"Parameter '{self.id}' ({ival}) is below minimum {int(self.min_value)}.")
+            if self.max_value is not None and ival > int(self.max_value):
+                raise ValueError(f"Parameter '{self.id}' ({ival}) exceeds maximum {int(self.max_value)}.")
+            return ival
+
+        if self.type == "boolean":
+            if not isinstance(value, bool):
+                raise ValueError(f"Parameter '{self.id}' must be a boolean.")
+            return value
+
+        if self.type == "enum":
+            allowed = {opt["value"] for opt in self.options}
+            if not isinstance(value, str) or value not in allowed:
+                raise ValueError(
+                    f"Parameter '{self.id}' value {value!r} is not allowed. Expected one of: {sorted(allowed)}."
+                )
+            return value
+
+        if self.type == "color":
+            if not isinstance(value, str) or not _HEX_COLOR_RE.match(value.strip()):
+                raise ValueError(f"Parameter '{self.id}' must be a hex color (#RRGGBB).")
+            return value.strip()
+
+        if self.type == "vector":
+            size = self.vector_size or len(self.default)
+            if not isinstance(value, (list, tuple)) or len(value) != size:
+                raise ValueError(f"Parameter '{self.id}' must be a vector of length {size}.")
+            out: List[float] = []
+            for idx, item in enumerate(value):
+                if not isinstance(item, (int, float)) or isinstance(item, bool):
+                    raise ValueError(f"Parameter '{self.id}[{idx}]' must be a finite number.")
+                fval = float(item)
+                if not math.isfinite(fval):
+                    raise ValueError(f"Parameter '{self.id}[{idx}]' must be finite.")
+                if self.min_value is not None and fval < self.min_value:
+                    raise ValueError(f"Parameter '{self.id}[{idx}]' ({fval}) is below minimum {self.min_value}.")
+                if self.max_value is not None and fval > self.max_value:
+                    raise ValueError(f"Parameter '{self.id}[{idx}]' ({fval}) exceeds maximum {self.max_value}.")
+                out.append(fval)
+            return out
+
+        if self.type == "string":
+            if not isinstance(value, str):
+                raise ValueError(f"Parameter '{self.id}' must be a string.")
+            if len(value) > 128:
+                raise ValueError(f"Parameter '{self.id}' exceeds maximum length of 128 characters.")
+            return value
+
+        return value
+
     def to_json(self) -> Dict[str, Any]:
         payload: Dict[str, Any] = {
             "id": self.id,
@@ -272,13 +344,25 @@ def parse_parameter_definitions(raw: Any, source: str) -> Tuple[List[CategoryDef
             allowed_vals = set()
             for opt in opts_raw:
                 if isinstance(opt, str):
-                    options.append({"value": opt, "label": opt})
-                    allowed_vals.add(opt)
+                    if not opt.strip():
+                        raise SchemaValidationError(f"{source}: empty option value in enum '{pid}'.")
+                    opt_val, opt_label = opt, opt
                 elif isinstance(opt, dict) and isinstance(opt.get("value"), str):
-                    options.append({"value": opt["value"], "label": str(opt.get("label", opt["value"]))})
-                    allowed_vals.add(opt["value"])
+                    opt_val = opt["value"]
+                    if not opt_val.strip():
+                        raise SchemaValidationError(f"{source}: empty option value in enum '{pid}'.")
+                    raw_label = opt.get("label", opt_val)
+                    if not isinstance(raw_label, str) or not raw_label.strip():
+                        raise SchemaValidationError(
+                            f"{source}: invalid label {raw_label!r} for option {opt_val!r} in enum '{pid}'."
+                        )
+                    opt_label = raw_label
                 else:
                     raise SchemaValidationError(f"{source}: invalid option {opt!r} in enum '{pid}'.")
+                if opt_val in allowed_vals:
+                    raise SchemaValidationError(f"{source}: duplicate option value {opt_val!r} in enum '{pid}'.")
+                options.append({"value": opt_val, "label": opt_label})
+                allowed_vals.add(opt_val)
             if not isinstance(default_val, str) or default_val not in allowed_vals:
                 raise SchemaValidationError(f"{source}: enum '{pid}' default {default_val!r} not in options.")
 

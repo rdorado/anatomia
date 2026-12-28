@@ -33,7 +33,7 @@ from python_backend.core.mesh import (
     sample_loft,
 )
 from python_backend.core.serialization.yaml_loader import YAMLLoadError, load_yaml_string
-from python_backend.models.loader import ModelLoader
+from python_backend.models.loader import ModelLoader, ModelNotFoundError
 from python_backend.models.registry import PluginNotFoundError, PluginRegistry
 from python_backend.plugins.human.plugin import HumanFamilyPlugin
 from python_backend.schemas.parameter_schema import (
@@ -246,7 +246,9 @@ class ExpressionGraphTests(unittest.TestCase):
             ({"bad": "1 +"}, set()),
             ({"bad": "x / 0"}, {"x"}),
             ({"bad": "10 ** 1000"}, set()),
+            ({"bad": "2 ** 2000"}, set()),
             ({"bad": "sqrt(-1)"}, set()),
+            ({"bad": "sqrt(-0.001)"}, set()),
             ({"bad": "__import__('os').system('id')"}, set()),
             ({"bad": "open('/etc/passwd')"}, set()),
             ({"bad": "x.attr"}, {"x"}),
@@ -259,9 +261,34 @@ class ExpressionGraphTests(unittest.TestCase):
             ({"bad": ""}, set()),
         ]
         for exprs, inputs in cases:
-            with self.assertRaises((ExpressionError, ValueError, OverflowError), msg=str(exprs)):
+            with self.assertRaises(ExpressionError, msg=str(exprs)):
                 g = CompiledMetricGraph(exprs, inputs)
                 g.evaluate({"x": 1.0})
+
+    def test_expression_non_finite_and_boundary_values(self) -> None:
+        g = CompiledMetricGraph({"y": "clamp(x, 0, 1) + sqrt(0) + lerp(0, 2, 0.5)"}, {"x"})
+        out = g.evaluate({"x": 0.0})
+        self.assertAlmostEqual(out["y"], 1.0)
+        for bad in (float("inf"), float("-inf"), float("nan")):
+            with self.assertRaises(ExpressionError, msg=f"input={bad}"):
+                g.evaluate({"x": bad})
+
+        overflow_mul = CompiledMetricGraph({"y": "x * 1e308"}, {"x"})
+        with self.assertRaises(ExpressionError):
+            overflow_mul.evaluate({"x": 1e10})
+
+        human = ModelLoader(MODELS_DIR).load("human")
+        defaults = {
+            pid: float(pdef.default)
+            for pid, pdef in human.parameters.items()
+            if pdef.type in ("float", "integer")
+        }
+        head_graph = CompiledMetricGraph(human.anatomy["derivedHeadMetrics"], set(defaults))
+        head_out = head_graph.evaluate(defaults)
+        self.assertTrue(all(math.isfinite(v) for v in head_out.values()))
+        body_graph = CompiledMetricGraph(human.anatomy["derivedBodyMetrics"], set(defaults))
+        body_out = body_graph.evaluate(defaults)
+        self.assertTrue(all(math.isfinite(v) for v in body_out.values()))
 
 
 class ParameterSchemaTests(unittest.TestCase):
@@ -294,6 +321,84 @@ class ParameterSchemaTests(unittest.TestCase):
         with self.assertRaises(SchemaValidationError):
             parse_parameter_definitions(bad, "test.yaml")
 
+    def test_enum_canonical_contract_and_strict_validation(self) -> None:
+        doc = {
+            "categories": [{"id": "c", "label": "C", "group": "g"}],
+            "parameters": {
+                "style": {
+                    "type": "enum",
+                    "scope": "component",
+                    "category": "c",
+                    "label": "Style",
+                    "default": "soft",
+                    "options": ["soft", {"value": "sharp", "label": "Sharp Edge"}],
+                }
+            },
+        }
+        _, params = parse_parameter_definitions(doc, "enum.yaml")
+        style = params["style"]
+        expected_opts = [{"value": "soft", "label": "soft"}, {"value": "sharp", "label": "Sharp Edge"}]
+        self.assertEqual(list(style.options), expected_opts)
+        self.assertEqual(style.to_json()["options"], expected_opts)
+        self.assertEqual(style.validate_value("sharp"), "sharp")
+        with self.assertRaises(ValueError):
+            style.validate_value("unknown")
+
+        bad_enums = [
+            ["a", "a"],
+            ["a", {"value": "a", "label": "Duplicate A"}],
+            [{"value": "a", "label": "  "}],
+            [{"value": "", "label": "Empty"}],
+        ]
+        for bad_opts in bad_enums:
+            with self.assertRaises(SchemaValidationError, msg=str(bad_opts)):
+                parse_parameter_definitions(
+                    {
+                        "categories": [{"id": "c", "label": "C", "group": "g"}],
+                        "parameters": {
+                            "e": {"type": "enum", "scope": "component", "category": "c", "label": "E", "default": "a", "options": bad_opts}
+                        },
+                    },
+                    "bad_enum.yaml",
+                )
+
+        # validate_value checks across all types
+        fdef = ParameterDefinition(id="f", type="float", scope="component", default=0.0, category="c", label="F", min_value=-1.0, max_value=1.0)
+        self.assertEqual(fdef.validate_value(0.5), 0.5)
+        for bad_val in (True, "0.5", 2.0, -2.0, math.nan, math.inf):
+            with self.assertRaises(ValueError, msg=str(bad_val)):
+                fdef.validate_value(bad_val)
+
+        idef = ParameterDefinition(id="i", type="integer", scope="component", default=2, category="c", label="I", min_value=0, max_value=5)
+        self.assertEqual(idef.validate_value(3), 3)
+        self.assertEqual(idef.validate_value(3.0), 3)
+        for bad_val in (True, 3.5, 6, -1, math.nan):
+            with self.assertRaises(ValueError, msg=str(bad_val)):
+                idef.validate_value(bad_val)
+
+        bdef = ParameterDefinition(id="b", type="boolean", scope="component", default=False, category="c", label="B")
+        self.assertIs(bdef.validate_value(True), True)
+        with self.assertRaises(ValueError):
+            bdef.validate_value("true")
+
+        cdef = ParameterDefinition(id="c", type="color", scope="component", default="#112233", category="c", label="C")
+        self.assertEqual(cdef.validate_value("#aabbcc"), "#aabbcc")
+        with self.assertRaises(ValueError):
+            cdef.validate_value("red")
+
+        vdef = ParameterDefinition(id="v", type="vector", scope="component", default=[0.0, 0.0], category="c", label="V", vector_size=2, min_value=-1.0, max_value=1.0)
+        self.assertEqual(vdef.validate_value([0.0, 0.5]), [0.0, 0.5])
+        for bad_val in ([0.0], [0.0, 2.0], [0.0, True], [0.0, math.nan]):
+            with self.assertRaises(ValueError, msg=str(bad_val)):
+                vdef.validate_value(bad_val)
+
+        sdef = ParameterDefinition(id="s", type="string", scope="component", default="hi", category="c", label="S")
+        self.assertEqual(sdef.validate_value("ok"), "ok")
+        with self.assertRaises(ValueError):
+            sdef.validate_value(123)
+        with self.assertRaises(ValueError):
+            sdef.validate_value("x" * 129)
+
 
 class RegistryAndLoaderTests(unittest.TestCase):
     def test_plugin_registry(self) -> None:
@@ -324,8 +429,10 @@ class RegistryAndLoaderTests(unittest.TestCase):
             with self.assertRaises(SchemaValidationError):
                 loader.load(bad_id)
 
-        with self.assertRaises(KeyError):
+        with self.assertRaises(ModelNotFoundError) as ctx:
             loader.load("does_not_exist")
+        self.assertIsInstance(ctx.exception, KeyError)
+        self.assertEqual(ctx.exception.model_id, "does_not_exist")
 
         with tempfile.TemporaryDirectory() as tmp:
             bad_dir = Path(tmp) / "broken"
@@ -338,6 +445,18 @@ class RegistryAndLoaderTests(unittest.TestCase):
             (Path(tmp) / "noparams" / "parameters.yaml").unlink()
             with self.assertRaises(SchemaValidationError):
                 tmp_loader.load("noparams")
+
+            # Verify file-size change invalidates cache even when mtime is unchanged
+            import os
+
+            shutil.copytree(MODELS_DIR / "human", Path(tmp) / "human")
+            m_before = tmp_loader.load("human")
+            manifest = Path(tmp) / "human" / "manifest.yaml"
+            orig_stat = manifest.stat()
+            manifest.write_text(manifest.read_text(encoding="utf-8") + "\n# size bump\n", encoding="utf-8")
+            os.utime(manifest, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
+            m_after = tmp_loader.load("human")
+            self.assertIsNot(m_before, m_after)
 
 
 if __name__ == "__main__":

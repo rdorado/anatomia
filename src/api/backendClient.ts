@@ -19,6 +19,11 @@ export interface CategorySchema {
   description?: string;
 }
 
+export interface ParameterOption {
+  value: string;
+  label: string;
+}
+
 export interface ParameterSchema {
   id: string;
   type: 'float' | 'integer' | 'boolean' | 'enum' | 'color' | 'vector' | 'string';
@@ -37,8 +42,8 @@ export interface ParameterSchema {
   leftLabel?: string;
   rightLabel?: string;
   unit?: string;
-  options?: string[];
-  length?: number;
+  options?: ParameterOption[];
+  vectorSize?: number;
   visibleWhen?: Record<string, unknown>;
   uiHint?: string;
 }

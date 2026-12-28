@@ -2,6 +2,26 @@
 
 > **Git history notice:** This workspace does not contain a `.git` repository (`git log` returns `fatal: not a git repository`). No historical commits or release dates can be reconstructed from Git. Entries below reflect only changes directly evidenced by the current codebase and documentation.
 
+## [Milestone 1.2 — Architecture and Data Integrity Validation] — 2026-12-28
+
+### Fixed
+- Unknown model IDs now raise `ModelNotFoundError` (`models/loader.py`) and return HTTP `404` with consistent JSON errors (`api/router.py`), while genuine internal `KeyError` exceptions return HTTP `500`.
+- Safe expression evaluation (`core/expressions.py`) catches `ZeroDivisionError`, `OverflowError`, and `ValueError` and rejects non-finite inputs/outputs with `ExpressionError`.
+- Canonicalized `enum` option contract as `{ value, label }` and `vectorSize` across `src/api/backendClient.ts`, `src/components/SchemaParameterControl.tsx`, and `schemas/parameter_schema.py` (rejecting empty/duplicate enum values and invalid labels).
+- Corrected `height`, `muscleTone`, and `bodyWeight` from `scope: global` to `scope: component` in `data/models/human/parameters.yaml` so edits no longer invalidate the `head` cache.
+
+### Changed / Hardened
+- Bounded `CompiledMetricGraph` cache in `plugins/human/metrics.py` (`OrderedDict` LRU, `_MAX_GRAPH_CACHE = 64`) with `clear_graph_cache()`.
+- Cloned cached `ComponentOutput` meshes, `AttachmentPoint.dimensions`, and `metadata` in `models/composition.py` for mutation safety.
+- Added `st_size` to `ModelLoader._dir_signature()` so same-mtime edits reload reliably.
+- Added `ParameterDefinition.validate_value()`; `PresetService.create_preset()` now rejects unknown parameters and invalid values (HTTP `400`) while keeping legacy/existing reads forgiving.
+- Verified `bun.lock` matches `package.json` via `bun install --frozen-lockfile`.
+
+### Added
+- 6 new backend tests (41 total backend, 4 frontend, 1 E2E — all passing) and [`ARCHITECTURE_VALIDATION.md`](ARCHITECTURE_VALIDATION.md).
+
+---
+
 ## [Milestone 1.1 — Stabilize the Foundation] — 2026-12-28
 
 ### Added

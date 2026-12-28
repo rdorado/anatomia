@@ -165,6 +165,76 @@ class ApiSecurityAndE2ETests(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertTrue(deleted["deleted"])
 
+    def test_unknown_model_404_internal_error_500_and_preset_validation(self) -> None:
+        # Unknown model on GET endpoints returns 404 with consistent JSON error
+        for path in (
+            "/api/models/unknown-model",
+            "/api/models/unknown-model/parameters",
+            "/api/models/unknown-model/components",
+            "/api/models/unknown-model/capabilities",
+            "/api/models/unknown-model/presets",
+        ):
+            st, _, payload = self._raw_req("GET", path)
+            self.assertEqual(st, 404, path)
+            self.assertIn("error", payload, path)
+            self.assertIn("unknown-model", payload["error"], path)
+
+        # Unknown model on POST endpoints returns 404 with consistent JSON error
+        for path in (
+            "/api/models/unknown-model/generate",
+            "/api/models/unknown-model/randomize",
+            "/api/models/unknown-model/stats",
+            "/api/models/unknown-model/export/obj",
+            "/api/models/unknown-model/presets",
+        ):
+            st, _, payload = self._raw_req("POST", path, json.dumps({"name": "X"}).encode("utf-8"))
+            self.assertEqual(st, 404, path)
+            self.assertIn("error", payload, path)
+            self.assertIn("unknown-model", payload["error"], path)
+
+        # Genuine internal KeyError on existing model MUST return HTTP 500, not 404 or 400
+        router = self.server.router
+        orig_detail = router.models.get_model_detail
+        orig_get_model = router.models.get_model
+        try:
+            def boom_detail(_model_id: str) -> Dict[str, Any]:
+                raise KeyError("unexpected_internal_key")
+
+            def boom_model(_model_id: str) -> Any:
+                raise KeyError("unexpected_internal_key")
+
+            router.models.get_model_detail = boom_detail  # type: ignore[method-assign]
+            st, _, payload = self._raw_req("GET", "/api/models/human")
+            self.assertEqual(st, 500)
+            self.assertIn("error", payload)
+
+            router.models.get_model = boom_model  # type: ignore[method-assign]
+            st, _, payload = self._raw_req(
+                "POST", "/api/models/human/generate", json.dumps({"resolution": "low"}).encode("utf-8")
+            )
+            self.assertEqual(st, 500)
+            self.assertIn("error", payload)
+        finally:
+            router.models.get_model_detail = orig_detail  # type: ignore[method-assign]
+            router.models.get_model = orig_get_model  # type: ignore[method-assign]
+
+        # Preset creation rejects unknown parameters and invalid values with HTTP 400
+        st, _, payload = self._raw_req(
+            "POST",
+            "/api/models/human/presets",
+            json.dumps({"name": "Bad Unknown", "values": {"notARealParam": 0.5}}).encode("utf-8"),
+        )
+        self.assertEqual(st, 400)
+        self.assertIn("notARealParam", payload["error"])
+
+        st, _, payload = self._raw_req(
+            "POST",
+            "/api/models/human/presets",
+            json.dumps({"name": "Bad Range", "values": {"gender": 99.0}}).encode("utf-8"),
+        )
+        self.assertEqual(st, 400)
+        self.assertIn("gender", payload["error"])
+
 
 if __name__ == "__main__":
     unittest.main()

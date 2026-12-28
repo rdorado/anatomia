@@ -19,11 +19,25 @@ from ..schemas.model_schema import (
 from ..schemas.parameter_schema import SchemaValidationError, parse_parameter_definitions
 
 
-def _dir_signature(model_dir: Path) -> Tuple[Tuple[str, int], ...]:
-    items: List[Tuple[str, int]] = []
+class ModelNotFoundError(KeyError):
+    """Raised when a requested model id does not correspond to a model directory."""
+
+    def __init__(self, model_id: str, available: Optional[List[str]] = None) -> None:
+        self.model_id = model_id
+        self.available = list(available or [])
+        suffix = f" Available: {self.available}." if self.available else ""
+        super().__init__(f"Unknown model '{model_id}'.{suffix}")
+
+    def __str__(self) -> str:
+        return str(self.args[0])
+
+
+def _dir_signature(model_dir: Path) -> Tuple[Tuple[str, int, int], ...]:
+    items: List[Tuple[str, int, int]] = []
     for p in sorted(model_dir.rglob("*.yaml")):
         try:
-            items.append((str(p.relative_to(model_dir)), p.stat().st_mtime_ns))
+            st = p.stat()
+            items.append((str(p.relative_to(model_dir)), st.st_mtime_ns, st.st_size))
         except OSError:
             continue
     return tuple(items)
@@ -206,7 +220,7 @@ class ModelLoader:
     def __init__(self, models_root: Union[str, Path]) -> None:
         self._root = Path(models_root).resolve()
         self._lock = threading.Lock()
-        self._cache: Dict[str, Tuple[Tuple[Tuple[str, int], ...], ModelDefinition]] = {}
+        self._cache: Dict[str, Tuple[Tuple[Tuple[str, int, int], ...], ModelDefinition]] = {}
 
     @property
     def root(self) -> Path:
@@ -226,7 +240,7 @@ class ModelLoader:
             raise SchemaValidationError(f"Invalid model_id: {model_id!r}.")
         model_dir = self._root / model_id
         if not model_dir.is_dir():
-            raise KeyError(f"Unknown model '{model_id}'. Available: {self.list_model_ids()}.")
+            raise ModelNotFoundError(model_id, self.list_model_ids())
 
         sig = _dir_signature(model_dir)
         if not force_reload:

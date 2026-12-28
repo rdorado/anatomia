@@ -184,7 +184,17 @@ class PresetService:
         if isinstance(raw_values, dict):
             merged.update(raw_values)
 
-        sparse = _extract_sparse_values(model, merged)
+        unknown = sorted(k for k in merged if k not in model.parameters)
+        if unknown:
+            raise ValueError(
+                f"Unknown parameter(s) for model '{model.model_id}': {', '.join(unknown)}."
+            )
+
+        validated: Dict[str, Any] = {}
+        for pid, val in merged.items():
+            validated[pid] = model.parameters[pid].validate_value(val)
+
+        sparse = _extract_sparse_values(model, validated)
         slug = _SLUG_RE.sub("-", cleaned_name.lower()).strip("-") or "custom"
         preset_id = f"custom-{slug[:40]}-{int(time.time() * 1000)}"
 

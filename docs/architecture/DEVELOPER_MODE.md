@@ -18,14 +18,19 @@ src/workspaces/
   modelSelectionState.ts                # Independent Sculpt/Developer selection & per-model customization/history
   sculpt/
     SculptWorkspace.tsx                 # Houses ControlDock & ExportModal
+    modelParameters.ts                  # Schema-driven mode/category/7-type validation & async guard
+    modelGeneration.ts                  # Model-aware generation/export requests & compatibility checks
+    cameraFraming.ts                    # Transform-aware bounds calculation & non-human camera framing
   developer/
     DeveloperWorkspaceState.ts          # Isolated DeveloperWorkspaceState & factory
     DeveloperToolbar.tsx                # Title + disabled planned tool slots
-    ModelInspector.tsx                  # Strictly read-only model metadata & component inspector
-    DeveloperWorkspace.tsx              # Authoring shell, selector, inspector & planned modules panel
+    ModelInspector.tsx                  # Strictly read-only model metadata, provenance & component inspector
+    CreateDraftModal.tsx                # Accessible draft name-entry modal with duplicate-submission guard
+    createDraftWorkflow.ts              # Draft eligibility, name validation, submission guard & catalog-refresh workflow
+    DeveloperWorkspace.tsx              # Authoring shell, selector, Create Draft action, inspector & planned modules
 ```
 
-No external state-management library was added, and no Python backend files or API endpoints were modified.
+No external state-management library was added. Model discovery in Developer Mode includes both packaged models (`data/models/`) and user-defined drafts (`ANATOMIA_DATA_DIR/models/drafts/`, see [DRAFT_MODELS.md](DRAFT_MODELS.md)) via `/api/models`, and Developer Mode can create independent drafts from valid selected models via `POST /api/models/{id}/drafts` without modifying Sculpt Mode or the source model.
 
 ---
 
@@ -50,10 +55,10 @@ The top header in `src/App.tsx` hosts a persistent `WorkspaceSelector` (`Sculpt 
 | Layer | Owner | State |
 | :--- | :--- | :--- |
 | **Global Application State** | `src/App.tsx` | `activeWorkspace: WorkspaceId`, `catalogState: ModelCatalogState` (from `fetchModelCatalog()`), `modelDetailsById` cache |
-| **Sculpt Workspace State** | `src/App.tsx` (`sculptSelection: SculptModelSelectionState`) | `selectedModelId` (default `'human'`, published-only validation), `error`, and per-model `byModelId[modelId]` holding `face`, `body`, `extraValues`, `history`/`future` (25-step undo/redo), `sculptMode`, `activeCategory`, `resolution`, `appearance`, `customPresets`, `meshStats` |
-| **Developer Workspace State** | `src/App.tsx` (passed strictly to `DeveloperWorkspace`) | `developerState: DeveloperWorkspaceState` (`{ activeTool: 'none', selectedModelId: null, selectionError: null, selectedDocumentId: null, isDirty: false }`), plus isolated `developerDetailsById` cache, `developerDetailLoading`, and `developerDetailError` |
+| **Sculpt Workspace State** | `src/App.tsx` (`sculptSelection: SculptModelSelectionState`) | `selectedModelId` (default `'human'`, published/available/supported validation + catalog removal reconciliation), `error`, and per-model `byModelId[modelId]` holding schema-scoped `values`, `face`, `body`, `extraValues`, `history`/`future` (25-step undo/redo), `sculptMode`, `activeCategory`, `resolution`, `appearance`, `customPresets`, `meshStats` |
+| **Developer Workspace State** | `src/App.tsx` (passed strictly to `DeveloperWorkspace`) | `developerState: DeveloperWorkspaceState` (`{ activeTool: 'none', selectedModelId: null, selectionError: null, selectedDocumentId: null, isDirty: false }`, reconciled independently against catalog updates), plus isolated `developerDetailsById` cache, `developerDetailLoading`, and `developerDetailError` |
 
-`DeveloperWorkspace` receives **no** Sculpt props, callbacks, undo history, presets, or backend generation clients. Its side panel hosts the shared `ModelSelector` (`workspace="developer"`) and the read-only `ModelInspector` (loaded via `fetchModelDetail()` into `developerDetailsById`), displaying model identity, status, origin (when provided), components, parameter categories, and capabilities while keeping `developerState.selectedModelId` strictly decoupled from Sculpt's `selectedModelId`, customizations, and `Viewport3D` geometry.
+`DeveloperWorkspace` receives **no** Sculpt props, callbacks, undo history, presets, or backend generation clients. Its side panel hosts the shared `ModelSelector` (`workspace="developer"`), a **Create Draft** action + `CreateDraftModal` (enabled strictly for valid available packaged or user-defined source models; refreshes the catalog and selects the new draft in Developer Mode on success), and the read-only `ModelInspector` (loaded via `fetchModelDetail()` into `developerDetailsById`), displaying model identity, status (`published`, `draft`, `deprecated`), origin (`Packaged` vs `User-defined`), optional source provenance (`Based on`), components, parameter categories, and capabilities while keeping `developerState.selectedModelId` strictly decoupled from Sculpt's `selectedModelId`, customizations, and `Viewport3D` geometry. Developer Mode discovers, creates, and inspects user-defined drafts from `ANATOMIA_DATA_DIR/models/drafts/` alongside packaged models, whereas Sculpt Mode strictly enforces published, available, and supported models.
 
 ---
 
@@ -74,9 +79,9 @@ When `viewportConfig` changes (`Sculpt` ↔ `Developer`), `Viewport3D.applyViewp
 1. Saves the departing workspace's camera position and `OrbitControls` target.
 2. Restores the arriving workspace's camera position and target (Developer defaults to `[5.2, 3.6, 5.8]` looking at `[0, 0, 0]`).
 3. Toggles visibility only:
-   - **`sculpt`:** `characterGroup.visible = true`, `floorGroup.visible = true`, `devHelpersGroup.visible = false`, Sculpt fog restored.
+   - **`sculpt`:** `characterGroup.visible = true`, `floorGroup.visible = true`, `devHelpersGroup.visible = false`, Sculpt fog restored (matching either human bust/body density or the active non-human model's scaled density).
    - **`developer`:** `characterGroup.visible = false`, `floorGroup.visible = false`, `devHelpersGroup.visible = true`, `GridHelper` / `AxesHelper` shown per `showGrid` / `showAxes`, fog set to `0.025`.
-4. Calls `requestRender()` without invoking `rebuildGeometry()`, `updateAppearance()`, or `fetch()`.
+4. Calls `requestRender()` without invoking `rebuildGeometry()`, `updateAppearance()`, or `fetch()`. If a non-human Sculpt model finishes loading while Developer Mode is active, only the stored `cameraStates.sculpt` pose is updated so the Developer camera is never disrupted.
 
 Because `DeveloperWorkspace`'s main viewport region uses `pointer-events-none`, users can orbit the shared grid/axes canvas directly while the toolbar and side panel intercept pointer events cleanly.
 

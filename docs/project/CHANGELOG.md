@@ -2,6 +2,65 @@
 
 > **Git history notice:** This workspace does not contain a `.git` repository (`git log` returns `fatal: not a git repository`). No historical commits or release dates can be reconstructed from Git. Entries below reflect only changes directly evidenced by the current codebase and documentation.
 
+## [ANAT-222 — Create Draft from Existing Model] — 2026-12-28
+
+### Added
+- Pure-Python safe YAML serializer `dump_yaml()` in `python_backend/core/serialization/yaml_loader.py` supporting deterministic round-tripping through `load_yaml_string()`.
+- Optional draft provenance metadata (`source_model_id`, `source_model_version`, `source_origin`, `source_draft_id`) parsed/validated in `python_backend/models/loader.py`, serialized in `python_backend/schemas/model_schema.py` (`sourceModelId`, `sourceModelVersion`, `sourceOrigin`, `sourceDraftId`), typed in `src/api/backendClient.ts`, and displayed read-only (`Based on`) in `ModelInspector.tsx`.
+- Focused draft creation service `python_backend/services/draft_service.py` (`DraftService`) and API endpoint `POST /api/models/{model_id}/drafts` (`python_backend/api/router.py`, wired in `python_backend/server.py`) supporting cloning from packaged models or existing user-defined drafts with unique `draft_id`/`model_id` generation, selective whitelisted file copying (excluding temporary/unrelated/symlinked files), preset reference updates, pre-commit schema/plugin validation, atomic staging with rollback, and controlled HTTP errors (`400`, `403`, `404`, `409`, `500`).
+- Developer Mode draft creation UI & workflow: `createModelDraft()` in `src/api/backendClient.ts`, `src/workspaces/developer/createDraftWorkflow.ts` (eligibility, validation, duplicate-submission guard, catalog-refresh + selection coordinator), `src/workspaces/developer/CreateDraftModal.tsx`, **Create Draft** button in `DeveloperWorkspace.tsx`, and `refreshModelCatalog()` / `handleCreateDraft()` in `src/App.tsx` keeping Sculpt Mode selection untouched.
+- Automated tests: `python_backend/tests/test_draft_creation.py` (9 backend/HTTP tests; 66 total backend tests) and `tests/frontend/draft_creation.test.ts` (5 frontend workflow/UI tests; 64 total frontend tests, 2 E2E).
+- Documentation updated: `DRAFT_MODELS.md`, `API.md`, `DEVELOPER_MODE.md`, `CURRENT_STATUS.md`, `CHANGELOG.md`, and `PROJECT_CONTEXT.md`.
+
+### Unchanged
+- `data/models/human/`, procedural human geometry algorithms, and `baseline.json` (11/11 regression cases SHA-256 identical). No draft metadata/parameter editors, mesh import, semantic regions, bindings, deformers, or publishing introduced.
+
+---
+
+## [ANAT-221 — Draft Model Storage and Lifecycle] — 2026-12-28
+
+### Added
+- Dedicated user-writable draft storage module `python_backend/models/draft_storage.py` managing `ANATOMIA_DATA_DIR/models/drafts/<draft_id>/` with strict identifier validation (`validate_safe_identifier`), semantic version & timezone-aware ISO-8601 timestamp validation, path confinement (`assert_path_within_root`), symlink rejection, packaged-directory overlap prevention, hidden staging exclusion (`.staging-*.tmp`), and atomic write primitives (`write_text_atomic`, `write_json_atomic`, `stage_draft_directory`).
+- Origin (`"packaged"` | `"user-defined"`) and optional draft metadata (`draft_id`, `created_at`, `updated_at`) on `ModelDefinition` (`python_backend/schemas/model_schema.py`) and JSON summary/detail payloads (`origin`, `draftId`, `createdAt`, `updatedAt`), mirrored in TypeScript `ModelSummary` / `ModelCatalogError` (`src/api/backendClient.ts`).
+- Multi-source packaged-first discovery in `ModelLoader` (`python_backend/models/loader.py`), `ModelService.list_catalog()` (`python_backend/services/model_service.py`), and `build_default_router()` (`python_backend/server.py`), enforcing strict draft validation (`status: draft`, matching `draft_id`, non-spoofed `origin`, component path/symlink confinement) while isolating invalid, incomplete, unreadable, duplicate, or missing-plugin drafts in `errors[]` without crashing or shadowing packaged models.
+- Clean `DraftStorageError` and `PermissionError` HTTP error mapping (`422` / `400` / `403`) in `python_backend/api/router.py`.
+- Automated tests: `python_backend/tests/test_draft_storage_and_lifecycle.py` (8 comprehensive backend/HTTP tests; 57 total backend tests) and `tests/frontend/draft_model_catalog_compatibility.test.ts` (2 frontend Sculpt/Developer/ModelInspector compatibility tests; 59 total frontend tests, 2 E2E).
+- Architecture documentation `docs/architecture/DRAFT_MODELS.md` plus updates across `DATA_MODEL.md`, `API.md`, `DEVELOPER_MODE.md`, `CURRENT_STATUS.md`, `ROADMAP.md`, and `PROJECT_CONTEXT.md`.
+
+### Unchanged
+- `data/models/human/`, procedural human geometry algorithms, `baseline.json` (11/11 regression cases SHA-256 identical), and `ModelInspector.tsx` (displays user-defined draft origin & metadata without modification). No draft creation, editing UI/endpoints, mesh import, or publishing introduced.
+
+---
+
+## [Phase 2.1 Acceptance — Isolated Multi-Model Live API Integration] — 2026-12-28
+
+### Added
+- Isolated multi-model end-to-end API integration suite `tests/e2e/model_selection_integration.test.ts` (`2/2` E2E tests total) spawning a real `python_backend/server.py` against temporary synthetic models (`synth_bust`, `synth_figure`, `synth_draft`, `synth_unavailable`) strictly under `os.tmpdir()` and driving real `src/api/backendClient.ts`, `src/workspaces/modelSelectionState.ts`, `src/workspaces/sculpt/{modelGeneration,cameraFraming}.ts`, and SSR UI checks across all 9 workflows: catalog discovery, model selection, schema loading, parameter customization, geometry generation, model switching, state restoration, OBJ/MTL export, and unavailable-model recovery.
+
+### Fixed
+- Guarded body/limb segment lookups inside `HumanFamilyPlugin.estimate_export_stats()` (`python_backend/plugins/human/plugin.py`) behind `include_body` and `body` component presence so head-only human-family models without body resolution keys estimate export stats cleanly.
+- Validated `model.plugin` registration in `CompositionEngine.generate()` (`python_backend/models/composition.py`) and caught `PluginNotFoundError` in `APIRouter.handle_post()` (`python_backend/api/router.py`) so requests targeting models with unregistered family plugins return HTTP `400` with a clear error message instead of bypassing validation or returning `500`.
+
+### Unchanged
+- `data/models/` contains only `human` (zero synthetic models installed in production data); procedural human geometry algorithms and `baseline.json` remain unchanged (`11/11` SHA-256 identical). Note: live browser DOM and WebGL canvas interaction remain unverified in headless Linux.
+
+---
+
+## [ANAT-207 — Model Switching and Compatibility Handling] — 2026-12-28
+
+### Added
+- Pure bounds-based camera framing and viewport range module `src/workspaces/sculpt/cameraFraming.ts` (`computeDecodedModelBounds()`, `computeBoundsCameraPose()`, `computeViewportClipAndLightRange()`) computing world-space bounds across mesh geometry, sphere primitives, and component `Matrix4` transforms while safely handling empty, degenerate, or non-finite geometry.
+- Model availability & catalog reconciliation helpers in `src/workspaces/modelSelectionState.ts` (`isModelSculptSupported()`, `getSelectableSculptModelIds()`, `reconcileSculptSelectionWithCatalog()`, `reconcileDeveloperSelectionWithCatalog()`) enforcing published + available + Sculpt-supported filtering and safely recovering when an active model is removed or invalidated while selected.
+- Bounds-based non-human camera framing and dynamic clip/orbit/floor/shadow scaling in `src/components/Viewport3D.tsx` (auto-framing strictly once on model switch without slider camera jumps, restoring exact `HEAD_CAMERA_PRESETS` / `BODY_CAMERA_PRESETS` and clip limits when returning to `human`, preserving independent `sculpt`/`developer` camera states, and clearing stale meshes when `selectionError` targets the active model).
+- Catalog reconciliation and stale-response guards (`handleRandomize`, `handleStatsChange` `statsModelId`, `activeModelSelectionError`) in `src/App.tsx`, Sculpt capability filtering in `src/components/ModelSelector.tsx`, and active `selectionError` blocking + transient `exportError` clearing on option changes in `src/components/ExportModal.tsx` and `src/workspaces/sculpt/SculptWorkspace.tsx`.
+- Graceful client-disconnect handling (`BrokenPipeError`, `ConnectionResetError`, `ConnectionAbortedError`) in `python_backend/server.py` and stable initial `human` cache keys in `src/workspaces/sculpt/modelGeneration.ts`.
+- Automated tests in `tests/frontend/model_switching_compatibility.test.ts` (7 new tests; 57 total frontend tests) and `test_client_disconnect_handled_gracefully` in `python_backend/tests/test_api_and_e2e.py` (49 total backend tests, 1 E2E).
+
+### Unchanged
+- Procedural human geometry algorithms, `data/models/human/`, and `python_backend/tests/fixtures/baseline.json` (11/11 regression cases SHA-256 identical); no fake models added to `data/models/` and no model authoring, mesh import, or new export formats introduced.
+
+---
+
 ## [ANAT-206 — Model-Aware Generation and Export] — 2026-12-28
 
 ### Added

@@ -29,12 +29,15 @@ import {
   extractExtraDefaults,
   getActiveSculptCustomization,
   pushSculptHistory,
+  reconcileDeveloperSelectionWithCatalog,
+  reconcileSculptSelectionWithCatalog,
   redoSculptHistory,
   selectDeveloperModel,
   selectSculptModel,
   setSculptParameterValue,
   undoSculptHistory,
   updateSculptCustomizationForModel,
+  validateModelSelection,
 } from './workspaces/modelSelectionState';
 import {
   createAsyncRequestGuard,
@@ -57,10 +60,12 @@ import {
   SculptMode,
 } from './types/faceParams';
 import {
+  CreateDraftResponse,
   ModelDetail,
   ModelParameterValue,
   ParameterSchema,
   createCustomPreset,
+  createModelDraft,
   fetchCustomPresets,
   fetchModelCatalog,
   fetchModelDetail,
@@ -124,32 +129,48 @@ export default function App() {
     meshStats,
   } = activeSculpt;
 
-  // Load model catalog from backend (ANAT-201) without blocking initial human sculpt
-  useEffect(() => {
-    let active = true;
+  const catalogRequestSeqRef = useRef(0);
+
+  const refreshModelCatalog = useCallback(async (): Promise<ModelCatalogState> => {
+    const seq = ++catalogRequestSeqRef.current;
     setCatalogLoading(true);
     setCatalogError(null);
-    fetchModelCatalog()
-      .then((catalog) => {
-        if (!active) return;
-        setCatalogState({
-          models: catalog.models,
-          errors: catalog.errors,
-          loaded: true,
-        });
+    try {
+      const catalog = await fetchModelCatalog();
+      const nextState: ModelCatalogState = {
+        models: catalog.models,
+        errors: catalog.errors,
+        loaded: true,
+      };
+      if (catalogRequestSeqRef.current === seq) {
+        setCatalogState(nextState);
         setCatalogLoading(false);
-      })
-      .catch((err: unknown) => {
-        if (!active) return;
+      }
+      return nextState;
+    } catch (err: unknown) {
+      if (catalogRequestSeqRef.current === seq) {
         setCatalogError(
           err instanceof Error ? err.message : 'Unable to load model catalog.'
         );
         setCatalogLoading(false);
-      });
-    return () => {
-      active = false;
-    };
+      }
+      throw err;
+    }
   }, []);
+
+  // Load model catalog from backend (ANAT-201) without blocking initial human sculpt
+  useEffect(() => {
+    void refreshModelCatalog().catch(() => {
+      // Error state is already recorded by refreshModelCatalog
+    });
+  }, [refreshModelCatalog]);
+
+  // Reconcile active Sculpt & Developer selections whenever the catalog updates
+  useEffect(() => {
+    if (!catalogState.loaded) return;
+    setSculptSelection((prev) => reconcileSculptSelectionWithCatalog(prev, catalogState));
+    setDeveloperState((prev) => reconcileDeveloperSelectionWithCatalog(prev, catalogState));
+  }, [catalogState]);
 
   // Load model detail and presets for the selected Sculpt model (cached & race-safe per modelId)
   const loadedPresetsRef = useRef<Record<string, boolean>>({});
@@ -160,6 +181,28 @@ export default function App() {
   useEffect(() => {
     const targetModelId = activeModelId;
     const token = sculptLoadGuardRef.current.begin(targetModelId);
+
+    // If the catalog is loaded and the currently selected model is missing/unavailable,
+    // surface the availability error cleanly instead of issuing doomed backend calls.
+    if (catalogState.loaded) {
+      const availabilityErr = validateModelSelection(
+        targetModelId,
+        catalogState.models,
+        catalogState.errors,
+        catalogState.loaded,
+        { requirePublished: true }
+      );
+      if (availabilityErr) {
+        setSculptDetailLoading(false);
+        setSculptDetailError(
+          availabilityErr.reason === 'missing'
+            ? `Selected model '${targetModelId}' was removed or is no longer available. Select an available model to continue.`
+            : availabilityErr.message
+        );
+        return;
+      }
+    }
+
     const cachedDetail = modelDetail;
     const needsDetail = !cachedDetail;
     const needsPresets = !loadedPresetsRef.current[targetModelId];
@@ -235,7 +278,7 @@ export default function App() {
         );
       }
     });
-  }, [activeModelId, modelDetail]);
+  }, [activeModelId, modelDetail, catalogState]);
 
   // Load read-only model detail for Developer Mode inspector (strictly isolated from Sculpt)
   useEffect(() => {
@@ -352,6 +395,24 @@ export default function App() {
       setDeveloperState((prev) => selectDeveloperModel(prev, nextModelId, catalogState));
     },
     [catalogState]
+  );
+
+  // Create an independent user draft in Developer Mode, refresh catalog, and select it
+  // strictly without altering Sculpt workspace selection or customization state.
+  const handleCreateDraft = useCallback(
+    async (sourceModelId: string, name: string): Promise<CreateDraftResponse> => {
+      const created = await createModelDraft(sourceModelId, name);
+      const nextCatalog = await refreshModelCatalog();
+      setDeveloperDetailsById((prev) => {
+        if (!(created.modelId in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[created.modelId];
+        return copy;
+      });
+      setDeveloperState((prev) => selectDeveloperModel(prev, created.modelId, nextCatalog));
+      return created;
+    },
+    [refreshModelCatalog]
   );
 
   const handleChangeParam = useCallback(
@@ -566,6 +627,10 @@ export default function App() {
     const detail = modelDetailsRef.current[targetModelId] ?? null;
     void randomizeOnBackend(undefined, targetModelId)
       .then((next) => {
+        // Ignore stale randomize responses if the user already switched models
+        if (activeModelIdRef.current !== targetModelId) {
+          return;
+        }
         setSculptSelection((prev) =>
           updateSculptCustomizationForModel(prev, targetModelId, (curr) => {
             const withHistory = pushSculptHistory(curr, {
@@ -698,8 +763,11 @@ export default function App() {
     );
   }, []);
 
-  const handleStatsChange = useCallback((stats: MeshStats) => {
-    const targetModelId = activeModelIdRef.current;
+  const handleStatsChange = useCallback((stats: MeshStats, statsModelId?: string) => {
+    const targetModelId = statsModelId ?? activeModelIdRef.current;
+    if (statsModelId && statsModelId !== activeModelIdRef.current) {
+      return;
+    }
     setSculptSelection((prev) =>
       updateSculptCustomizationForModel(prev, targetModelId, (curr) => {
         if (
@@ -802,6 +870,10 @@ export default function App() {
 
   const viewportConfig = getViewportConfigForWorkspace(activeWorkspace);
   const isSculptWorkspace = activeWorkspace === 'sculpt';
+  const activeModelSelectionError =
+    sculptSelection.error && sculptSelection.error.modelId === activeModelId
+      ? sculptSelection.error
+      : null;
 
   return (
     <div className="relative h-screen w-screen overflow-hidden bg-[#141518] text-[#eceef2]">
@@ -810,6 +882,7 @@ export default function App() {
         <Viewport3D
           modelId={activeModelId}
           modelDetail={modelDetail}
+          selectionError={activeModelSelectionError}
           face={face}
           body={body}
           extraValues={extraValues}
@@ -937,6 +1010,7 @@ export default function App() {
             selectedModelLoading={developerDetailLoading}
             selectedModelError={developerDetailError}
             onSelectModel={handleSelectDeveloperModel}
+            onCreateDraft={handleCreateDraft}
             onUpdateState={setDeveloperState}
           />
         }

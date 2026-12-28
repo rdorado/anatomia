@@ -172,6 +172,7 @@ export default function SculptWorkspace({
         open={exportOpen}
         onClose={onCloseExport}
         selectedModelId={selectedModelId}
+        selectionError={selectionError}
         modelDetail={modelDetail}
         face={face}
         body={body}

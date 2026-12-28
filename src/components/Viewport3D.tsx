@@ -32,9 +32,17 @@ import {
   ViewportMaterialSlot,
   buildGenerationCacheKey,
   buildModelGenerationRequest,
+  isHumanCompatibleModel,
   resolvePartMaterialSlot,
   validateDecodedModelCompatibility,
 } from '../workspaces/sculpt/modelGeneration';
+import {
+  type ModelBoundsSummary,
+  computeBoundsCameraPose,
+  computeDecodedModelBounds,
+  computeViewportClipAndLightRange,
+} from '../workspaces/sculpt/cameraFraming';
+import type { ModelSelectionError } from '../workspaces/modelSelectionState';
 
 import {
   DEFAULT_SCULPT_VIEWPORT_CONFIG,
@@ -50,6 +58,7 @@ export interface MeshStats {
 interface Viewport3DProps {
   modelId?: string;
   modelDetail?: ModelDetail | null;
+  selectionError?: ModelSelectionError | null;
   face: FaceParams;
   body: BodyParams;
   extraValues?: Record<string, ModelParameterValue>;
@@ -60,7 +69,7 @@ interface Viewport3DProps {
   cameraTrigger: number;
   dockOpen: boolean;
   viewportConfig?: ViewportConfiguration;
-  onStatsChange?: (stats: MeshStats) => void;
+  onStatsChange?: (stats: MeshStats, modelId?: string) => void;
 }
 
 // Portrait 85mm-feel framing presets (distance ~4.9 units at 34 deg FOV)
@@ -108,6 +117,7 @@ function detectSoftwareGL(): boolean {
 export default function Viewport3D({
   modelId = 'human',
   modelDetail = null,
+  selectionError = null,
   face,
   body,
   extraValues,
@@ -138,6 +148,7 @@ export default function Viewport3D({
   const latestPropsRef = useRef({
     modelId,
     modelDetail,
+    selectionError,
     face,
     body,
     extraValues,
@@ -151,6 +162,7 @@ export default function Viewport3D({
   latestPropsRef.current = {
     modelId,
     modelDetail,
+    selectionError,
     face,
     body,
     extraValues,
@@ -460,7 +472,30 @@ export default function Viewport3D({
       return true;
     };
 
+    let activeModelBounds: ModelBoundsSummary | null = null;
+    let activeModelIsHuman = isHumanCompatibleModel(
+      latestPropsRef.current.modelId,
+      latestPropsRef.current.modelDetail ?? null
+    );
+    let activeNonHumanFogDensity: number | null = null;
+    let hasFramedCurrentModel = false;
+    let lastFramedModelId: string | null = latestPropsRef.current.modelId;
+
+    const restoreHumanCameraAndClipLimits = () => {
+      if (camera.near !== 0.1 || camera.far !== 160) {
+        camera.near = 0.1;
+        camera.far = 160;
+        camera.updateProjectionMatrix();
+      }
+      controls.minDistance = 2.0;
+      controls.maxDistance = 56;
+    };
+
     const updateLightingAndFloor = (isBody: boolean, groundY: number) => {
+      activeNonHumanFogDensity = null;
+      restoreHumanCameraAndClipLimits();
+      floorGroup.position.x = 0;
+      floorGroup.position.z = 0;
       if (isBody) {
         if (currentWorkspace === 'sculpt') fog.density = 0.011;
         floorGroup.scale.set(2.3, 1, 2.3);
@@ -493,6 +528,39 @@ export default function Viewport3D({
           keyLight.shadow.camera.bottom = -d;
           keyLight.shadow.camera.updateProjectionMatrix();
         }
+      }
+    };
+
+    const applyNonHumanLightingAndFloor = (bounds: ModelBoundsSummary) => {
+      const range = computeViewportClipAndLightRange(bounds);
+      if (camera.near !== range.near || camera.far !== range.far) {
+        camera.near = range.near;
+        camera.far = range.far;
+        camera.updateProjectionMatrix();
+      }
+      controls.minDistance = range.minDistance;
+      controls.maxDistance = range.maxDistance;
+      activeNonHumanFogDensity = range.fogDensity;
+      if (currentWorkspace === 'sculpt') {
+        fog.density = range.fogDensity;
+      }
+      floorGroup.scale.set(range.floorScale, 1, range.floorScale);
+      floorGroup.position.set(
+        bounds.valid ? bounds.center[0] : 0,
+        bounds.groundY + 1.78,
+        bounds.valid ? bounds.center[2] : 0
+      );
+      if (!isSoftwareGl) {
+        keyLight.position.set(...range.keyLightPos);
+        keyLight.target.position.set(...range.keyLightTarget);
+        keyLight.shadow.camera.near = range.shadowNear;
+        keyLight.shadow.camera.far = range.shadowFar;
+        const d = range.shadowExtent;
+        keyLight.shadow.camera.left = -d;
+        keyLight.shadow.camera.right = d;
+        keyLight.shadow.camera.top = d;
+        keyLight.shadow.camera.bottom = -d;
+        keyLight.shadow.camera.updateProjectionMatrix();
       }
     };
 
@@ -614,6 +682,9 @@ export default function Viewport3D({
 
       if (modelSwitched) {
         activeModelIdInScene = props.modelId;
+        hasFramedCurrentModel = false;
+        activeModelBounds = null;
+        activeModelIsHuman = isHumanCompatibleModel(props.modelId, props.modelDetail ?? null);
         if (rebuildTimer !== null) {
           window.clearTimeout(rebuildTimer);
           rebuildTimer = null;
@@ -630,6 +701,30 @@ export default function Viewport3D({
         setBackendError(null);
         requestRender();
         immediate = true;
+      }
+
+      // If the currently active model itself is unavailable/removed in the catalog,
+      // clear stale geometry and display a clear error rather than issuing doomed requests.
+      const activeSelectionErr =
+        props.selectionError && props.selectionError.modelId === props.modelId
+          ? props.selectionError
+          : null;
+      if (activeSelectionErr) {
+        if (rebuildTimer !== null) {
+          window.clearTimeout(rebuildTimer);
+          rebuildTimer = null;
+        }
+        if (activeAbort) {
+          activeAbort.abort();
+          activeAbort = null;
+        }
+        generationGuard.begin(props.modelId);
+        clearRenderedParts();
+        lastCompletedRequestKey = null;
+        pendingRequestKey = null;
+        setBackendError(activeSelectionErr.message);
+        requestRender();
+        return;
       }
 
       const request = buildModelGenerationRequest({
@@ -689,19 +784,80 @@ export default function Viewport3D({
           }
 
           lastCompletedRequestKey = requestKey;
-          const latestApp = latestPropsRef.current.appearance;
-          updateLightingAndFloor(
-            decoded.includeBody && Boolean(decoded.components.body),
-            decoded.groundY
-          );
+          const latestProps = latestPropsRef.current;
+          const latestApp = latestProps.appearance;
+          const isHuman = isHumanCompatibleModel(decoded.modelId, matchingDetail);
+          const hasBody = decoded.includeBody && Boolean(decoded.components.body);
+          const bounds = computeDecodedModelBounds(decoded);
+          activeModelIsHuman = isHuman;
+          activeModelBounds = bounds;
+
+          if (isHuman) {
+            updateLightingAndFloor(hasBody, decoded.groundY);
+            // Only re-frame human camera when returning from a different model so
+            // existing initial human framing and parameter scrubbing stay untouched.
+            if (!hasFramedCurrentModel && lastFramedModelId !== decoded.modelId) {
+              if (currentWorkspace === 'sculpt') {
+                setCameraPreset(latestProps.cameraView, latestProps.dockOpen, hasBody);
+              } else {
+                const table = hasBody ? BODY_CAMERA_PRESETS : HEAD_CAMERA_PRESETS;
+                const preset = table[latestProps.cameraView];
+                const dockShift = hasBody
+                  ? latestProps.dockOpen
+                    ? -2.2
+                    : 0.2
+                  : latestProps.dockOpen
+                    ? -0.34
+                    : 0.04;
+                const posYShift = hasBody
+                  ? latestProps.dockOpen
+                    ? 0.4
+                    : 0.0
+                  : latestProps.dockOpen
+                    ? 0.05
+                    : 0.12;
+                cameraStates.sculpt.pos.set(
+                  preset.pos[0],
+                  preset.pos[1] + posYShift,
+                  preset.pos[2]
+                );
+                cameraStates.sculpt.target.set(0, preset.targetY + dockShift, 0);
+              }
+            }
+          } else {
+            applyNonHumanLightingAndFloor(bounds);
+            // Auto-frame non-human models strictly once on model switch — never on slider edits
+            if (!hasFramedCurrentModel) {
+              if (currentWorkspace === 'sculpt') {
+                setCameraPreset(latestProps.cameraView, latestProps.dockOpen, false);
+              } else {
+                const pose = computeBoundsCameraPose(
+                  bounds,
+                  latestProps.cameraView,
+                  camera.fov,
+                  camera.aspect,
+                  latestProps.dockOpen
+                );
+                cameraStates.sculpt.pos.set(...pose.pos);
+                cameraStates.sculpt.target.set(...pose.target);
+              }
+            }
+          }
+
+          hasFramedCurrentModel = true;
+          lastFramedModelId = decoded.modelId;
+
           syncVisibility(latestApp);
           setBackendError(null);
           hasBuiltOnce = true;
 
-          onStatsRef.current?.({
-            vertices: decoded.vertexCount,
-            triangles: decoded.triangleCount,
-          });
+          onStatsRef.current?.(
+            {
+              vertices: decoded.vertexCount,
+              triangles: decoded.triangleCount,
+            },
+            decoded.modelId
+          );
 
           requestRender();
         } catch (err) {
@@ -712,9 +868,9 @@ export default function Viewport3D({
           ) {
             return;
           }
+          lastCompletedRequestKey = null;
           if (err instanceof ModelCompatibilityError) {
             clearRenderedParts();
-            lastCompletedRequestKey = null;
             requestRender();
           }
           setBackendError(
@@ -773,12 +929,24 @@ export default function Viewport3D({
     };
 
     const setCameraPreset = (view: CameraViewId, isDockOpen: boolean, isBody: boolean) => {
-      const table = isBody ? BODY_CAMERA_PRESETS : HEAD_CAMERA_PRESETS;
-      const preset = table[view];
-      const dockShift = isBody ? (isDockOpen ? -2.2 : 0.2) : isDockOpen ? -0.34 : 0.04;
-      const posYShift = isBody ? (isDockOpen ? 0.4 : 0.0) : isDockOpen ? 0.05 : 0.12;
-      _targetPos.set(preset.pos[0], preset.pos[1] + posYShift, preset.pos[2]);
-      _targetLook.set(0, preset.targetY + dockShift, 0);
+      if (!activeModelIsHuman && activeModelBounds) {
+        const pose = computeBoundsCameraPose(
+          activeModelBounds,
+          view,
+          camera.fov,
+          camera.aspect,
+          isDockOpen
+        );
+        _targetPos.set(...pose.pos);
+        _targetLook.set(...pose.target);
+      } else {
+        const table = isBody ? BODY_CAMERA_PRESETS : HEAD_CAMERA_PRESETS;
+        const preset = table[view];
+        const dockShift = isBody ? (isDockOpen ? -2.2 : 0.2) : isDockOpen ? -0.34 : 0.04;
+        const posYShift = isBody ? (isDockOpen ? 0.4 : 0.0) : isDockOpen ? 0.05 : 0.12;
+        _targetPos.set(preset.pos[0], preset.pos[1] + posYShift, preset.pos[2]);
+        _targetLook.set(0, preset.targetY + dockShift, 0);
+      }
       if (isSoftwareGl) {
         camera.position.copy(_targetPos);
         controls.target.copy(_targetLook);
@@ -790,13 +958,25 @@ export default function Viewport3D({
     };
 
     const setDockOffset = (isDockOpen: boolean, isBody: boolean) => {
-      const targetY = isBody
-        ? isDockOpen
-          ? -8.3
-          : -5.9
-        : isDockOpen
-          ? -0.34
-          : 0.05;
+      let targetY: number;
+      if (!activeModelIsHuman && activeModelBounds && activeModelBounds.valid) {
+        const pose = computeBoundsCameraPose(
+          activeModelBounds,
+          latestPropsRef.current.cameraView,
+          camera.fov,
+          camera.aspect,
+          isDockOpen
+        );
+        targetY = pose.target[1];
+      } else {
+        targetY = isBody
+          ? isDockOpen
+            ? -8.3
+            : -5.9
+          : isDockOpen
+            ? -0.34
+            : 0.05;
+      }
       _targetPos.copy(camera.position);
       _targetLook.set(controls.target.x, targetY, controls.target.z);
       if (isSoftwareGl) {
@@ -824,7 +1004,10 @@ export default function Viewport3D({
       devHelpersGroup.visible = isDev;
       devGrid.visible = isDev && Boolean(cfg.showGrid);
       devAxes.visible = isDev && Boolean(cfg.showAxes);
-      fog.density = isDev ? 0.025 : latestPropsRef.current.appearance.showBody ? 0.011 : 0.055;
+      fog.density = isDev
+        ? 0.025
+        : activeNonHumanFogDensity ??
+          (latestPropsRef.current.appearance.showBody ? 0.011 : 0.055);
       requestRender();
     };
 
@@ -927,6 +1110,7 @@ export default function Viewport3D({
   }, [
     modelId,
     modelDetail,
+    selectionError,
     face,
     body,
     extraValues,
@@ -949,11 +1133,12 @@ export default function Viewport3D({
     apiRef.current?.setCameraPreset(cameraView, dockOpen, appearance.showBody);
   }, [cameraView, cameraTrigger]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Automatically frame full body vs head bust when toggled
+  // Automatically frame full body vs head bust when toggled on human-compatible models
   const prevShowBodyRef = useRef(appearance.showBody);
   useEffect(() => {
     if (prevShowBodyRef.current === appearance.showBody) return;
     prevShowBodyRef.current = appearance.showBody;
+    if (!isHumanCompatibleModel(modelId, modelDetail)) return;
     apiRef.current?.setCameraPreset(cameraView, dockOpen, appearance.showBody);
   }, [appearance.showBody]); // eslint-disable-line react-hooks/exhaustive-deps
 

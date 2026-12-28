@@ -20,9 +20,11 @@ if __package__ in (None, ""):
 
 from python_backend.api.router import APIRouter
 from python_backend.models.composition import CompositionEngine
+from python_backend.models.draft_storage import DraftStorage, DraftStorageError
 from python_backend.models.loader import ModelLoader
 from python_backend.models.registry import PluginRegistry
 from python_backend.plugins.human.plugin import HumanFamilyPlugin
+from python_backend.services.draft_service import DraftService
 from python_backend.services.generation_service import GenerationService
 from python_backend.services.model_service import ModelService
 from python_backend.services.preset_service import PresetService
@@ -46,15 +48,26 @@ def build_default_router(
     models_dir: Optional[str | Path] = None,
 ) -> APIRouter:
     resolved_models_dir = Path(models_dir) if models_dir else _DEFAULT_MODELS_DIR
-    loader = ModelLoader(resolved_models_dir)
+    draft_storage = DraftStorage(data_dir, packaged_models_dir=resolved_models_dir)
+    try:
+        draft_storage.ensure_initialized()
+    except DraftStorageError as exc:
+        sys.stderr.write(f"[anatomia-python] Warning: draft storage initialization deferred: {exc}\n")
+        sys.stderr.flush()
+
+    loader = ModelLoader(resolved_models_dir, draft_storage=draft_storage)
     registry = PluginRegistry()
     registry.register_family(HumanFamilyPlugin())
     engine = CompositionEngine(registry)
 
     model_service = ModelService(loader, registry)
+    draft_service = DraftService(loader, registry, draft_storage)
     preset_service = PresetService(data_dir)
     generation_service = GenerationService(registry, engine)
-    return APIRouter(model_service, preset_service, generation_service)
+    return APIRouter(model_service, preset_service, generation_service, draft_service=draft_service)
+
+
+_CLIENT_DISCONNECT_ERRORS = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
 
 
 class AnatomiaRequestHandler(BaseHTTPRequestHandler):
@@ -79,13 +92,17 @@ class AnatomiaRequestHandler(BaseHTTPRequestHandler):
 
     def _send_json(self, status: int, payload: Dict[str, Any]) -> None:
         body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self._set_cors_headers()
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self._set_cors_headers()
+            self.end_headers()
+            self.wfile.write(body)
+        except _CLIENT_DISCONNECT_ERRORS:
+            # Expected when the frontend aborts an in-flight request via AbortController.
+            self.close_connection = True
 
     def _read_json_body(self) -> Optional[Dict[str, Any]]:
         raw_len = self.headers.get("Content-Length")
@@ -99,7 +116,11 @@ class AnatomiaRequestHandler(BaseHTTPRequestHandler):
         if length < 0 or length > MAX_BODY_BYTES:
             self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "Request payload too large."})
             return None
-        data = self.rfile.read(length) if length > 0 else b"{}"
+        try:
+            data = self.rfile.read(length) if length > 0 else b"{}"
+        except _CLIENT_DISCONNECT_ERRORS:
+            self.close_connection = True
+            return None
         try:
             parsed = json.loads(data.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
@@ -112,14 +133,17 @@ class AnatomiaRequestHandler(BaseHTTPRequestHandler):
 
     def do_OPTIONS(self) -> None:  # noqa: N802
         origin = self.headers.get("Origin")
-        if not _is_allowed_origin(origin):
-            self.send_response(HTTPStatus.FORBIDDEN)
+        try:
+            if not _is_allowed_origin(origin):
+                self.send_response(HTTPStatus.FORBIDDEN)
+                self.end_headers()
+                return
+            self.send_response(HTTPStatus.NO_CONTENT)
+            self._set_cors_headers()
+            self.send_header("Content-Length", "0")
             self.end_headers()
-            return
-        self.send_response(HTTPStatus.NO_CONTENT)
-        self._set_cors_headers()
-        self.send_header("Content-Length", "0")
-        self.end_headers()
+        except _CLIENT_DISCONNECT_ERRORS:
+            self.close_connection = True
 
     def do_GET(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
@@ -128,6 +152,8 @@ class AnatomiaRequestHandler(BaseHTTPRequestHandler):
         try:
             status, payload = self.router.handle_get(path, query=query)
             self._send_json(status, payload)
+        except _CLIENT_DISCONNECT_ERRORS:
+            self.close_connection = True
         except Exception as exc:  # pragma: no cover - defensive runtime boundary
             sys.stderr.write(f"[anatomia-python] GET {path} error: {exc}\n")
             sys.stderr.flush()
@@ -141,6 +167,8 @@ class AnatomiaRequestHandler(BaseHTTPRequestHandler):
         try:
             status, payload = self.router.handle_post(path, body)
             self._send_json(status, payload)
+        except _CLIENT_DISCONNECT_ERRORS:
+            self.close_connection = True
         except Exception as exc:  # pragma: no cover - defensive runtime boundary
             sys.stderr.write(f"[anatomia-python] POST {path} error: {exc}\n")
             sys.stderr.flush()
@@ -151,6 +179,8 @@ class AnatomiaRequestHandler(BaseHTTPRequestHandler):
         try:
             status, payload = self.router.handle_delete(path)
             self._send_json(status, payload)
+        except _CLIENT_DISCONNECT_ERRORS:
+            self.close_connection = True
         except Exception as exc:  # pragma: no cover - defensive runtime boundary
             sys.stderr.write(f"[anatomia-python] DELETE {path} error: {exc}\n")
             sys.stderr.flush()
@@ -164,6 +194,12 @@ class AnatomiaHTTPServer(ThreadingHTTPServer):
     def __init__(self, server_address: tuple[str, int], router: APIRouter) -> None:
         super().__init__(server_address, AnatomiaRequestHandler)
         self.router = router
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        exc_type = sys.exc_info()[0]
+        if exc_type is not None and issubclass(exc_type, _CLIENT_DISCONNECT_ERRORS):
+            return
+        super().handle_error(request, client_address)
 
 
 def main() -> None:

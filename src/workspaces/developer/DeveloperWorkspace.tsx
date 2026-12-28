@@ -1,9 +1,14 @@
+import { useState } from 'react';
+import { CopyPlus } from 'lucide-react';
 import ModelSelector from '../../components/ModelSelector';
 import type {
+  CreateDraftResponse,
   ModelCatalogError,
   ModelDetail,
   ModelSummary,
 } from '../../api/backendClient';
+import CreateDraftModal from './CreateDraftModal';
+import { canCreateDraftFromSelection } from './createDraftWorkflow';
 import DeveloperToolbar from './DeveloperToolbar';
 import ModelInspector from './ModelInspector';
 import type { DeveloperWorkspaceState } from './DeveloperWorkspaceState';
@@ -18,6 +23,7 @@ interface DeveloperWorkspaceProps {
   selectedModelLoading?: boolean;
   selectedModelError?: string | null;
   onSelectModel?: (modelId: string) => void;
+  onCreateDraft?: (sourceModelId: string, name: string) => Promise<CreateDraftResponse>;
   onUpdateState?: (next: DeveloperWorkspaceState) => void;
 }
 
@@ -75,13 +81,24 @@ export default function DeveloperWorkspace({
   selectedModelLoading = false,
   selectedModelError = null,
   onSelectModel,
+  onCreateDraft,
 }: DeveloperWorkspaceProps) {
+  const [createDraftOpen, setCreateDraftOpen] = useState(false);
+
   const selectedSummary = state.selectedModelId
     ? catalogModels.find((m) => m.modelId === state.selectedModelId) ?? null
     : null;
   const selectedCatalogError = state.selectedModelId
     ? catalogErrors.find((e) => e.modelId === state.selectedModelId) ?? null
     : null;
+
+  const canCreateDraft = canCreateDraftFromSelection({
+    selectedModelId: state.selectedModelId,
+    summary: selectedSummary,
+    catalogError: selectedCatalogError,
+    selectionError: state.selectionError,
+    catalogLoading,
+  });
 
   return (
     <section
@@ -108,7 +125,7 @@ export default function DeveloperWorkspace({
           </div>
         </div>
 
-        {/* Side Panel: Shared Model Selector, Model Inspector & Planned Developer Tools */}
+        {/* Side Panel: Shared Model Selector, Draft Creation, Model Inspector & Planned Developer Tools */}
         <aside
           aria-label="Planned developer modules"
           className="pointer-events-auto studio-scroll flex w-80 sm:w-96 max-w-[90vw] shrink-0 flex-col overflow-y-auto border-l border-white/10 bg-[#191b1f]/90 p-5 backdrop-blur-md"
@@ -126,6 +143,26 @@ export default function DeveloperWorkspace({
               selectionError={state.selectionError}
               allowEmptySelection
             />
+
+            <div className="mt-3 flex items-center justify-between gap-2">
+              <button
+                type="button"
+                disabled={!canCreateDraft}
+                aria-disabled={!canCreateDraft}
+                onClick={() => {
+                  if (canCreateDraft) setCreateDraftOpen(true);
+                }}
+                title={
+                  canCreateDraft
+                    ? `Create an independent editable draft from ${selectedSummary?.label || state.selectedModelId}`
+                    : 'Select a valid available model to create a draft'
+                }
+                className="flex w-full items-center justify-center gap-2 rounded-lg border border-[#d98a5c]/40 bg-[#d98a5c]/12 px-3 py-2 text-xs font-medium text-[#f1c4a8] hover:bg-[#d98a5c]/20 hover:text-[#eceef2] disabled:border-white/10 disabled:bg-white/[0.03] disabled:text-[#6f7682] transition-colors cursor-pointer disabled:cursor-not-allowed"
+              >
+                <CopyPlus className="h-3.5 w-3.5 shrink-0" />
+                <span>Create Draft</span>
+              </button>
+            </div>
           </div>
 
           <ModelInspector
@@ -182,6 +219,17 @@ export default function DeveloperWorkspace({
           </div>
         </aside>
       </div>
+
+      {onCreateDraft && (
+        <CreateDraftModal
+          open={createDraftOpen && canCreateDraft}
+          sourceModelId={state.selectedModelId}
+          sourceSummary={selectedSummary}
+          onClose={() => setCreateDraftOpen(false)}
+          onCreateDraft={onCreateDraft}
+        />
+      )}
     </section>
   );
 }
+

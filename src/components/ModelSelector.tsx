@@ -5,7 +5,10 @@ import type {
   ModelStatus,
   ModelSummary,
 } from '../api/backendClient';
-import type { ModelSelectionError } from '../workspaces/modelSelectionState';
+import {
+  type ModelSelectionError,
+  isModelSculptSupported,
+} from '../workspaces/modelSelectionState';
 
 export type ModelSelectorWorkspace = 'sculpt' | 'developer';
 
@@ -64,7 +67,12 @@ export function getModelSelectorEntries(
 ): ModelSelectorEntry[] {
   if (workspace === 'sculpt') {
     return models
-      .filter((m) => getEffectiveStatus(m) === 'published' && m.available !== false)
+      .filter(
+        (m) =>
+          getEffectiveStatus(m) === 'published' &&
+          m.available !== false &&
+          isModelSculptSupported(m)
+      )
       .map((m) => ({
         modelId: m.modelId,
         name: getDisplayName(m),

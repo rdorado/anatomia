@@ -119,6 +119,7 @@ export interface ModelCatalogError {
   modelId: string;
   code: string;
   error: string;
+  origin?: 'packaged' | 'user-defined' | string;
 }
 
 export interface ModelCatalogFilter {
@@ -138,6 +139,13 @@ export interface ModelSummary {
   status?: ModelStatus;
   available?: boolean;
   origin?: 'packaged' | 'user-defined' | string;
+  draftId?: string | null;
+  createdAt?: string | null;
+  updatedAt?: string | null;
+  sourceModelId?: string | null;
+  sourceModelVersion?: string | null;
+  sourceOrigin?: 'packaged' | 'user-defined' | string | null;
+  sourceDraftId?: string | null;
   plugin: string;
   coordinateSystem: {
     units: string;
@@ -164,6 +172,23 @@ export interface ModelDetail extends ModelSummary {
   components: ComponentDescriptorSchema[];
   materials: ModelMaterialsSchema;
   presets: ModelPresetDTO[];
+}
+
+export interface CreateDraftResponse {
+  draftId: string;
+  modelId: string;
+  modelVersion?: string;
+  schemaVersion?: string;
+  name?: string;
+  label?: string;
+  status: 'draft';
+  origin: 'user-defined';
+  createdAt?: string;
+  updatedAt?: string;
+  sourceModelId?: string;
+  sourceModelVersion?: string;
+  sourceOrigin?: 'packaged' | 'user-defined' | string;
+  sourceDraftId?: string;
 }
 
 let cachedBaseUrl: string | null = null;
@@ -276,6 +301,19 @@ export async function fetchModelPresets(modelId = 'human'): Promise<ModelPresetD
     { method: 'GET' }
   );
   return Array.isArray(res.presets) ? res.presets : [];
+}
+
+export async function createModelDraft(
+  sourceModelId: string,
+  name: string
+): Promise<CreateDraftResponse> {
+  return apiRequest<CreateDraftResponse>(
+    `/api/models/${encodeURIComponent(sourceModelId)}/drafts`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ name }),
+    }
+  );
 }
 
 export interface RawMeshPayload {

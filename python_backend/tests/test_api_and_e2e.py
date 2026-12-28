@@ -235,6 +235,36 @@ class ApiSecurityAndE2ETests(unittest.TestCase):
         self.assertEqual(st, 400)
         self.assertIn("gender", payload["error"])
 
+    def test_client_disconnect_handled_gracefully(self) -> None:
+        import io
+        import socket
+        from contextlib import redirect_stderr
+
+        body = json.dumps({"resolution": "low"}).encode("utf-8")
+        stderr_buf = io.StringIO()
+        with redirect_stderr(stderr_buf):
+            sock = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+            req = (
+                f"POST /api/models/human/generate HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{self.port}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Content-Length: {len(body)}\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("ascii") + body
+            sock.sendall(req)
+            # Abort connection immediately before reading the response
+            sock.close()
+
+            # Follow-up health check confirms server stayed healthy and thread finished cleanly
+            st, _, health = self._raw_req("GET", "/api/health")
+            self.assertEqual(st, 200)
+            self.assertEqual(health["status"], "ok")
+
+        err_text = stderr_buf.getvalue()
+        self.assertNotIn("ConnectionAbortedError", err_text)
+        self.assertNotIn("BrokenPipeError", err_text)
+        self.assertNotIn("ConnectionResetError", err_text)
+
 
 if __name__ == "__main__":
     unittest.main()

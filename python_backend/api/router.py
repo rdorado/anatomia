@@ -11,8 +11,16 @@ from urllib.parse import unquote
 from ..core.expressions import ExpressionError
 from ..core.serialization.yaml_loader import YAMLLoadError
 from ..models.attachments import AttachmentError
+from ..models.draft_storage import DraftStorageError, PathEscapeError, UnsafeIdentifierError
 from ..models.loader import ModelNotFoundError
+from ..models.registry import PluginNotFoundError
 from ..schemas.parameter_schema import SchemaValidationError
+from ..services.draft_service import (
+    DraftFilesystemError,
+    DraftService,
+    DuplicateDraftIdentifierError,
+    InvalidDraftNameError,
+)
 from ..services.generation_service import GenerationService
 from ..services.model_service import ModelService
 from ..services.preset_service import PresetService
@@ -32,10 +40,12 @@ class APIRouter:
         preset_service: PresetService,
         generation_service: GenerationService,
         default_model_id: str = DEFAULT_MODEL_ID,
+        draft_service: Optional[DraftService] = None,
     ) -> None:
         self.models = model_service
         self.presets = preset_service
         self.generation = generation_service
+        self.drafts = draft_service
         self.default_model_id = default_model_id
 
     def handle_get(
@@ -86,7 +96,9 @@ class APIRouter:
                     return HTTPStatus.OK, {"presets": self.presets.list_presets(model)}
             except (ModelNotFoundError, FileNotFoundError):
                 return HTTPStatus.NOT_FOUND, {"error": f"Model '{model_id}' not found."}
-            except (YAMLLoadError, SchemaValidationError, ExpressionError) as exc:
+            except PermissionError as exc:
+                return HTTPStatus.FORBIDDEN, {"error": f"Permission denied accessing model '{model_id}': {exc}"}
+            except (YAMLLoadError, SchemaValidationError, ExpressionError, DraftStorageError) as exc:
                 return HTTPStatus.UNPROCESSABLE_ENTITY, {"error": str(exc)}
 
         # Backwards-compatible legacy routes
@@ -113,8 +125,22 @@ class APIRouter:
                 model_id = parts[2]
                 if not _MODEL_ID_RE.match(model_id):
                     return HTTPStatus.BAD_REQUEST, {"error": "Invalid model id."}
-                model = self.models.get_model(model_id)
                 action = "/".join(parts[3:])
+
+                if action == "drafts":
+                    if self.drafts is None:
+                        return HTTPStatus.SERVICE_UNAVAILABLE, {
+                            "error": "Draft creation service is not configured."
+                        }
+                    created_draft = self.drafts.create_draft_from_model(
+                        model_id,
+                        name=body.get("name"),
+                        requested_model_id=body.get("modelId"),
+                        requested_draft_id=body.get("draftId"),
+                    )
+                    return HTTPStatus.CREATED, created_draft
+
+                model = self.models.get_model(model_id)
 
                 if action == "presets":
                     name = body.get("name")
@@ -176,7 +202,20 @@ class APIRouter:
         except (ModelNotFoundError, FileNotFoundError) as exc:
             msg = f"Model '{exc.model_id}' not found." if isinstance(exc, ModelNotFoundError) else "Model not found."
             return HTTPStatus.NOT_FOUND, {"error": msg}
-        except (ValueError, AttachmentError, SchemaValidationError, YAMLLoadError, ExpressionError) as exc:
+        except PermissionError as exc:
+            return HTTPStatus.FORBIDDEN, {"error": f"Permission denied: {exc}"}
+        except DuplicateDraftIdentifierError as exc:
+            return HTTPStatus.CONFLICT, {"error": str(exc)}
+        except InvalidDraftNameError as exc:
+            return HTTPStatus.BAD_REQUEST, {"error": str(exc)}
+        except (UnsafeIdentifierError, PathEscapeError) as exc:
+            return HTTPStatus.BAD_REQUEST, {"error": str(exc)}
+        except DraftFilesystemError as exc:
+            return HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)}
+        except PluginNotFoundError as exc:
+            msg = str(exc.args[0]) if exc.args else str(exc)
+            return HTTPStatus.BAD_REQUEST, {"error": msg}
+        except (ValueError, AttachmentError, SchemaValidationError, YAMLLoadError, ExpressionError, DraftStorageError) as exc:
             return HTTPStatus.BAD_REQUEST, {"error": str(exc)}
 
     def handle_delete(self, path: str) -> Tuple[int, Dict[str, Any]]:

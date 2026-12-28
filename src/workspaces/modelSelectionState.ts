@@ -198,6 +198,28 @@ export function mergeMissingExtraDefaults(
   return changed ? merged : current;
 }
 
+export function isModelSculptSupported(summary: ModelSummary): boolean {
+  const caps = summary.capabilities;
+  if (!caps) return true;
+  if (caps.supported === false || caps.sculpt === false || caps.sculptMode === false) {
+    return false;
+  }
+  return true;
+}
+
+export function getSelectableSculptModelIds(catalogState: ModelCatalogState): string[] {
+  const errorIds = new Set(catalogState.errors.map((e) => e.modelId));
+  return catalogState.models
+    .filter(
+      (m) =>
+        !errorIds.has(m.modelId) &&
+        m.available !== false &&
+        (!m.status || m.status === 'published') &&
+        isModelSculptSupported(m)
+    )
+    .map((m) => m.modelId);
+}
+
 export function validateModelSelection(
   rawModelId: string,
   catalog: ModelSummary[],
@@ -252,7 +274,117 @@ export function validateModelSelection(
     };
   }
 
+  if (options?.requirePublished && !isModelSculptSupported(summary)) {
+    return {
+      modelId,
+      reason: 'unavailable',
+      message: `Model '${modelId}' is not supported in Sculpt Mode.`,
+    };
+  }
+
   return null;
+}
+
+/**
+ * Reconciles the currently selected Sculpt model against an updated catalog.
+ * Handles cases where a model is removed, becomes unavailable, or loses
+ * published/supported status while selected — preserving per-model in-memory
+ * customization and surfacing a clear recoverable selection error.
+ */
+export function reconcileSculptSelectionWithCatalog(
+  state: SculptModelSelectionState,
+  catalogState: ModelCatalogState
+): SculptModelSelectionState {
+  if (!catalogState.loaded) {
+    return state;
+  }
+
+  const validationError = validateModelSelection(
+    state.selectedModelId,
+    catalogState.models,
+    catalogState.errors,
+    catalogState.loaded,
+    { requirePublished: true }
+  );
+
+  if (!validationError) {
+    if (state.error && state.error.modelId === state.selectedModelId) {
+      return { ...state, error: null };
+    }
+    return state;
+  }
+
+  const normalizedError: ModelSelectionError =
+    validationError.reason === 'missing'
+      ? {
+          ...validationError,
+          message: `Selected model '${state.selectedModelId}' was removed or is no longer available. Select an available model to continue.`,
+        }
+      : validationError;
+
+  if (
+    state.error &&
+    state.error.modelId === normalizedError.modelId &&
+    state.error.reason === normalizedError.reason &&
+    state.error.message === normalizedError.message
+  ) {
+    return state;
+  }
+
+  return {
+    ...state,
+    error: normalizedError,
+  };
+}
+
+/**
+ * Reconciles the currently selected Developer Mode model against an updated
+ * catalog without altering Sculpt selection state.
+ */
+export function reconcileDeveloperSelectionWithCatalog(
+  state: DeveloperWorkspaceState,
+  catalogState: ModelCatalogState
+): DeveloperWorkspaceState {
+  if (!catalogState.loaded || state.selectedModelId === null) {
+    return state;
+  }
+
+  const validationError = validateModelSelection(
+    state.selectedModelId,
+    catalogState.models,
+    catalogState.errors,
+    catalogState.loaded,
+    { requirePublished: false }
+  );
+
+  if (!validationError) {
+    if (state.selectionError && state.selectionError.modelId === state.selectedModelId) {
+      return { ...state, selectionError: null };
+    }
+    return state;
+  }
+
+  const normalizedError: ModelSelectionError =
+    validationError.reason === 'missing'
+      ? {
+          ...validationError,
+          message: `Selected model '${state.selectedModelId}' was removed from the catalog.`,
+        }
+      : validationError;
+
+  if (
+    state.selectionError &&
+    state.selectionError.modelId === normalizedError.modelId &&
+    state.selectionError.reason === normalizedError.reason &&
+    state.selectionError.message === normalizedError.message
+  ) {
+    return state;
+  }
+
+  return {
+    ...state,
+    selectionError: normalizedError,
+  };
 }
 
 export function selectSculptModel(

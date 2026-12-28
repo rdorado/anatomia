@@ -22,11 +22,13 @@ import {
   resolveComponentsWithDependencies,
   resolveModelResolution,
 } from '../workspaces/sculpt/modelGeneration';
+import type { ModelSelectionError } from '../workspaces/modelSelectionState';
 
 export interface ExportModalProps {
   open: boolean;
   onClose: () => void;
   selectedModelId?: string | null;
+  selectionError?: ModelSelectionError | null;
   modelDetail: ModelDetail | null;
   face: FaceParams;
   body: BodyParams;
@@ -61,6 +63,7 @@ export default function ExportModal({
   open,
   onClose,
   selectedModelId,
+  selectionError = null,
   modelDetail,
   face,
   body,
@@ -76,8 +79,10 @@ export default function ExportModal({
   const modelId = selectedModelId || modelDetail?.modelId || 'human';
   const matchingDetail =
     modelDetail && modelDetail.modelId === modelId ? modelDetail : null;
+  const activeSelectionError =
+    selectionError && selectionError.modelId === modelId ? selectionError : null;
   const humanCompatible = isHumanCompatibleModel(modelId, matchingDetail);
-  const schemaPending = !matchingDetail && !humanCompatible;
+  const schemaPending = !activeSelectionError && !matchingDetail && !humanCompatible;
 
   const availableResolutions: MeshResolution[] =
     matchingDetail && matchingDetail.resolutions.length > 0
@@ -124,6 +129,7 @@ export default function ExportModal({
   const [exportError, setExportError] = useState<string | null>(null);
   const [isExporting, setIsExporting] = useState(false);
   const [estimate, setEstimate] = useState<ExportStats | null>(null);
+  const [estimateError, setEstimateError] = useState(false);
 
   const exportAbortRef = useRef<AbortController | null>(null);
   const exportGuardRef = useRef(createAsyncRequestGuard());
@@ -157,6 +163,7 @@ export default function ExportModal({
       )
     );
     setEstimate(null);
+    setEstimateError(false);
     setExportedInfo(null);
     setSavedPath(null);
     setExportError(null);
@@ -186,12 +193,14 @@ export default function ExportModal({
 
   // Estimate mesh stats for the active model & selected components
   useEffect(() => {
-    if (!open || !supportsExportObj || schemaPending) {
+    if (!open || !supportsExportObj || schemaPending || activeSelectionError) {
       setEstimate(null);
+      setEstimateError(false);
       return;
     }
     const controller = new AbortController();
     const targetModelId = modelId;
+    setEstimateError(false);
     const statsRequest = buildExportStatsRequest({
       modelId: targetModelId,
       modelDetail: matchingDetail,
@@ -212,11 +221,13 @@ export default function ExportModal({
       .then((stats) => {
         if (!controller.signal.aborted) {
           setEstimate(stats);
+          setEstimateError(false);
         }
       })
       .catch(() => {
         if (!controller.signal.aborted) {
           setEstimate(null);
+          setEstimateError(true);
         }
       });
 
@@ -227,6 +238,7 @@ export default function ExportModal({
     matchingDetail,
     supportsExportObj,
     schemaPending,
+    activeSelectionError,
     resolution,
     resolvedComponents,
     parameterValues,
@@ -245,6 +257,7 @@ export default function ExportModal({
   const isElectron = typeof window !== 'undefined' && Boolean(window.electronAPI?.isElectron);
 
   const handleToggleComponent = (componentId: string, checked: boolean) => {
+    setExportError(null);
     setSelectedComponents((prev) => {
       const next = checked
         ? [...prev, componentId]
@@ -255,7 +268,7 @@ export default function ExportModal({
 
   const handleExport = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (isExporting || !supportsExportObj || schemaPending) return;
+    if (isExporting || !supportsExportObj || schemaPending || activeSelectionError) return;
 
     const fallbackName = humanCompatible ? 'anatomia-character' : `anatomia-${modelId}`;
     const safeName = (filename.trim() || fallbackName)
@@ -339,7 +352,8 @@ export default function ExportModal({
   };
 
   const nonHumanComponents = !humanCompatible ? matchingDetail?.components ?? [] : [];
-  const canSubmit = !isExporting && supportsExportObj && !schemaPending;
+  const exportBlocked = !supportsExportObj || Boolean(activeSelectionError);
+  const canSubmit = !isExporting && !exportBlocked && !schemaPending;
 
   return (
     <div
@@ -378,7 +392,16 @@ export default function ExportModal({
         </div>
 
         <form onSubmit={handleExport} className="flex flex-col gap-4 px-5 py-5">
-          {!supportsExportObj && (
+          {activeSelectionError && (
+            <div
+              role="alert"
+              className="rounded-lg border border-red-400/25 bg-red-500/10 px-3 py-2 text-xs text-red-200"
+            >
+              {activeSelectionError.message}
+            </div>
+          )}
+
+          {!activeSelectionError && !supportsExportObj && (
             <div
               role="alert"
               className="rounded-lg border border-amber-400/25 bg-amber-500/10 px-3 py-2 text-xs text-amber-200"
@@ -406,8 +429,11 @@ export default function ExportModal({
                 id="obj-filename"
                 type="text"
                 value={filename}
-                onChange={(e) => setFilename(e.target.value)}
-                disabled={!supportsExportObj}
+                onChange={(e) => {
+                  setExportError(null);
+                  setFilename(e.target.value);
+                }}
+                disabled={exportBlocked}
                 className="w-full bg-transparent px-3 py-2 text-sm text-[#eceef2] focus:outline-none disabled:opacity-50"
                 placeholder={humanCompatible ? 'anatomia-character' : `anatomia-${modelId}`}
               />
@@ -422,7 +448,11 @@ export default function ExportModal({
               <div className="grid grid-cols-2 gap-2">
                 <button
                   type="button"
-                  onClick={() => setIncludeBody(false)}
+                  disabled={exportBlocked}
+                  onClick={() => {
+                    setExportError(null);
+                    setIncludeBody(false);
+                  }}
                   className={`flex flex-col items-start rounded-lg border px-3 py-2 text-left transition-colors cursor-pointer ${
                     !includeBody
                       ? 'border-[#d98a5c] bg-[#d98a5c]/12 text-[#eceef2]'
@@ -434,8 +464,12 @@ export default function ExportModal({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setIncludeBody(true)}
-                  className={`flex flex-col items-start rounded-lg border px-3 py-2 text-left transition-colors cursor-pointer ${
+                  disabled={exportBlocked}
+                  onClick={() => {
+                    setExportError(null);
+                    setIncludeBody(true);
+                  }}
+                  className={`flex flex-col items-start rounded-lg border px-3 py-2 text-left transition-colors cursor-pointer disabled:opacity-50 ${
                     includeBody
                       ? 'border-[#d98a5c] bg-[#d98a5c]/12 text-[#eceef2]'
                       : 'border-white/[0.08] bg-white/[0.02] text-[#9ea4b0] hover:border-white/20 hover:text-[#eceef2]'
@@ -464,8 +498,11 @@ export default function ExportModal({
                   <button
                     key={resId}
                     type="button"
-                    disabled={!supportsExportObj}
-                    onClick={() => setResolution(resId)}
+                    disabled={exportBlocked}
+                    onClick={() => {
+                      setExportError(null);
+                      setResolution(resId);
+                    }}
                     className={`flex flex-col items-start rounded-lg border px-3 py-2 text-left transition-colors cursor-pointer disabled:opacity-50 ${
                       active
                         ? 'border-[#d98a5c] bg-[#d98a5c]/12 text-[#eceef2]'
@@ -551,7 +588,7 @@ export default function ExportModal({
                       <input
                         type="checkbox"
                         checked={checked}
-                        disabled={isRequired || !supportsExportObj}
+                        disabled={isRequired || exportBlocked}
                         onChange={(e) => handleToggleComponent(comp.id, e.target.checked)}
                         className="accent-[#d98a5c] h-3.5 w-3.5"
                       />
@@ -565,8 +602,11 @@ export default function ExportModal({
                   <input
                     type="checkbox"
                     checked={includeMtl}
-                    disabled={!supportsExportObj}
-                    onChange={(e) => setIncludeMtl(e.target.checked)}
+                    disabled={exportBlocked}
+                    onChange={(e) => {
+                      setExportError(null);
+                      setIncludeMtl(e.target.checked);
+                    }}
                     className="accent-[#d98a5c] h-3.5 w-3.5"
                   />
                 </label>
@@ -576,11 +616,13 @@ export default function ExportModal({
 
           <div className="flex items-center justify-between text-[11px] font-mono tabular-nums text-[#89909e] border-t border-white/[0.07] pt-3">
             <span>
-              {!supportsExportObj
+              {exportBlocked
                 ? 'Export unavailable'
                 : estimate
                   ? `${estimate.vertices.toLocaleString()} verts · ${estimate.triangles.toLocaleString()} tris`
-                  : 'Calculating mesh size…'}
+                  : estimateError
+                    ? 'Mesh size estimate unavailable'
+                    : 'Calculating mesh size…'}
             </span>
             <span>{estimate ? `~${estimate.approxMB.toFixed(2)} MB` : '—'}</span>
           </div>

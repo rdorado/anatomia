@@ -9,6 +9,9 @@ from .parameter_schema import CategoryDefinition, ParameterDefinition, SchemaVal
 
 VALID_MODEL_STATUSES: Tuple[str, ...] = ("published", "draft", "deprecated")
 DEFAULT_MODEL_STATUS = "published"
+ORIGIN_PACKAGED = "packaged"
+ORIGIN_USER_DEFINED = "user-defined"
+VALID_MODEL_ORIGINS: Tuple[str, ...] = (ORIGIN_PACKAGED, ORIGIN_USER_DEFINED)
 
 
 @dataclass(frozen=True)
@@ -156,6 +159,14 @@ class ModelDefinition:
     variation: Optional[str] = None
     source_dir: str = ""
     status: str = DEFAULT_MODEL_STATUS
+    origin: str = ORIGIN_PACKAGED
+    draft_id: Optional[str] = None
+    created_at: Optional[str] = None
+    updated_at: Optional[str] = None
+    source_model_id: Optional[str] = None
+    source_model_version: Optional[str] = None
+    source_origin: Optional[str] = None
+    source_draft_id: Optional[str] = None
 
     def default_values(self) -> Dict[str, Any]:
         return {pid: pdef.default for pid, pdef in self.parameters.items()}
@@ -178,7 +189,7 @@ class ModelDefinition:
         return out
 
     def to_summary_json(self) -> Dict[str, Any]:
-        return {
+        summary: Dict[str, Any] = {
             "schemaVersion": self.schema_version,
             "modelId": self.model_id,
             "modelVersion": self.model_version,
@@ -188,6 +199,7 @@ class ModelDefinition:
             "label": self.label,
             "description": self.description,
             "status": self.status,
+            "origin": self.origin,
             "plugin": self.plugin,
             "coordinateSystem": self.coordinate_system.to_json(),
             "capabilities": dict(self.capabilities),
@@ -196,6 +208,21 @@ class ModelDefinition:
             "componentIds": list(self.components.keys()),
             "components": [c.to_json() for c in self.components.values()],
         }
+        if self.draft_id is not None:
+            summary["draftId"] = self.draft_id
+        if self.created_at is not None:
+            summary["createdAt"] = self.created_at
+        if self.updated_at is not None:
+            summary["updatedAt"] = self.updated_at
+        if self.source_model_id is not None:
+            summary["sourceModelId"] = self.source_model_id
+        if self.source_model_version is not None:
+            summary["sourceModelVersion"] = self.source_model_version
+        if self.source_origin is not None:
+            summary["sourceOrigin"] = self.source_origin
+        if self.source_draft_id is not None:
+            summary["sourceDraftId"] = self.source_draft_id
+        return summary
 
     def to_detail_json(self) -> Dict[str, Any]:
         data = self.to_summary_json()

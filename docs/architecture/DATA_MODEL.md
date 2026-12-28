@@ -1,6 +1,6 @@
 # Data Model & YAML Schemas
 
-All editable model definitions reside under `data/models/<model_id>/`. Currently one model exists: `data/models/human/`. User-saved presets are stored separately as JSON in `ANATOMIA_DATA_DIR/presets.json`.
+Packaged read-only model definitions reside under `data/models/<model_id>/` (currently `data/models/human/`). User-created model drafts are stored separately under `ANATOMIA_DATA_DIR/models/drafts/<draft_id>/` (see [DRAFT_MODELS.md](DRAFT_MODELS.md)), and user-saved presets are stored as JSON in `ANATOMIA_DATA_DIR/presets.json`.
 
 ## Human Model File Layout
 
@@ -25,8 +25,9 @@ Because Anatomia uses zero external Python packages, YAML is parsed by a strict 
 ## Core Schema Classes
 
 ### `ModelDefinition` (`python_backend/schemas/model_schema.py`)
-Loaded and validated by `load_model_definition(model_dir)` and cached by `ModelLoader` using `(relative_path, st_mtime_ns)` directory signatures:
-- Required manifest fields: `schema_version`, `model_id`, `model_version`, `plugin`, non-empty `components` list.
+Loaded and validated by `load_model_definition(model_dir, origin=...)` and cached by `ModelLoader` using `(relative_path, st_mtime_ns, st_size)` directory signatures (scanning both packaged `data/models/` and user-defined `ANATOMIA_DATA_DIR/models/drafts/`):
+- Required manifest fields: `schema_version`, `model_id`, `model_version` (semver), `plugin`, non-empty `components` list.
+- Lifecycle & origin fields: `status` (`published`, `draft`, `deprecated`; defaults to `published` for packaged models), `origin` (`packaged` or `user-defined`), and draft metadata (`draft_id`, `created_at`, `updated_at`) required for user-defined drafts under `models/drafts/` (where `status` must explicitly be `draft`).
 - `coordinateSystem`: defaults to `studio_meters`, `Y`-up, `+Z` forward, `+X` right, `right`-handed.
 - `capabilities`: dict of feature flags exposed to clients.
 - `resolutions`: map of resolution name (`low`, `medium`, `high`) to integer segment counts.

@@ -138,6 +138,8 @@ export default function ModelInspector({
   const status = detail?.status || summary?.status || null;
   const originLabel = formatOriginLabel(detail?.origin ?? summary?.origin);
   const pluginId = detail?.plugin || summary?.plugin || null;
+  const sourceModelId = detail?.sourceModelId ?? summary?.sourceModelId ?? null;
+  const sourceModelVersion = detail?.sourceModelVersion ?? summary?.sourceModelVersion ?? null;
 
   const components: ComponentDescriptorSchema[] =
     detail?.components && detail.components.length > 0
@@ -251,6 +253,14 @@ export default function ModelInspector({
               <div className="flex items-baseline justify-between gap-3">
                 <dt className="text-[#8c93a0]">Origin</dt>
                 <dd className="text-[#cfd4de]">{originLabel}</dd>
+              </div>
+            )}
+            {sourceModelId && (
+              <div className="flex items-baseline justify-between gap-3">
+                <dt className="text-[#8c93a0]">Based on</dt>
+                <dd className="font-mono text-[#cfd4de] truncate">
+                  {sourceModelVersion ? `${sourceModelId} · v${sourceModelVersion}` : sourceModelId}
+                </dd>
               </div>
             )}
           </dl>

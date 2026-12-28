@@ -170,6 +170,7 @@ export function buildModelGenerationRequest(
       modelId,
       resolution,
       values,
+      components: appearance.showBody ? ['head', 'body'] : ['head'],
       includeBody: appearance.showBody,
       lipColor: appearance.lipColor,
       lipIntensity: appearance.lipIntensity,
@@ -215,7 +216,8 @@ export function buildModelGenerationRequest(
 /**
  * Produces a stable, model-scoped cache / deduplication key for a generation
  * request so switching models or parameters always produces distinct keys and
- * no-op re-renders avoid redundant backend calls.
+ * no-op re-renders (including initial human schema hydration) avoid redundant
+ * backend calls and unnecessary request aborts.
  */
 export function buildGenerationCacheKey(req: ModelGenerationRequest): string {
   const sortedValues: Record<string, ModelParameterValue> = {};
@@ -224,7 +226,6 @@ export function buildGenerationCacheKey(req: ModelGenerationRequest): string {
   }
   return JSON.stringify({
     modelId: req.modelId,
-    modelVersion: req.modelVersion ?? '',
     resolution: req.resolution,
     components: req.components ?? null,
     includeBody: req.includeBody ?? null,

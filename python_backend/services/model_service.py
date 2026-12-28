@@ -6,6 +6,7 @@ from typing import Any, Dict, List, Optional
 
 from ..core.expressions import ExpressionError
 from ..core.serialization.yaml_loader import YAMLLoadError
+from ..models.draft_storage import DraftStorageError
 from ..models.loader import ModelLoader, ModelNotFoundError
 from ..models.registry import PluginNotFoundError, PluginRegistry
 from ..schemas.model_schema import ModelDefinition, VALID_MODEL_STATUSES
@@ -42,43 +43,61 @@ class ModelService:
         status: Optional[str] = None,
         published_only: bool = False,
     ) -> Dict[str, Any]:
-        """Discover, validate, and optionally filter all models under the models directory."""
+        """Discover, validate, and optionally filter packaged models and user drafts."""
         status_filter = "published" if published_only else self._normalize_status_filter(status)
 
         models: List[Dict[str, Any]] = []
-        errors: List[Dict[str, str]] = []
+        entries, discovery_errors = self._loader.discover_entries()
+        errors: List[Dict[str, str]] = list(discovery_errors)
         seen_ids: Dict[str, str] = {}
 
-        for dir_name in self._loader.list_model_ids():
+        for entry in entries:
             try:
-                model = self._loader.load(dir_name)
+                model = self._loader.load_entry(entry)
                 if model.model_id in seen_ids:
-                    errors.append({
-                        "modelId": dir_name,
-                        "code": "duplicate_model_id",
-                        "error": (
-                            f"Duplicate model_id '{model.model_id}' also declared by "
-                            f"'{seen_ids[model.model_id]}'."
-                        ),
-                    })
+                    errors.append(
+                        {
+                            "modelId": entry.identifier,
+                            "code": "duplicate_model_id",
+                            "error": (
+                                f"Duplicate model_id '{model.model_id}' also declared by "
+                                f"'{seen_ids[model.model_id]}'."
+                            ),
+                            "origin": entry.origin,
+                        }
+                    )
                     continue
                 self._check_plugin_availability(model)
             except PluginNotFoundError as exc:
-                errors.append({
-                    "modelId": dir_name,
-                    "code": "plugin_unavailable",
-                    "error": str(exc),
-                })
+                msg = str(exc.args[0]) if exc.args else str(exc)
+                errors.append(
+                    {
+                        "modelId": entry.identifier,
+                        "code": "plugin_unavailable",
+                        "error": msg,
+                        "origin": entry.origin,
+                    }
+                )
                 continue
-            except (SchemaValidationError, YAMLLoadError, ExpressionError, ModelNotFoundError) as exc:
-                errors.append({
-                    "modelId": dir_name,
-                    "code": "invalid_model",
-                    "error": str(exc),
-                })
+            except (
+                SchemaValidationError,
+                YAMLLoadError,
+                ExpressionError,
+                ModelNotFoundError,
+                DraftStorageError,
+                OSError,
+            ) as exc:
+                errors.append(
+                    {
+                        "modelId": entry.identifier,
+                        "code": "invalid_model",
+                        "error": str(exc),
+                        "origin": entry.origin,
+                    }
+                )
                 continue
 
-            seen_ids[model.model_id] = dir_name
+            seen_ids[model.model_id] = entry.identifier
             if status_filter is not None and model.status != status_filter:
                 continue
 

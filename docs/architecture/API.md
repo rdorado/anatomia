@@ -7,12 +7,14 @@ All HTTP endpoints are served by `python_backend/server.py` (`ThreadingHTTPServe
 - **Caching header:** `Cache-Control: no-store`.
 - **ID validation:** `model_id` matches `^[a-zA-Z0-9_-]{1,64}$`; `preset_id` matches `^[a-zA-Z0-9_-]{1,80}$`.
 - **Error mapping (`python_backend/api/router.py`):**
-  - `GET` schema/YAML/expression errors → `422 Unprocessable Entity`
-  - `POST` validation/attachment/value/schema/YAML/expression errors → `400 Bad Request`
+  - `GET` schema/YAML/expression/draft-storage errors → `422 Unprocessable Entity`
+  - `GET` / `POST` filesystem permission errors → `403 Forbidden`
+  - `POST` validation/attachment/value/schema/YAML/expression/plugin/draft-storage errors → `400 Bad Request`
+  - Duplicate draft/model identifier collision → `409 Conflict`
   - Missing model/preset/endpoint → `404 Not Found`
   - Invalid `Content-Length` / invalid JSON / non-object JSON → `400 Bad Request`
   - Body > 2 MiB → `413 Request Entity Too Large`
-  - Unhandled exception → `500 Internal Server Error` (`{"error":"Internal backend error."}`)
+  - Draft filesystem write failure / unhandled exception → `500 Internal Server Error`
 
 ## Primary Model Endpoints (`/api/models/*`)
 
@@ -25,6 +27,7 @@ All HTTP endpoints are served by `python_backend/server.py` (`ThreadingHTTPServe
 | `GET` | `/api/models/{id}/components` | `{ modelId, modelVersion, components }` |
 | `GET` | `/api/models/{id}/capabilities` | `{ modelId, modelVersion, capabilities, resolutions, modes }` |
 | `GET` | `/api/models/{id}/presets` | Built-in YAML presets + custom user presets for `{id}`: `{ presets }` |
+| `POST` | `/api/models/{id}/drafts` | Clone existing packaged or draft model into an independent user draft (`201 Created`) |
 | `POST` | `/api/models/{id}/presets` | Save sparse custom preset (`201 Created`): `{ preset }` |
 | `DELETE` | `/api/models/{id}/presets/{presetId}` | Delete custom preset: `{ deleted: true, id, modelId }` |
 | `POST` | `/api/models/{id}/generate` | Generate component meshes and return base64 payloads + metadata |
@@ -55,8 +58,38 @@ Optional query parameters:
 - `publishedOnly`: `true`, `1`, or `yes` to return only published models.
 
 **Response body:**
-- `models`: array of canonical `ModelSummary` objects preserving all existing fields (`schemaVersion`, `modelId`, `modelVersion`, `family`, `variation`, `label`, `description`, `plugin`, `coordinateSystem`, `capabilities`, `resolutions`, `modes`, `componentIds`) plus `name`, `status` (defaults to `"published"` when omitted from manifest), `available` (`true`), and `components` (full component metadata descriptors).
-- `errors`: array of controlled `ModelCatalogError` objects isolating broken entries without failing the catalog or `/api/health`. Error codes: `duplicate_model_id`, `plugin_unavailable`, `invalid_model`.
+- `models`: array of canonical `ModelSummary` objects discovered from packaged `data/models/` first and user-defined `ANATOMIA_DATA_DIR/models/drafts/` second. Includes all existing fields (`schemaVersion`, `modelId`, `modelVersion`, `family`, `variation`, `label`, `description`, `plugin`, `coordinateSystem`, `capabilities`, `resolutions`, `modes`, `componentIds`) plus `name`, `status` (`published` | `draft` | `deprecated`), `origin` (`"packaged"` | `"user-defined"`), `available` (`true`), `components` (full component metadata descriptors), and for user-defined drafts: `draftId`, `createdAt`, `updatedAt`, plus optional provenance fields (`sourceModelId`, `sourceModelVersion`, `sourceOrigin`, `sourceDraftId`).
+- `errors`: array of controlled `ModelCatalogError` objects (`{ modelId, code, error, origin? }`) isolating broken packaged or draft entries without failing the catalog or `/api/health`. Error codes: `duplicate_model_id`, `plugin_unavailable`, `invalid_model`, `storage_error`.
+
+### `POST /api/models/{id}/drafts`
+Creates an independent validated draft copy from an existing packaged model or user-defined draft without modifying the source model.
+
+**Request body:**
+```json
+{
+  "name": "My Custom Human"
+}
+```
+
+**Response body (`201 Created`):**
+```json
+{
+  "draftId": "draft_my_custom_human",
+  "modelId": "my_custom_human",
+  "modelVersion": "1.0.0-draft.1",
+  "schemaVersion": "1.0",
+  "name": "My Custom Human",
+  "label": "My Custom Human",
+  "status": "draft",
+  "origin": "user-defined",
+  "createdAt": "2026-12-28T15:00:00Z",
+  "updatedAt": "2026-12-28T15:00:00Z",
+  "sourceModelId": "human",
+  "sourceModelVersion": "1.0.0",
+  "sourceOrigin": "packaged"
+}
+```
+When cloned from an existing user-defined draft, `sourceOrigin` is `"user-defined"` and `sourceDraftId` is included. Controlled errors: `400` (invalid `name`, invalid source ID, unsafe path/symlink, invalid source definition, or unavailable plugin), `403` (permission denied), `404` (source model not found), `409` (explicit duplicate identifier), `500` (atomic staging/filesystem write failure, rolled back cleanly).
 
 ### `POST /api/models/{id}/generate`
 **Request body:**
@@ -137,7 +170,7 @@ Exposed on `window.electronAPI` when running inside Electron (`contextIsolation:
 | :--- | :--- | :--- | :--- |
 | `ANATOMIA_PYTHON` | `python3` (POSIX) / `python` (Windows) | `electron/main.cjs`, `server.ts` | Override Python executable path |
 | `ANATOMIA_PY_PORT` | `0` (ephemeral) | `python_backend/server.py` | Default `--port` flag value |
-| `ANATOMIA_DATA_DIR` | Electron `userData/data` / `./.data` (web) / `~/.anatomia` (standalone) | `server.py`, `server.ts` | Directory holding `presets.json` |
+| `ANATOMIA_DATA_DIR` | Electron `userData/data` / `./.data` (web) / `~/.anatomia` (standalone) | `server.py`, `server.ts` | User-writable directory holding `presets.json` and `models/drafts/` |
 | `ANATOMIA_MODELS_DIR` | `<repo_root>/data/models` | `python_backend/server.py` | Directory containing YAML model folders |
 | `VITE_DEV_SERVER_URL` | *(unset)* | `electron/main.cjs`, `electron/dev.mjs` | Dev URL loaded instead of `dist/index.html` |
 | `PORT` | `3000` | `server.ts` | Express HTTP listening port |

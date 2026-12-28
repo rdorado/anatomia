@@ -187,6 +187,7 @@ class CompositionEngine:
         use_cache: bool = True,
     ) -> AssemblyResult:
         t0 = time.perf_counter()
+        self._registry.get_family(model.plugin)
         canonical_params = model.sanitize_values(raw_params)
         topo_order = validate_component_graph(model.components, model.model_id)
         active_order = self._resolve_requested_components(model, options.enabled_components, topo_order)

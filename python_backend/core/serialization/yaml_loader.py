@@ -402,3 +402,138 @@ def load_yaml_file(path: Path) -> Any:
     except OSError as exc:
         raise YAMLLoadError(f"Failed to read YAML file '{path}': {exc}") from exc
     return load_yaml_string(text, source=str(path))
+
+
+_PLAIN_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*$")
+_PLAIN_STR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _./+-]{0,119}$")
+_RESERVED_SCALARS = frozenset({"true", "false", "null", "~", ".inf", "+.inf", "-.inf", ".nan"})
+
+
+def _quote_double(value: str) -> str:
+    out: List[str] = ['"']
+    for ch in value:
+        code = ord(ch)
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == '"':
+            out.append('\\"')
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif code < 0x20 or code == 0x7F:
+            raise YAMLLoadError(f"Unsupported control character (0x{code:02x}) cannot be serialized to YAML.")
+        else:
+            out.append(ch)
+    out.append('"')
+    return "".join(out)
+
+
+def _format_key(key: Any) -> str:
+    if not isinstance(key, str) or not key:
+        raise YAMLLoadError(f"YAML mapping key must be a non-empty string, got {key!r}.")
+    if _PLAIN_KEY_RE.match(key) and key.lower() not in _RESERVED_SCALARS:
+        return key
+    return _quote_double(key)
+
+
+def _format_scalar(value: Any) -> str:
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise YAMLLoadError(f"Cannot serialize non-finite float {value!r} to YAML.")
+        return repr(value)
+    if isinstance(value, str):
+        if (
+            value
+            and value == value.strip()
+            and _PLAIN_STR_RE.match(value)
+            and value.lower() not in _RESERVED_SCALARS
+            and not _INT_RE.match(value)
+            and not _FLOAT_RE.match(value)
+            and " #" not in value
+            and ": " not in value
+            and not value.endswith(":")
+        ):
+            return value
+        return _quote_double(value)
+    raise YAMLLoadError(f"Unsupported YAML value type: {type(value).__name__}.")
+
+
+def _is_empty_collection(value: Any) -> bool:
+    return (isinstance(value, dict) and len(value) == 0) or (isinstance(value, list) and len(value) == 0)
+
+
+def _is_scalar_or_empty(value: Any) -> bool:
+    return value is None or isinstance(value, (bool, int, float, str)) or _is_empty_collection(value)
+
+
+def _format_inline(value: Any) -> str:
+    if isinstance(value, dict) and len(value) == 0:
+        return "{}"
+    if isinstance(value, list) and len(value) == 0:
+        return "[]"
+    return _format_scalar(value)
+
+
+def _dump_block(value: Any, indent: int, lines: List[str]) -> None:
+    prefix = " " * indent
+    if isinstance(value, dict):
+        if not value:
+            lines.append(f"{prefix}{{}}")
+            return
+        for k, v in value.items():
+            key_str = _format_key(k)
+            if _is_scalar_or_empty(v):
+                lines.append(f"{prefix}{key_str}: {_format_inline(v)}")
+            else:
+                lines.append(f"{prefix}{key_str}:")
+                _dump_block(v, indent + 2, lines)
+        return
+
+    if isinstance(value, list):
+        if not value:
+            lines.append(f"{prefix}[]")
+            return
+        for item in value:
+            if _is_scalar_or_empty(item):
+                lines.append(f"{prefix}- {_format_inline(item)}")
+            elif isinstance(item, dict):
+                items = list(item.items())
+                first_k, first_v = items[0]
+                first_key_str = _format_key(first_k)
+                if _is_scalar_or_empty(first_v):
+                    lines.append(f"{prefix}- {first_key_str}: {_format_inline(first_v)}")
+                else:
+                    lines.append(f"{prefix}- {first_key_str}:")
+                    _dump_block(first_v, indent + 4, lines)
+                for rest_k, rest_v in items[1:]:
+                    rest_key_str = _format_key(rest_k)
+                    if _is_scalar_or_empty(rest_v):
+                        lines.append(f"{prefix}  {rest_key_str}: {_format_inline(rest_v)}")
+                    else:
+                        lines.append(f"{prefix}  {rest_key_str}:")
+                        _dump_block(rest_v, indent + 4, lines)
+            elif isinstance(item, list):
+                lines.append(f"{prefix}-")
+                _dump_block(item, indent + 2, lines)
+            else:
+                lines.append(f"{prefix}- {_format_scalar(item)}")
+        return
+
+    lines.append(f"{prefix}{_format_scalar(value)}")
+
+
+def dump_yaml(data: Any) -> str:
+    """Serialize plain Python dicts, lists, and scalars into safe YAML 1.2 subset text."""
+    lines: List[str] = []
+    _dump_block(data, 0, lines)
+    return "\n".join(lines) + "\n"
+

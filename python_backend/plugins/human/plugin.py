@@ -138,7 +138,8 @@ class HumanFamilyPlugin(ModelFamilyPlugin):
         include_flags: Dict[str, bool],
     ) -> Dict[str, Any]:
         segs = model.resolutions[resolution]
-        include_body = bool(include_flags.get("includeBody", False))
+        has_body_component = "body" in model.components and model.capabilities.get("fullBody", True) is not False
+        include_body = bool(include_flags.get("includeBody", False)) and has_body_component
         include_ears = bool(include_flags.get("includeEars", True))
         include_eyes = bool(include_flags.get("includeEyes", True))
         include_brows = bool(include_flags.get("includeBrows", True))
@@ -159,26 +160,25 @@ class HumanFamilyPlugin(ModelFamilyPlugin):
         eye_verts = (segs["eyeSegs"] + 1) * (segs["eyeSegs"] + 1) * 2 if include_eyes else 0
         eye_tris = segs["eyeSegs"] * segs["eyeSegs"] * 4 if include_eyes else 0
 
-        torso_verts = (segs["bodyVertical"] + 1) * (segs["bodyRadial"] + 1) + 2 if include_body else 0
-        torso_tris = segs["bodyVertical"] * segs["bodyRadial"] * 2 + segs["bodyRadial"] * 2 if include_body else 0
-        arm_d_segs = max(8, round(segs["limbRadial"] * float(model.profiles["body"]["arm"]["digitSegsRatio"])))
-        leg_d_segs = max(8, round(segs["limbRadial"] * float(model.profiles["body"]["leg"]["digitSegsRatio"])))
-        arm_digits_v = (11 * (arm_d_segs + 1) + 2) * (len(model.profiles["body"]["arm"]["fingers"]) + 1)
-        arm_digits_t = (10 * arm_d_segs * 2 + arm_d_segs * 2) * (len(model.profiles["body"]["arm"]["fingers"]) + 1)
-        leg_digits_v = (11 * (leg_d_segs + 1) + 2) * len(model.profiles["body"]["leg"]["toes"])
-        leg_digits_t = (10 * leg_d_segs * 2 + leg_d_segs * 2) * len(model.profiles["body"]["leg"]["toes"])
-        limb_verts = (
-            ((segs["limbVertical"] + 1) * (segs["limbRadial"] + 1) + 2) * 4 + arm_digits_v * 2 + leg_digits_v * 2
-            if include_body
-            else 0
-        )
-        limb_tris = (
-            (segs["limbVertical"] * segs["limbRadial"] * 2 + segs["limbRadial"] * 2) * 4
-            + arm_digits_t * 2
-            + leg_digits_t * 2
-            if include_body
-            else 0
-        )
+        torso_verts = 0
+        torso_tris = 0
+        limb_verts = 0
+        limb_tris = 0
+        if include_body:
+            torso_verts = (segs["bodyVertical"] + 1) * (segs["bodyRadial"] + 1) + 2
+            torso_tris = segs["bodyVertical"] * segs["bodyRadial"] * 2 + segs["bodyRadial"] * 2
+            arm_d_segs = max(8, round(segs["limbRadial"] * float(model.profiles["body"]["arm"]["digitSegsRatio"])))
+            leg_d_segs = max(8, round(segs["limbRadial"] * float(model.profiles["body"]["leg"]["digitSegsRatio"])))
+            arm_digits_v = (11 * (arm_d_segs + 1) + 2) * (len(model.profiles["body"]["arm"]["fingers"]) + 1)
+            arm_digits_t = (10 * arm_d_segs * 2 + arm_d_segs * 2) * (len(model.profiles["body"]["arm"]["fingers"]) + 1)
+            leg_digits_v = (11 * (leg_d_segs + 1) + 2) * len(model.profiles["body"]["leg"]["toes"])
+            leg_digits_t = (10 * leg_d_segs * 2 + leg_d_segs * 2) * len(model.profiles["body"]["leg"]["toes"])
+            limb_verts = ((segs["limbVertical"] + 1) * (segs["limbRadial"] + 1) + 2) * 4 + arm_digits_v * 2 + leg_digits_v * 2
+            limb_tris = (
+                (segs["limbVertical"] * segs["limbRadial"] * 2 + segs["limbRadial"] * 2) * 4
+                + arm_digits_t * 2
+                + leg_digits_t * 2
+            )
 
         vertices = bust_verts + ear_verts + eye_verts + brow_verts + lash_verts + torso_verts + limb_verts
         triangles = bust_tris + ear_tris + eye_tris + brow_tris + lash_tris + torso_tris + limb_tris

@@ -2,6 +2,16 @@
 
 > Everything below is **planned or recommended work**, not currently implemented. See [CURRENT_STATUS.md](CURRENT_STATUS.md) for what exists today.
 
+## Phase 2.2 — Model Draft Management (Remaining Tickets)
+
+> **ANAT-221 (Draft model storage and lifecycle)** is implemented; see [DRAFT_MODELS.md](../architecture/DRAFT_MODELS.md).
+
+1. **ANAT-222 — Create a draft from an existing model:** Clone packaged or existing models into `ANATOMIA_DATA_DIR/models/drafts/<draft_id>/` via `DraftStorage.stage_draft_directory()` without modifying packaged `data/models/`.
+2. **ANAT-223 — Developer Mode model metadata editor:** Read/edit draft display name, description, version, and capabilities safely in Developer Mode.
+3. **ANAT-224 — Draft configuration and parameter editor:** Edit draft parameters, defaults, ranges, and categories in Developer Mode.
+4. **ANAT-225 — Draft validation, saving, and reopening:** Pre-save schema validation, atomic persistence (`write_text_atomic()`), dirty-state handling, and safe reopening.
+5. **ANAT-226 — Integration testing and documentation:** End-to-end Phase 2.2 draft authoring verification and consolidated documentation.
+
 ## Near-Term (High Value, Low Risk)
 
 1. **Fix `enum` parameter `options` contract (TD-01):** Align `SchemaParameterControl.tsx` and `backendClient.ts` with backend `{ value, label }` objects (and add a unit/component test).

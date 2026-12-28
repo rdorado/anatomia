@@ -250,6 +250,14 @@ class CompositionEngine:
             ground_y = float(outputs["body"].metadata["soleY"])
         elif "head" in outputs and "bust" in outputs["head"].meshes:
             ground_y = float(outputs["head"].meshes["bust"].bbox_min[1])
+        else:
+            min_ys = [
+                float(mesh.bbox_min[1])
+                for comp_out in outputs.values()
+                for mesh in comp_out.meshes.values()
+            ]
+            if min_ys:
+                ground_y = min(min_ys)
 
         return AssemblyResult(
             model_id=model.model_id,

@@ -264,16 +264,32 @@ class GenerationService:
     def estimate_stats(self, model: ModelDefinition, body: Dict[str, Any]) -> Dict[str, Any]:
         family = self._registry.get_family(model.family)
         resolution = sanitize_resolution(model, body.get("resolution"))
-        include_flags = {
+        include_flags: Dict[str, Any] = {
             "includeBody": bool(body.get("includeBody", False)),
             "includeEars": bool(body.get("includeEars", True)),
             "includeEyes": bool(body.get("includeEyes", True)),
             "includeBrows": bool(body.get("includeBrows", True)),
             "includeLashes": bool(body.get("includeLashes", True)),
         }
-        return family.estimate_export_stats(model, resolution, include_flags)
+        if isinstance(body.get("components"), list):
+            include_flags["components"] = [str(cid) for cid in body["components"]]
+        try:
+            return family.estimate_export_stats(model, resolution, include_flags)
+        except NotImplementedError:
+            values = self._merge_request_values(model, body)
+            options = self._build_options(model, body)
+            assembly = self._engine.generate(model, values, options, use_cache=True)
+            approx_mb = round((assembly.vertex_count * 72 + assembly.triangle_count * 36) / (1024.0 * 1024.0), 2)
+            return {
+                "vertices": assembly.vertex_count,
+                "triangles": assembly.triangle_count,
+                "approxMB": max(0.01, approx_mb) if assembly.vertex_count > 0 else 0.0,
+            }
 
     def export_obj(self, model: ModelDefinition, body: Dict[str, Any]) -> Dict[str, Any]:
+        if model.capabilities.get("exportObj") is False:
+            raise ValueError(f"Model '{model.model_id}' does not support OBJ export")
+
         values = self._merge_request_values(model, body)
         options = self._build_options(model, body)
         include_body = options.include_body
@@ -281,24 +297,36 @@ class GenerationService:
         include_eyes = bool(body.get("includeEyes", True))
         include_brows = bool(body.get("includeBrows", True))
         include_lashes = bool(body.get("includeLashes", True))
-        include_mtl = bool(body.get("includeMtl", False))
-        filename = body.get("filename") if isinstance(body.get("filename"), str) else f"{model.model_id}-character.obj"
-        obj_name = sanitize_filename(filename, default=f"{model.model_id}-character")
+        supports_mtl = model.capabilities.get("exportMtl") is not False
+        include_mtl = bool(body.get("includeMtl", False)) and supports_mtl
+        default_base = f"{model.model_id}-character" if model.family == "human" else model.model_id
+        filename = body.get("filename") if isinstance(body.get("filename"), str) else f"{default_base}.obj"
+        obj_name = sanitize_filename(filename, default=default_base)
         base_name = obj_name[:-4]
 
         assembly = self._engine.generate(model, values, options, use_cache=True)
         segs = model.resolutions[options.resolution]
+        is_human_layout = "head" in assembly.components or model.family == "human"
 
-        lines: List[str] = [
-            f"# Anatomia 3D {'Character' if include_body else 'Face'} Mesh Generator",
-            f"# Model: {model.model_id} v{model.model_version}",
-        ]
-        if "gender" in values and isinstance(values["gender"], (int, float)):
-            g = float(values["gender"])
-            lines.append(f"# Gender profile: {_gender_label(g)} ({g:.2f})")
+        if is_human_layout:
+            lines: List[str] = [
+                f"# Anatomia 3D {'Character' if include_body else 'Face'} Mesh Generator",
+                f"# Model: {model.model_id} v{model.model_version}",
+            ]
+            if "gender" in values and isinstance(values["gender"], (int, float)):
+                g = float(values["gender"])
+                lines.append(f"# Gender profile: {_gender_label(g)} ({g:.2f})")
+            scope_line = f"# Scope: {'full-character' if include_body else 'head-bust'}"
+        else:
+            lines = [
+                "# Anatomia 3D Model Mesh Generator",
+                f"# Model: {model.model_id} v{model.model_version}",
+            ]
+            scope_line = f"# Scope: components ({', '.join(assembly.components.keys())})"
+
         lines.extend(
             [
-                f"# Scope: {'full-character' if include_body else 'head-bust'}",
+                scope_line,
                 f"# Resolution: {options.resolution}",
                 f"# Units: {model.coordinate_system.units} ({model.coordinate_system.up_axis}-up, facing {model.coordinate_system.forward_axis})",
                 "",
@@ -376,12 +404,25 @@ class GenerationService:
                 if key in body_out.meshes:
                     append_part(obj_label, body_out.meshes[key], "Skin_Sculpt")
 
-        # Fallback for custom model families with arbitrary mesh names
+        # Generic export path for custom model families and arbitrary component meshes
+        mtl_defs = model.materials.get("mtl", {})
+        default_mtl_name = next(iter(mtl_defs.keys()), None) if isinstance(mtl_defs, dict) else None
         for cid, comp_out in assembly.components.items():
             if cid in ("head", "body"):
                 continue
+            mat_map = comp_out.metadata.get("materials")
+            comp_default_mat = comp_out.metadata.get("material")
             for mname, mesh in comp_out.meshes.items():
-                append_part(f"{cid}_{mname}", mesh, "Skin_Sculpt")
+                resolved_mat: Optional[str] = None
+                if isinstance(mat_map, dict) and isinstance(mat_map.get(mname), str):
+                    resolved_mat = mat_map[mname]
+                elif isinstance(comp_default_mat, str):
+                    resolved_mat = comp_default_mat
+                elif isinstance(default_mtl_name, str):
+                    resolved_mat = default_mtl_name
+                if resolved_mat and (not isinstance(mtl_defs, dict) or resolved_mat not in mtl_defs):
+                    resolved_mat = default_mtl_name if isinstance(default_mtl_name, str) else None
+                append_part(f"{cid}_{mname}", mesh, resolved_mat)
 
         obj_content = "\n".join(lines)
         mtl_content = _format_mtl(model, used_materials) if include_mtl else None

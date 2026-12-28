@@ -21,7 +21,8 @@ src/workspaces/
   developer/
     DeveloperWorkspaceState.ts          # Isolated DeveloperWorkspaceState & factory
     DeveloperToolbar.tsx                # Title + disabled planned tool slots
-    DeveloperWorkspace.tsx              # Authoring shell & planned modules panel
+    ModelInspector.tsx                  # Strictly read-only model metadata & component inspector
+    DeveloperWorkspace.tsx              # Authoring shell, selector, inspector & planned modules panel
 ```
 
 No external state-management library was added, and no Python backend files or API endpoints were modified.
@@ -50,9 +51,9 @@ The top header in `src/App.tsx` hosts a persistent `WorkspaceSelector` (`Sculpt 
 | :--- | :--- | :--- |
 | **Global Application State** | `src/App.tsx` | `activeWorkspace: WorkspaceId`, `catalogState: ModelCatalogState` (from `fetchModelCatalog()`), `modelDetailsById` cache |
 | **Sculpt Workspace State** | `src/App.tsx` (`sculptSelection: SculptModelSelectionState`) | `selectedModelId` (default `'human'`, published-only validation), `error`, and per-model `byModelId[modelId]` holding `face`, `body`, `extraValues`, `history`/`future` (25-step undo/redo), `sculptMode`, `activeCategory`, `resolution`, `appearance`, `customPresets`, `meshStats` |
-| **Developer Workspace State** | `src/App.tsx` (passed strictly to `DeveloperWorkspace`) | `developerState: DeveloperWorkspaceState` (`{ activeTool: 'none', selectedModelId: null, selectionError: null, selectedDocumentId: null, isDirty: false }`) |
+| **Developer Workspace State** | `src/App.tsx` (passed strictly to `DeveloperWorkspace`) | `developerState: DeveloperWorkspaceState` (`{ activeTool: 'none', selectedModelId: null, selectionError: null, selectedDocumentId: null, isDirty: false }`), plus isolated `developerDetailsById` cache, `developerDetailLoading`, and `developerDetailError` |
 
-`DeveloperWorkspace` receives **no** Sculpt props, callbacks, undo history, presets, or backend generation clients. Changing `developerState.selectedModelId` (which allows draft/deprecated models) never alters Sculpt's `selectedModelId`, customizations, or `Viewport3D` geometry.
+`DeveloperWorkspace` receives **no** Sculpt props, callbacks, undo history, presets, or backend generation clients. Its side panel hosts the shared `ModelSelector` (`workspace="developer"`) and the read-only `ModelInspector` (loaded via `fetchModelDetail()` into `developerDetailsById`), displaying model identity, status, origin (when provided), components, parameter categories, and capabilities while keeping `developerState.selectedModelId` strictly decoupled from Sculpt's `selectedModelId`, customizations, and `Viewport3D` geometry.
 
 ---
 

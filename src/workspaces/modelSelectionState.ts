@@ -19,9 +19,16 @@ import type {
   ModelParameterValue,
   ModelPresetDTO,
   ModelSummary,
+  ParameterSchema,
 } from '../api/backendClient';
 import type { MeshStats } from '../components/Viewport3D';
 import type { DeveloperWorkspaceState } from './developer/DeveloperWorkspaceState';
+import {
+  cloneParameterValues,
+  initializeModelParameterValues,
+  resolveModeAndCategoryForModel,
+  validateParameterValue,
+} from './sculpt/modelParameters';
 
 export const DEFAULT_SCULPT_MODEL_ID = 'human';
 export const MAX_SCULPT_HISTORY = 25;
@@ -36,12 +43,15 @@ export interface ModelSelectionError {
 
 export interface SculptHistorySnapshot extends CharacterParams {
   extra: Record<string, ModelParameterValue>;
+  values?: Record<string, ModelParameterValue>;
 }
 
 export interface SculptModelCustomization {
   face: FaceParams;
   body: BodyParams;
   extraValues: Record<string, ModelParameterValue>;
+  values: Record<string, ModelParameterValue>;
+  schemaInitialized: boolean;
   history: SculptHistorySnapshot[];
   future: SculptHistorySnapshot[];
   sculptMode: SculptMode;
@@ -85,7 +95,8 @@ export function cloneHistorySnapshot(snapshot: SculptHistorySnapshot): SculptHis
   return {
     face: { ...snapshot.face },
     body: { ...snapshot.body },
-    extra: { ...snapshot.extra },
+    extra: cloneParameterValues(snapshot.extra),
+    values: snapshot.values ? cloneParameterValues(snapshot.values) : undefined,
   };
 }
 
@@ -95,7 +106,9 @@ export function createDefaultSculptCustomization(
   return {
     face: overrides?.face ? { ...overrides.face } : { ...DEFAULT_FACE_PARAMS },
     body: overrides?.body ? { ...overrides.body } : { ...DEFAULT_BODY_PARAMS },
-    extraValues: overrides?.extraValues ? { ...overrides.extraValues } : {},
+    extraValues: overrides?.extraValues ? cloneParameterValues(overrides.extraValues) : {},
+    values: overrides?.values ? cloneParameterValues(overrides.values) : {},
+    schemaInitialized: overrides?.schemaInitialized ?? false,
     history: overrides?.history ? overrides.history.map(cloneHistorySnapshot) : [],
     future: overrides?.future ? overrides.future.map(cloneHistorySnapshot) : [],
     sculptMode: overrides?.sculptMode ?? 'face',
@@ -380,6 +393,85 @@ export function pushSculptHistory(
   };
 }
 
+export function applySchemaToSculptCustomization(
+  curr: SculptModelCustomization,
+  detail: ModelDetail
+): SculptModelCustomization {
+  const seed: Record<string, ModelParameterValue> = curr.schemaInitialized
+    ? curr.values
+    : detail.modelId === DEFAULT_SCULPT_MODEL_ID
+      ? { ...curr.face, ...curr.body, ...curr.extraValues, ...curr.values }
+      : { ...curr.extraValues, ...curr.values };
+
+  const nextValues = initializeModelParameterValues(detail, seed);
+  const extraDefaults = extractExtraDefaults(detail);
+  const nextExtra = mergeMissingExtraDefaults(curr.extraValues, extraDefaults);
+  const { sculptMode, activeCategory } = resolveModeAndCategoryForModel(
+    detail,
+    curr.sculptMode,
+    curr.activeCategory
+  );
+
+  const valuesUnchanged =
+    curr.schemaInitialized && areParamMapsEqual(curr.values, nextValues);
+  const extraUnchanged = nextExtra === curr.extraValues;
+  const navUnchanged =
+    sculptMode === curr.sculptMode && activeCategory === curr.activeCategory;
+
+  if (valuesUnchanged && extraUnchanged && navUnchanged) {
+    return curr;
+  }
+
+  return {
+    ...curr,
+    extraValues: nextExtra,
+    values: valuesUnchanged ? curr.values : nextValues,
+    schemaInitialized: true,
+    sculptMode,
+    activeCategory,
+  };
+}
+
+export function setSculptParameterValue(
+  curr: SculptModelCustomization,
+  def: ParameterSchema,
+  rawValue: unknown,
+  detail: ModelDetail | null
+): SculptModelCustomization {
+  const sanitized = validateParameterValue(def, rawValue);
+  const nextValues = { ...curr.values, [def.id]: sanitized };
+  const isHumanCompatible =
+    !detail || detail.family === 'human' || detail.modelId === DEFAULT_SCULPT_MODEL_ID;
+
+  if (
+    isHumanCompatible &&
+    def.id in DEFAULT_FACE_PARAMS &&
+    typeof sanitized === 'number'
+  ) {
+    return {
+      ...curr,
+      face: { ...curr.face, [def.id as keyof FaceParams]: sanitized },
+      values: nextValues,
+    };
+  }
+  if (
+    isHumanCompatible &&
+    def.id in DEFAULT_BODY_PARAMS &&
+    typeof sanitized === 'number'
+  ) {
+    return {
+      ...curr,
+      body: { ...curr.body, [def.id as keyof BodyParams]: sanitized },
+      values: nextValues,
+    };
+  }
+  return {
+    ...curr,
+    extraValues: { ...curr.extraValues, [def.id]: sanitized },
+    values: nextValues,
+  };
+}
+
 export function undoSculptHistory(
   cust: SculptModelCustomization
 ): SculptModelCustomization {
@@ -388,13 +480,15 @@ export function undoSculptHistory(
   const currentSnapshot: SculptHistorySnapshot = {
     face: { ...cust.face },
     body: { ...cust.body },
-    extra: { ...cust.extraValues },
+    extra: cloneParameterValues(cust.extraValues),
+    values: cloneParameterValues(cust.values),
   };
   return {
     ...cust,
     face: { ...last.face },
     body: { ...last.body },
-    extraValues: { ...last.extra },
+    extraValues: cloneParameterValues(last.extra),
+    values: last.values ? cloneParameterValues(last.values) : cust.values,
     history: cust.history.slice(0, -1),
     future: [...cust.future.slice(-(MAX_SCULPT_HISTORY - 1)), currentSnapshot],
   };
@@ -408,13 +502,15 @@ export function redoSculptHistory(
   const currentSnapshot: SculptHistorySnapshot = {
     face: { ...cust.face },
     body: { ...cust.body },
-    extra: { ...cust.extraValues },
+    extra: cloneParameterValues(cust.extraValues),
+    values: cloneParameterValues(cust.values),
   };
   return {
     ...cust,
     face: { ...next.face },
     body: { ...next.body },
-    extraValues: { ...next.extra },
+    extraValues: cloneParameterValues(next.extra),
+    values: next.values ? cloneParameterValues(next.values) : cust.values,
     history: [...cust.history.slice(-(MAX_SCULPT_HISTORY - 1)), currentSnapshot],
     future: cust.future.slice(0, -1),
   };

@@ -23,18 +23,25 @@ import {
   type ModelCatalogState,
   type SculptHistorySnapshot,
   type SculptModelSelectionState,
+  applySchemaToSculptCustomization,
   createInitialCatalogState,
   createInitialSculptSelectionState,
   extractExtraDefaults,
   getActiveSculptCustomization,
-  mergeMissingExtraDefaults,
   pushSculptHistory,
   redoSculptHistory,
   selectDeveloperModel,
   selectSculptModel,
+  setSculptParameterValue,
   undoSculptHistory,
   updateSculptCustomizationForModel,
 } from './workspaces/modelSelectionState';
+import {
+  createAsyncRequestGuard,
+  getCategoriesForMode,
+  initializeModelParameterValues,
+  validateParameterValue,
+} from './workspaces/sculpt/modelParameters';
 import {
   BODY_SLIDERS,
   BodyParams,
@@ -52,6 +59,7 @@ import {
 import {
   ModelDetail,
   ModelParameterValue,
+  ParameterSchema,
   createCustomPreset,
   fetchCustomPresets,
   fetchModelCatalog,
@@ -73,6 +81,8 @@ export default function App() {
   const [catalogState, setCatalogState] = useState<ModelCatalogState>(() =>
     createInitialCatalogState()
   );
+  const [catalogLoading, setCatalogLoading] = useState(true);
+  const [catalogError, setCatalogError] = useState<string | null>(null);
   const [sculptSelection, setSculptSelection] = useState<SculptModelSelectionState>(() =>
     createInitialSculptSelectionState(DEFAULT_SCULPT_MODEL_ID)
   );
@@ -80,6 +90,13 @@ export default function App() {
     createInitialDeveloperState()
   );
   const [modelDetailsById, setModelDetailsById] = useState<Record<string, ModelDetail>>({});
+  const [sculptDetailLoading, setSculptDetailLoading] = useState(false);
+  const [sculptDetailError, setSculptDetailError] = useState<string | null>(null);
+  const [developerDetailsById, setDeveloperDetailsById] = useState<Record<string, ModelDetail>>(
+    {}
+  );
+  const [developerDetailLoading, setDeveloperDetailLoading] = useState(false);
+  const [developerDetailError, setDeveloperDetailError] = useState<string | null>(null);
   const [dockOpen, setDockOpen] = useState(true);
   const [exportOpen, setExportOpen] = useState(false);
   const [cameraView, setCameraView] = useState<CameraViewId>('threeQuarter');
@@ -88,11 +105,16 @@ export default function App() {
   const activeModelId = sculptSelection.selectedModelId;
   const activeSculpt = getActiveSculptCustomization(sculptSelection);
   const modelDetail = modelDetailsById[activeModelId] ?? null;
+  const developerModelId = developerState.selectedModelId;
+  const developerModelDetail = developerModelId
+    ? developerDetailsById[developerModelId] ?? null
+    : null;
 
   const {
     face,
     body,
     extraValues,
+    values: parameterValues,
     history,
     sculptMode,
     activeCategory,
@@ -105,6 +127,8 @@ export default function App() {
   // Load model catalog from backend (ANAT-201) without blocking initial human sculpt
   useEffect(() => {
     let active = true;
+    setCatalogLoading(true);
+    setCatalogError(null);
     fetchModelCatalog()
       .then((catalog) => {
         if (!active) return;
@@ -113,60 +137,93 @@ export default function App() {
           errors: catalog.errors,
           loaded: true,
         });
+        setCatalogLoading(false);
       })
-      .catch(() => {
-        // Keep unloaded catalog state so default human workflow remains resilient
+      .catch((err: unknown) => {
+        if (!active) return;
+        setCatalogError(
+          err instanceof Error ? err.message : 'Unable to load model catalog.'
+        );
+        setCatalogLoading(false);
       });
     return () => {
       active = false;
     };
   }, []);
 
-  // Load model detail and presets for the selected Sculpt model (cached per modelId)
+  // Load model detail and presets for the selected Sculpt model (cached & race-safe per modelId)
   const loadedPresetsRef = useRef<Record<string, boolean>>({});
+  const sculptLoadGuardRef = useRef(createAsyncRequestGuard());
+  const modelDetailsRef = useRef(modelDetailsById);
+  modelDetailsRef.current = modelDetailsById;
+
   useEffect(() => {
     const targetModelId = activeModelId;
-    if (modelDetailsById[targetModelId] && loadedPresetsRef.current[targetModelId]) {
-      return;
-    }
-    let active = true;
-    const needsDetail = !modelDetailsById[targetModelId];
+    const token = sculptLoadGuardRef.current.begin(targetModelId);
+    const cachedDetail = modelDetail;
+    const needsDetail = !cachedDetail;
     const needsPresets = !loadedPresetsRef.current[targetModelId];
+
+    if (cachedDetail) {
+      setSculptDetailLoading(false);
+      setSculptDetailError(null);
+      setSculptSelection((prev) =>
+        updateSculptCustomizationForModel(prev, targetModelId, (curr) =>
+          applySchemaToSculptCustomization(curr, cachedDetail)
+        )
+      );
+      if (!needsPresets) {
+        return;
+      }
+    } else {
+      setSculptDetailLoading(true);
+      setSculptDetailError(null);
+    }
+
     Promise.allSettled([
-      needsDetail ? fetchModelDetail(targetModelId) : Promise.resolve(modelDetailsById[targetModelId]),
+      needsDetail ? fetchModelDetail(targetModelId) : Promise.resolve(cachedDetail),
       needsPresets ? fetchCustomPresets(targetModelId) : Promise.resolve(null),
     ]).then(([detailRes, presetsRes]) => {
-      if (!active) return;
-      if (detailRes.status === 'fulfilled' && needsDetail) {
+      const isCurrent = sculptLoadGuardRef.current.isCurrent(token, targetModelId);
+      if (detailRes.status === 'fulfilled' && needsDetail && detailRes.value) {
         const detail = detailRes.value;
         setModelDetailsById((prev) =>
           prev[targetModelId] ? prev : { ...prev, [targetModelId]: detail }
         );
-        const defaults = extractExtraDefaults(detail);
         setSculptSelection((prev) =>
-          updateSculptCustomizationForModel(prev, targetModelId, (curr) => {
-            const merged = mergeMissingExtraDefaults(curr.extraValues, defaults);
-            return merged === curr.extraValues ? curr : { ...curr, extraValues: merged };
-          })
+          updateSculptCustomizationForModel(prev, targetModelId, (curr) =>
+            applySchemaToSculptCustomization(curr, detail)
+          )
         );
+        if (isCurrent) {
+          setSculptDetailLoading(false);
+          setSculptDetailError(null);
+        }
       } else if (detailRes.status === 'rejected' && needsDetail) {
-        const message =
-          detailRes.reason instanceof Error
-            ? detailRes.reason.message
-            : `Unable to load model '${targetModelId}'.`;
-        setSculptSelection((prev) =>
-          prev.selectedModelId === targetModelId
-            ? {
-                ...prev,
-                error: {
-                  modelId: targetModelId,
-                  reason: 'unavailable',
-                  message,
-                },
-              }
-            : prev
-        );
+        if (isCurrent) {
+          const message =
+            detailRes.reason instanceof Error
+              ? detailRes.reason.message
+              : `Unable to load model '${targetModelId}'.`;
+          setSculptDetailLoading(false);
+          setSculptDetailError(message);
+          setSculptSelection((prev) =>
+            prev.selectedModelId === targetModelId
+              ? {
+                  ...prev,
+                  error: {
+                    modelId: targetModelId,
+                    reason: 'unavailable',
+                    message,
+                  },
+                }
+              : prev
+          );
+        }
+      } else if (isCurrent) {
+        setSculptDetailLoading(false);
       }
+
       if (presetsRes.status === 'fulfilled' && presetsRes.value !== null) {
         loadedPresetsRef.current[targetModelId] = true;
         const presets = presetsRes.value;
@@ -178,10 +235,56 @@ export default function App() {
         );
       }
     });
+  }, [activeModelId, modelDetail]);
+
+  // Load read-only model detail for Developer Mode inspector (strictly isolated from Sculpt)
+  useEffect(() => {
+    const targetModelId = developerModelId;
+    if (!targetModelId) {
+      setDeveloperDetailLoading(false);
+      setDeveloperDetailError(null);
+      return;
+    }
+    if (developerDetailsById[targetModelId]) {
+      setDeveloperDetailLoading(false);
+      setDeveloperDetailError(null);
+      return;
+    }
+    const knownCatalogError = catalogState.errors.find((e) => e.modelId === targetModelId);
+    if (
+      knownCatalogError &&
+      (knownCatalogError.code === 'invalid_model' ||
+        knownCatalogError.code === 'duplicate_model_id')
+    ) {
+      setDeveloperDetailLoading(false);
+      setDeveloperDetailError(null);
+      return;
+    }
+
+    let active = true;
+    setDeveloperDetailLoading(true);
+    setDeveloperDetailError(null);
+    fetchModelDetail(targetModelId)
+      .then((detail) => {
+        if (!active) return;
+        setDeveloperDetailsById((prev) =>
+          prev[targetModelId] ? prev : { ...prev, [targetModelId]: detail }
+        );
+        setDeveloperDetailLoading(false);
+      })
+      .catch((err: unknown) => {
+        if (!active) return;
+        setDeveloperDetailError(
+          err instanceof Error
+            ? err.message
+            : `Unable to load metadata for '${targetModelId}'.`
+        );
+        setDeveloperDetailLoading(false);
+      });
     return () => {
       active = false;
     };
-  }, [activeModelId, modelDetailsById]);
+  }, [developerModelId, developerDetailsById, catalogState.errors]);
 
   // Coalesce continuous slider drags into a single undo snapshot scoped to active model
   const dragSnapshotTimer = useRef<number | null>(null);
@@ -190,10 +293,17 @@ export default function App() {
     face,
     body,
     extra: extraValues,
+    values: parameterValues,
   });
   const activeModelIdRef = useRef(activeModelId);
   activeModelIdRef.current = activeModelId;
-  charRef.current = { modelId: activeModelId, face, body, extra: extraValues };
+  charRef.current = {
+    modelId: activeModelId,
+    face,
+    body,
+    extra: extraValues,
+    values: parameterValues,
+  };
 
   const clearDragSnapshotTimer = useCallback(() => {
     if (dragSnapshotTimer.current !== null) {
@@ -213,6 +323,7 @@ export default function App() {
         face: charRef.current.face,
         body: charRef.current.body,
         extra: charRef.current.extra,
+        values: charRef.current.values,
       };
       setSculptSelection((prev) =>
         updateSculptCustomizationForModel(prev, targetModelId, (curr) =>
@@ -227,7 +338,7 @@ export default function App() {
     }, 450);
   }, []);
 
-  // Independent workspace model selection handlers (wired for ANAT-203/204/207)
+  // Independent workspace model selection handlers
   const handleSelectSculptModel = useCallback(
     (nextModelId: string) => {
       clearDragSnapshotTimer();
@@ -243,9 +354,19 @@ export default function App() {
     [catalogState]
   );
 
-  // Prevent unused-local noise until ANAT-203/204 attach selector UI
-  void handleSelectSculptModel;
-  void handleSelectDeveloperModel;
+  const handleChangeParam = useCallback(
+    (def: ParameterSchema, value: ModelParameterValue) => {
+      const targetModelId = activeModelIdRef.current;
+      const detail = modelDetailsRef.current[targetModelId] ?? null;
+      scheduleDragSnapshot();
+      setSculptSelection((prev) =>
+        updateSculptCustomizationForModel(prev, targetModelId, (curr) =>
+          setSculptParameterValue(curr, def, value, detail)
+        )
+      );
+    },
+    [scheduleDragSnapshot]
+  );
 
   const handleChangeFaceParam = useCallback(
     (key: keyof FaceParams, value: number) => {
@@ -255,6 +376,7 @@ export default function App() {
         updateSculptCustomizationForModel(prev, targetModelId, (curr) => ({
           ...curr,
           face: { ...curr.face, [key]: value },
+          values: { ...curr.values, [key]: value },
         }))
       );
     },
@@ -269,6 +391,7 @@ export default function App() {
         updateSculptCustomizationForModel(prev, targetModelId, (curr) => ({
           ...curr,
           body: { ...curr.body, [key]: value },
+          values: { ...curr.values, [key]: value },
         }))
       );
     },
@@ -283,6 +406,7 @@ export default function App() {
         updateSculptCustomizationForModel(prev, targetModelId, (curr) => ({
           ...curr,
           extraValues: { ...curr.extraValues, [id]: value },
+          values: { ...curr.values, [id]: value },
         }))
       );
     },
@@ -290,22 +414,43 @@ export default function App() {
   );
 
   const handleCommitCharacter = useCallback(
-    (next: CharacterParams, extra?: Record<string, ModelParameterValue>) => {
+    (
+      next: CharacterParams,
+      extra?: Record<string, ModelParameterValue>,
+      nextValues?: Record<string, ModelParameterValue>
+    ) => {
       clearDragSnapshotTimer();
       const targetModelId = activeModelIdRef.current;
+      const detail = modelDetailsRef.current[targetModelId] ?? null;
       const snapshot: SculptHistorySnapshot = {
         face: charRef.current.face,
         body: charRef.current.body,
         extra: charRef.current.extra,
+        values: charRef.current.values,
       };
       setSculptSelection((prev) =>
         updateSculptCustomizationForModel(prev, targetModelId, (curr) => {
           const withHistory = pushSculptHistory(curr, snapshot);
+          const resolvedExtra = extra ?? withHistory.extraValues;
+          const isHumanCompatible =
+            !detail || detail.family === 'human' || detail.modelId === DEFAULT_SCULPT_MODEL_ID;
+          const resolvedValues = nextValues
+            ? detail
+              ? initializeModelParameterValues(detail, nextValues)
+              : nextValues
+            : detail
+              ? initializeModelParameterValues(detail, {
+                  ...withHistory.values,
+                  ...(isHumanCompatible ? { ...next.face, ...next.body } : {}),
+                  ...resolvedExtra,
+                })
+              : withHistory.values;
           return {
             ...withHistory,
             face: next.face,
             body: next.body,
-            extraValues: extra ?? withHistory.extraValues,
+            extraValues: resolvedExtra,
+            values: resolvedValues,
           };
         })
       );
@@ -317,27 +462,37 @@ export default function App() {
     (cat: string) => {
       clearDragSnapshotTimer();
       const targetModelId = activeModelIdRef.current;
-      const detail = modelDetailsById[targetModelId] ?? null;
+      const detail = modelDetailsRef.current[targetModelId] ?? null;
       const snapshot: SculptHistorySnapshot = {
         face: charRef.current.face,
         body: charRef.current.body,
         extra: charRef.current.extra,
+        values: charRef.current.values,
       };
       setSculptSelection((prev) =>
         updateSculptCustomizationForModel(prev, targetModelId, (curr) => {
           const withHistory = pushSculptHistory(curr, snapshot);
           if (detail) {
             const defs = detail.parameters.filter((p) => p.category === cat);
-            const nextFace = { ...withHistory.face };
-            const nextBody = { ...withHistory.body };
+            const isHumanCompatible =
+              detail.family === 'human' || detail.modelId === DEFAULT_SCULPT_MODEL_ID;
+            const nextFace = isHumanCompatible ? { ...withHistory.face } : withHistory.face;
+            const nextBody = isHumanCompatible ? { ...withHistory.body } : withHistory.body;
             const nextExtra = { ...withHistory.extraValues };
+            const nextValues = { ...withHistory.values };
             for (const d of defs) {
-              if (d.id in DEFAULT_FACE_PARAMS && typeof d.default === 'number') {
-                nextFace[d.id as keyof FaceParams] = d.default;
-              } else if (d.id in DEFAULT_BODY_PARAMS && typeof d.default === 'number') {
-                nextBody[d.id as keyof BodyParams] = d.default;
+              const defVal = validateParameterValue(d, d.default);
+              nextValues[d.id] = defVal;
+              if (isHumanCompatible && d.id in DEFAULT_FACE_PARAMS && typeof defVal === 'number') {
+                nextFace[d.id as keyof FaceParams] = defVal;
+              } else if (
+                isHumanCompatible &&
+                d.id in DEFAULT_BODY_PARAMS &&
+                typeof defVal === 'number'
+              ) {
+                nextBody[d.id as keyof BodyParams] = defVal;
               } else {
-                nextExtra[d.id] = d.default;
+                nextExtra[d.id] = defVal;
               }
             }
             return {
@@ -345,56 +500,70 @@ export default function App() {
               face: nextFace,
               body: nextBody,
               extraValues: nextExtra,
+              values: nextValues,
             };
           }
           if (cat in FACE_SLIDERS) {
             const defs = FACE_SLIDERS[cat as keyof typeof FACE_SLIDERS];
             const nextFace = { ...withHistory.face };
+            const nextValues = { ...withHistory.values };
             for (const d of defs) {
               nextFace[d.key] = DEFAULT_FACE_PARAMS[d.key];
+              nextValues[d.key] = DEFAULT_FACE_PARAMS[d.key];
             }
-            return { ...withHistory, face: nextFace };
+            return { ...withHistory, face: nextFace, values: nextValues };
           }
           if (cat in BODY_SLIDERS) {
             const defs = BODY_SLIDERS[cat as keyof typeof BODY_SLIDERS];
             const nextBody = { ...withHistory.body };
+            const nextValues = { ...withHistory.values };
             for (const d of defs) {
               nextBody[d.key] = DEFAULT_BODY_PARAMS[d.key];
+              nextValues[d.key] = DEFAULT_BODY_PARAMS[d.key];
             }
-            return { ...withHistory, body: nextBody };
+            return { ...withHistory, body: nextBody, values: nextValues };
           }
           return withHistory;
         })
       );
     },
-    [clearDragSnapshotTimer, modelDetailsById]
+    [clearDragSnapshotTimer]
   );
 
   const handleResetAll = useCallback(() => {
     clearDragSnapshotTimer();
     const targetModelId = activeModelIdRef.current;
-    const detail = modelDetailsById[targetModelId] ?? null;
+    const detail = modelDetailsRef.current[targetModelId] ?? null;
     const snapshot: SculptHistorySnapshot = {
       face: charRef.current.face,
       body: charRef.current.body,
       extra: charRef.current.extra,
+      values: charRef.current.values,
     };
     setSculptSelection((prev) =>
       updateSculptCustomizationForModel(prev, targetModelId, (curr) => {
         const withHistory = pushSculptHistory(curr, snapshot);
+        const isHumanCompatible =
+          !detail || detail.family === 'human' || detail.modelId === DEFAULT_SCULPT_MODEL_ID;
+        const resetValues = detail ? initializeModelParameterValues(detail) : {};
         return {
           ...withHistory,
-          face: { ...DEFAULT_FACE_PARAMS },
-          body: { ...DEFAULT_BODY_PARAMS },
-          extraValues: detail ? extractExtraDefaults(detail) : {},
+          face: isHumanCompatible ? { ...DEFAULT_FACE_PARAMS } : withHistory.face,
+          body: isHumanCompatible ? { ...DEFAULT_BODY_PARAMS } : withHistory.body,
+          extraValues: detail
+            ? isHumanCompatible
+              ? extractExtraDefaults(detail)
+              : resetValues
+            : {},
+          values: resetValues,
         };
       })
     );
-  }, [clearDragSnapshotTimer, modelDetailsById]);
+  }, [clearDragSnapshotTimer]);
 
   const handleRandomize = useCallback(() => {
     const targetModelId = activeModelIdRef.current;
-    const detail = modelDetailsById[targetModelId] ?? null;
+    const detail = modelDetailsRef.current[targetModelId] ?? null;
     void randomizeOnBackend(undefined, targetModelId)
       .then((next) => {
         setSculptSelection((prev) =>
@@ -403,22 +572,36 @@ export default function App() {
               face: curr.face,
               body: curr.body,
               extra: curr.extraValues,
+              values: curr.values,
             });
+            const isHumanCompatible =
+              !detail || detail.family === 'human' || detail.modelId === DEFAULT_SCULPT_MODEL_ID;
             let nextExtra = withHistory.extraValues;
-            if (next.values && detail) {
-              nextExtra = {};
-              for (const pdef of detail.parameters) {
-                if (!(pdef.id in DEFAULT_FACE_PARAMS) && !(pdef.id in DEFAULT_BODY_PARAMS)) {
-                  nextExtra[pdef.id] =
-                    pdef.id in next.values ? next.values[pdef.id] : pdef.default;
+            let nextValues = withHistory.values;
+            if (detail) {
+              const mergedSource: Record<string, ModelParameterValue> = {
+                ...(isHumanCompatible ? { ...next.face, ...next.body } : {}),
+                ...(next.values ?? {}),
+              };
+              nextValues = initializeModelParameterValues(detail, mergedSource);
+              if (next.values) {
+                nextExtra = {};
+                for (const pdef of detail.parameters) {
+                  if (
+                    !isHumanCompatible ||
+                    (!(pdef.id in DEFAULT_FACE_PARAMS) && !(pdef.id in DEFAULT_BODY_PARAMS))
+                  ) {
+                    nextExtra[pdef.id] = nextValues[pdef.id];
+                  }
                 }
               }
             }
             return {
               ...withHistory,
-              face: next.face,
-              body: next.body,
+              face: isHumanCompatible ? next.face : withHistory.face,
+              body: isHumanCompatible ? next.body : withHistory.body,
               extraValues: nextExtra,
+              values: nextValues,
             };
           })
         );
@@ -426,7 +609,7 @@ export default function App() {
       .catch(() => {
         // Ignore transient randomization failure
       });
-  }, [modelDetailsById]);
+  }, []);
 
   const handleUndo = useCallback(() => {
     clearDragSnapshotTimer();
@@ -474,32 +657,42 @@ export default function App() {
 
   const handleSelectMode = useCallback((mode: SculptMode) => {
     const targetModelId = activeModelIdRef.current;
+    const detail = modelDetailsRef.current[targetModelId] ?? null;
     setSculptSelection((prev) =>
       updateSculptCustomizationForModel(prev, targetModelId, (curr) => {
-        if (mode === 'face') {
+        if (mode === 'surface') {
           return {
             ...curr,
             sculptMode: mode,
-            activeCategory: 'identity',
-            appearance: curr.appearance.showBody
-              ? { ...curr.appearance, showBody: false }
-              : curr.appearance,
+            activeCategory: 'surface',
           };
         }
-        if (mode === 'body') {
-          return {
-            ...curr,
-            sculptMode: mode,
-            activeCategory: 'build',
-            appearance: !curr.appearance.showBody
-              ? { ...curr.appearance, showBody: true }
-              : curr.appearance,
-          };
-        }
+        const modeDef = detail?.modes.find((m) => m.id === mode);
+        const allowHumanFallback = !detail && targetModelId === DEFAULT_SCULPT_MODEL_ID;
+        const categories = getCategoriesForMode(detail, mode, allowHumanFallback);
+        const preferredCategory =
+          modeDef?.defaultCategory &&
+          (categories.length === 0 || categories.some((c) => c.id === modeDef.defaultCategory))
+            ? modeDef.defaultCategory
+            : categories[0]?.id ??
+              (mode === 'face' ? 'identity' : mode === 'body' ? 'build' : mode);
+        const desiredShowBody =
+          typeof modeDef?.showBody === 'boolean'
+            ? modeDef.showBody
+            : mode === 'face'
+              ? false
+              : mode === 'body'
+                ? true
+                : undefined;
+        const nextAppearance =
+          typeof desiredShowBody === 'boolean' && curr.appearance.showBody !== desiredShowBody
+            ? { ...curr.appearance, showBody: desiredShowBody }
+            : curr.appearance;
         return {
           ...curr,
           sculptMode: mode,
-          activeCategory: 'surface',
+          activeCategory: preferredCategory,
+          appearance: nextAppearance,
         };
       })
     );
@@ -573,6 +766,7 @@ export default function App() {
         target &&
         (target.tagName === 'INPUT' ||
           target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
           target.isContentEditable)
       ) {
         if (e.key === 'Escape' && exportOpen) setExportOpen(false);
@@ -615,9 +809,11 @@ export default function App() {
       <div className="fixed inset-0 z-0">
         <Viewport3D
           modelId={activeModelId}
+          modelDetail={modelDetail}
           face={face}
           body={body}
           extraValues={extraValues}
+          parameterValues={parameterValues}
           appearance={appearance}
           resolution={resolution}
           cameraView={cameraView}
@@ -693,6 +889,15 @@ export default function App() {
             exportOpen={exportOpen}
             onCloseExport={() => setExportOpen(false)}
             modelDetail={modelDetail}
+            schemaLoading={sculptDetailLoading}
+            schemaError={sculptDetailError}
+            catalogModels={catalogState.models}
+            catalogErrors={catalogState.errors}
+            catalogLoading={catalogLoading}
+            catalogError={catalogError}
+            selectedModelId={sculptSelection.selectedModelId}
+            selectionError={sculptSelection.error}
+            onSelectModel={handleSelectSculptModel}
             sculptMode={sculptMode}
             onSelectMode={handleSelectMode}
             activeCategory={activeCategory}
@@ -700,9 +905,11 @@ export default function App() {
             face={face}
             body={body}
             extraValues={extraValues}
+            parameterValues={parameterValues}
             onChangeFaceParam={handleChangeFaceParam}
             onChangeBodyParam={handleChangeBodyParam}
             onChangeExtraParam={handleChangeExtraParam}
+            onChangeParam={handleChangeParam}
             onCommitCharacter={handleCommitCharacter}
             onResetCategory={handleResetCategory}
             onResetAll={handleResetAll}
@@ -722,6 +929,14 @@ export default function App() {
         developerWorkspace={
           <DeveloperWorkspace
             state={developerState}
+            catalogModels={catalogState.models}
+            catalogErrors={catalogState.errors}
+            catalogLoading={catalogLoading}
+            catalogError={catalogError}
+            selectedModelDetail={developerModelDetail}
+            selectedModelLoading={developerDetailLoading}
+            selectedModelError={developerDetailError}
+            onSelectModel={handleSelectDeveloperModel}
             onUpdateState={setDeveloperState}
           />
         }

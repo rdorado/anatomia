@@ -76,6 +76,7 @@ export interface ModelModeSchema {
   label: string;
   component?: string;
   defaultCategory?: string;
+  showBody?: boolean;
 }
 
 export interface MaterialOptionSchema {
@@ -136,6 +137,7 @@ export interface ModelSummary {
   description: string;
   status?: ModelStatus;
   available?: boolean;
+  origin?: 'packaged' | 'user-defined' | string;
   plugin: string;
   coordinateSystem: {
     units: string;
@@ -276,35 +278,45 @@ export async function fetchModelPresets(modelId = 'human'): Promise<ModelPresetD
   return Array.isArray(res.presets) ? res.presets : [];
 }
 
-interface RawMeshPayload {
+export interface RawMeshPayload {
   vertexCount: number;
   triangleCount: number;
   positions: string;
-  uvs: string;
+  uvs?: string;
   indices: string;
   normals?: string;
   colors?: string;
-  bboxMin: [number, number, number];
-  bboxMax: [number, number, number];
+  bboxMin?: [number, number, number];
+  bboxMax?: [number, number, number];
 }
 
-interface RawEyeTransform {
+export interface RawEyeTransform {
   position: [number, number, number];
   radius: number;
 }
 
-interface GenerateMeshResponse {
+export interface RawComponentPayload {
+  meshes: Record<string, RawMeshPayload>;
+  attachments?: Record<string, unknown>;
+  metadata?: Record<string, unknown>;
+  vertexCount: number;
+  triangleCount: number;
+}
+
+export interface RawGenerateModelResponse {
   modelId?: string;
   modelVersion?: string;
   resolution: MeshResolution;
-  includeBody: boolean;
+  includeBody?: boolean;
+  components?: Record<string, RawComponentPayload>;
+  attachments?: Record<string, unknown>;
   cacheHits?: string[];
   cacheMisses?: string[];
   vertexCount: number;
   triangleCount: number;
   groundY: number;
   generationMs: number;
-  head: {
+  head?: {
     bust: RawMeshPayload;
     leftEar: RawMeshPayload;
     rightEar: RawMeshPayload;
@@ -325,6 +337,46 @@ interface GenerateMeshResponse {
     soleY: number;
     topY: number;
   };
+}
+
+export type PartVisibilityKey =
+  | 'showEars'
+  | 'showEyes'
+  | 'showBrows'
+  | 'showLashes'
+  | 'showBody';
+
+export interface MeshTransform {
+  position?: [number, number, number];
+  rotation?: [number, number, number];
+  scale?: number | [number, number, number];
+}
+
+export interface DecodedComponentMeshPart {
+  id: string;
+  componentId: string;
+  meshKey: string;
+  name: string;
+  geometry: THREE.BufferGeometry | null;
+  primitive?: {
+    kind: 'sphere';
+    radius: number;
+  };
+  transform?: MeshTransform;
+  materialRef: string;
+  visibilityKey?: PartVisibilityKey;
+  wireframeOverlay?: boolean;
+  metadata?: Record<string, unknown>;
+}
+
+export interface DecodedComponentGeometry {
+  componentId: string;
+  meshes: Record<string, THREE.BufferGeometry>;
+  parts: DecodedComponentMeshPart[];
+  attachments: Record<string, unknown>;
+  metadata: Record<string, unknown>;
+  vertexCount: number;
+  triangleCount: number;
 }
 
 export interface DecodedCharacterMesh {
@@ -355,6 +407,45 @@ export interface DecodedCharacterMesh {
   };
 }
 
+export interface DecodedModelMesh {
+  modelId: string;
+  modelVersion?: string;
+  resolution: MeshResolution;
+  includeBody: boolean;
+  vertexCount: number;
+  triangleCount: number;
+  groundY: number;
+  generationMs: number;
+  components: Record<string, DecodedComponentGeometry>;
+  parts: DecodedComponentMeshPart[];
+  cacheHits?: string[];
+  cacheMisses?: string[];
+  head?: DecodedCharacterMesh['head'];
+  body?: DecodedCharacterMesh['body'];
+  dispose: () => void;
+}
+
+export class ModelCompatibilityError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ModelCompatibilityError';
+  }
+}
+
+export interface ModelGenerationRequest {
+  modelId: string;
+  modelVersion?: string;
+  resolution: MeshResolution;
+  values: Record<string, ModelParameterValue>;
+  components?: string[];
+  includeBody?: boolean;
+  face?: FaceParams;
+  body?: BodyParams;
+  lipColor?: string;
+  lipIntensity?: number;
+  skinTone?: string;
+}
+
 function decodeBase64ToBytes(b64: string): Uint8Array {
   const binary = atob(b64);
   const len = binary.length;
@@ -375,26 +466,498 @@ function decodeUint32(b64: string): Uint32Array {
   return new Uint32Array(bytes.buffer, bytes.byteOffset, Math.floor(bytes.byteLength / 4));
 }
 
-function buildBufferGeometry(raw: RawMeshPayload): THREE.BufferGeometry {
+function isVec3Tuple(raw: unknown): raw is [number, number, number] {
+  return (
+    Array.isArray(raw) &&
+    raw.length === 3 &&
+    raw.every((n) => typeof n === 'number' && Number.isFinite(n))
+  );
+}
+
+function parseMeshTransform(raw: unknown): MeshTransform | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const obj = raw as Record<string, unknown>;
+  const out: MeshTransform = {};
+  let hasAny = false;
+  if (isVec3Tuple(obj.position)) {
+    out.position = [obj.position[0], obj.position[1], obj.position[2]];
+    hasAny = true;
+  }
+  if (isVec3Tuple(obj.rotation)) {
+    out.rotation = [obj.rotation[0], obj.rotation[1], obj.rotation[2]];
+    hasAny = true;
+  }
+  if (typeof obj.scale === 'number' && Number.isFinite(obj.scale)) {
+    out.scale = obj.scale;
+    hasAny = true;
+  } else if (isVec3Tuple(obj.scale)) {
+    out.scale = [obj.scale[0], obj.scale[1], obj.scale[2]];
+    hasAny = true;
+  }
+  return hasAny ? out : undefined;
+}
+
+export function buildBufferGeometry(
+  raw: RawMeshPayload,
+  partLabel = 'mesh'
+): THREE.BufferGeometry {
+  if (!raw || typeof raw.positions !== 'string' || typeof raw.indices !== 'string') {
+    throw new ModelCompatibilityError(
+      `Unsupported or malformed geometry payload for '${partLabel}'.`
+    );
+  }
+
+  let positions: Float32Array;
+  let indices: Uint32Array;
+  try {
+    positions = decodeFloat32(raw.positions);
+    indices = decodeUint32(raw.indices);
+  } catch {
+    throw new ModelCompatibilityError(
+      `Failed to decode binary geometry buffers for '${partLabel}'.`
+    );
+  }
+
+  if (positions.length === 0 || positions.length % 3 !== 0) {
+    throw new ModelCompatibilityError(
+      `Invalid vertex position buffer for '${partLabel}'.`
+    );
+  }
+  if (indices.length === 0 || indices.length % 3 !== 0) {
+    throw new ModelCompatibilityError(
+      `Invalid triangle index buffer for '${partLabel}'.`
+    );
+  }
+
+  const vertCount = positions.length / 3;
+  for (let i = 0; i < indices.length; i++) {
+    if (indices[i] >= vertCount) {
+      throw new ModelCompatibilityError(
+        `Index out of bounds in geometry buffer for '${partLabel}'.`
+      );
+    }
+  }
+
   const geo = new THREE.BufferGeometry();
-  geo.setAttribute('position', new THREE.BufferAttribute(decodeFloat32(raw.positions), 3));
-  geo.setAttribute('uv', new THREE.BufferAttribute(decodeFloat32(raw.uvs), 2));
-  if (raw.normals) {
-    geo.setAttribute('normal', new THREE.BufferAttribute(decodeFloat32(raw.normals), 3));
+  geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  if (typeof raw.uvs === 'string' && raw.uvs.length > 0) {
+    const uvs = decodeFloat32(raw.uvs);
+    if (uvs.length === vertCount * 2) {
+      geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+    }
   }
-  if (raw.colors) {
-    geo.setAttribute('color', new THREE.BufferAttribute(decodeFloat32(raw.colors), 3));
+  if (typeof raw.normals === 'string' && raw.normals.length > 0) {
+    const normals = decodeFloat32(raw.normals);
+    if (normals.length === positions.length) {
+      geo.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+    }
   }
-  geo.setIndex(new THREE.BufferAttribute(decodeUint32(raw.indices), 1));
-  if (!raw.normals) {
+  if (typeof raw.colors === 'string' && raw.colors.length > 0) {
+    const colors = decodeFloat32(raw.colors);
+    if (colors.length === positions.length) {
+      geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    }
+  }
+  geo.setIndex(new THREE.BufferAttribute(indices, 1));
+  if (!geo.getAttribute('normal')) {
     geo.computeVertexNormals();
   }
-  geo.boundingBox = new THREE.Box3(
-    new THREE.Vector3(...raw.bboxMin),
-    new THREE.Vector3(...raw.bboxMax)
-  );
+  if (isVec3Tuple(raw.bboxMin) && isVec3Tuple(raw.bboxMax)) {
+    geo.boundingBox = new THREE.Box3(
+      new THREE.Vector3(...raw.bboxMin),
+      new THREE.Vector3(...raw.bboxMax)
+    );
+  } else {
+    geo.computeBoundingBox();
+  }
   geo.computeBoundingSphere();
   return geo;
+}
+
+const HUMAN_HEAD_PART_CONFIG: Record<
+  string,
+  { materialRef: string; visibilityKey?: PartVisibilityKey; wireframeOverlay: boolean }
+> = {
+  bust: { materialRef: 'Skin_Sculpt', wireframeOverlay: true },
+  leftEar: { materialRef: 'Skin_Sculpt', visibilityKey: 'showEars', wireframeOverlay: true },
+  rightEar: { materialRef: 'Skin_Sculpt', visibilityKey: 'showEars', wireframeOverlay: true },
+  leftBrow: { materialRef: 'Hair_Sculpt', visibilityKey: 'showBrows', wireframeOverlay: false },
+  rightBrow: { materialRef: 'Hair_Sculpt', visibilityKey: 'showBrows', wireframeOverlay: false },
+  leftLash: { materialRef: 'Hair_Sculpt', visibilityKey: 'showLashes', wireframeOverlay: false },
+  rightLash: { materialRef: 'Hair_Sculpt', visibilityKey: 'showLashes', wireframeOverlay: false },
+};
+
+function resolveComponentMaterialRef(
+  componentId: string,
+  meshKey: string,
+  metadata: Record<string, unknown>
+): string {
+  const matMap = metadata.materials;
+  if (matMap && typeof matMap === 'object' && !Array.isArray(matMap)) {
+    const mapped = (matMap as Record<string, unknown>)[meshKey];
+    if (typeof mapped === 'string' && mapped.trim().length > 0) {
+      return mapped.trim();
+    }
+  }
+  if (typeof metadata.material === 'string' && metadata.material.trim().length > 0) {
+    return metadata.material.trim();
+  }
+  if (componentId === 'head' && HUMAN_HEAD_PART_CONFIG[meshKey]) {
+    return HUMAN_HEAD_PART_CONFIG[meshKey].materialRef;
+  }
+  if (componentId === 'body') {
+    return 'Skin_Sculpt';
+  }
+  return 'default';
+}
+
+function resolveComponentTransform(
+  meshKey: string,
+  metadata: Record<string, unknown>
+): MeshTransform | undefined {
+  const transformMap = metadata.transforms;
+  if (transformMap && typeof transformMap === 'object' && !Array.isArray(transformMap)) {
+    const specific = parseMeshTransform((transformMap as Record<string, unknown>)[meshKey]);
+    if (specific) return specific;
+  }
+  return parseMeshTransform(metadata.transform);
+}
+
+/**
+ * Decodes a backend generation response into a model-independent component &
+ * part representation while preserving backwards compatibility with the human
+ * head/body layout.
+ */
+export function decodeGeneratedModelResponse(
+  raw: RawGenerateModelResponse,
+  fallbackModelId = 'human'
+): DecodedModelMesh {
+  const allocatedGeometries: THREE.BufferGeometry[] = [];
+  const disposeAll = () => {
+    for (const geo of allocatedGeometries) {
+      geo.dispose();
+    }
+    allocatedGeometries.length = 0;
+  };
+
+  try {
+    const modelId = raw.modelId || fallbackModelId;
+    const rawComponents: Record<string, RawComponentPayload> = {};
+
+    if (raw.components && typeof raw.components === 'object' && Object.keys(raw.components).length > 0) {
+      for (const [cid, comp] of Object.entries(raw.components)) {
+        rawComponents[cid] = comp;
+      }
+    } else {
+      // Legacy top-level head/body compatibility adapter
+      if (raw.head) {
+        rawComponents.head = {
+          meshes: {
+            bust: raw.head.bust,
+            leftEar: raw.head.leftEar,
+            rightEar: raw.head.rightEar,
+            leftBrow: raw.head.leftBrow,
+            rightBrow: raw.head.rightBrow,
+            leftLash: raw.head.leftLash,
+            rightLash: raw.head.rightLash,
+          },
+          metadata: {
+            leftEye: raw.head.leftEye,
+            rightEye: raw.head.rightEye,
+            bustBottomY: raw.head.bustBottomY,
+          },
+          vertexCount: raw.vertexCount,
+          triangleCount: raw.triangleCount,
+        };
+      }
+      if (raw.body) {
+        rawComponents.body = {
+          meshes: {
+            torso: raw.body.torso,
+            leftArm: raw.body.leftArm,
+            rightArm: raw.body.rightArm,
+            leftLeg: raw.body.leftLeg,
+            rightLeg: raw.body.rightLeg,
+          },
+          metadata: {
+            soleY: raw.body.soleY,
+            topY: raw.body.topY,
+          },
+          vertexCount: 0,
+          triangleCount: 0,
+        };
+      }
+    }
+
+    const components: Record<string, DecodedComponentGeometry> = {};
+    const parts: DecodedComponentMeshPart[] = [];
+
+    for (const [cid, comp] of Object.entries(rawComponents)) {
+      if (!comp || typeof comp !== 'object' || !comp.meshes || typeof comp.meshes !== 'object') {
+        throw new ModelCompatibilityError(
+          `Component '${cid}' in model '${modelId}' has an unsupported mesh container.`
+        );
+      }
+      const metadata: Record<string, unknown> =
+        comp.metadata && typeof comp.metadata === 'object' ? { ...comp.metadata } : {};
+      const meshes: Record<string, THREE.BufferGeometry> = {};
+      const compParts: DecodedComponentMeshPart[] = [];
+
+      for (const [meshKey, meshPayload] of Object.entries(comp.meshes)) {
+        const partId = `${cid}.${meshKey}`;
+        const geo = buildBufferGeometry(meshPayload, partId);
+        allocatedGeometries.push(geo);
+        meshes[meshKey] = geo;
+
+        const headCfg = cid === 'head' ? HUMAN_HEAD_PART_CONFIG[meshKey] : undefined;
+        const visibilityKey: PartVisibilityKey | undefined =
+          headCfg?.visibilityKey ?? (cid === 'body' ? 'showBody' : undefined);
+        const wireframeOverlay = headCfg ? headCfg.wireframeOverlay : true;
+
+        const part: DecodedComponentMeshPart = {
+          id: partId,
+          componentId: cid,
+          meshKey,
+          name: `${cid}_${meshKey}`,
+          geometry: geo,
+          transform: resolveComponentTransform(meshKey, metadata),
+          materialRef: resolveComponentMaterialRef(cid, meshKey, metadata),
+          visibilityKey,
+          wireframeOverlay,
+          metadata,
+        };
+        compParts.push(part);
+        parts.push(part);
+      }
+
+      // Human eye sphere primitives declared in head metadata
+      if (cid === 'head') {
+        const leftEye = metadata.leftEye as RawEyeTransform | undefined;
+        const rightEye = metadata.rightEye as RawEyeTransform | undefined;
+        if (leftEye && isVec3Tuple(leftEye.position) && typeof leftEye.radius === 'number') {
+          const part: DecodedComponentMeshPart = {
+            id: 'head.leftEye',
+            componentId: 'head',
+            meshKey: 'leftEye',
+            name: 'Eye_Left',
+            geometry: null,
+            primitive: { kind: 'sphere', radius: leftEye.radius },
+            transform: {
+              position: [leftEye.position[0], leftEye.position[1], leftEye.position[2]],
+              rotation: [0, 0.035, 0],
+              scale: leftEye.radius,
+            },
+            materialRef: 'Eye_Surface',
+            visibilityKey: 'showEyes',
+            wireframeOverlay: false,
+            metadata,
+          };
+          compParts.push(part);
+          parts.push(part);
+        }
+        if (rightEye && isVec3Tuple(rightEye.position) && typeof rightEye.radius === 'number') {
+          const part: DecodedComponentMeshPart = {
+            id: 'head.rightEye',
+            componentId: 'head',
+            meshKey: 'rightEye',
+            name: 'Eye_Right',
+            geometry: null,
+            primitive: { kind: 'sphere', radius: rightEye.radius },
+            transform: {
+              position: [rightEye.position[0], rightEye.position[1], rightEye.position[2]],
+              rotation: [0, -0.035, 0],
+              scale: rightEye.radius,
+            },
+            materialRef: 'Eye_Surface',
+            visibilityKey: 'showEyes',
+            wireframeOverlay: false,
+            metadata,
+          };
+          compParts.push(part);
+          parts.push(part);
+        }
+      }
+
+      // Optional declarative primitives for future/custom model components
+      if (Array.isArray(metadata.primitives)) {
+        for (const rawPrim of metadata.primitives) {
+          if (!rawPrim || typeof rawPrim !== 'object') continue;
+          const prim = rawPrim as Record<string, unknown>;
+          if (prim.kind !== 'sphere') {
+            throw new ModelCompatibilityError(
+              `Component '${cid}' declares unsupported primitive geometry '${String(prim.kind)}'.`
+            );
+          }
+          const radius = typeof prim.radius === 'number' && Number.isFinite(prim.radius) ? prim.radius : 0.05;
+          const key = typeof prim.id === 'string' && prim.id ? prim.id : `primitive_${compParts.length}`;
+          const part: DecodedComponentMeshPart = {
+            id: `${cid}.${key}`,
+            componentId: cid,
+            meshKey: key,
+            name: `${cid}_${key}`,
+            geometry: null,
+            primitive: { kind: 'sphere', radius },
+            transform: parseMeshTransform(prim.transform) ?? {
+              position: isVec3Tuple(prim.position) ? prim.position : [0, 0, 0],
+              scale: radius,
+            },
+            materialRef:
+              typeof prim.material === 'string' && prim.material.trim()
+                ? prim.material.trim()
+                : resolveComponentMaterialRef(cid, key, metadata),
+            wireframeOverlay: false,
+            metadata: { ...metadata, ...prim },
+          };
+          compParts.push(part);
+          parts.push(part);
+        }
+      }
+
+      components[cid] = {
+        componentId: cid,
+        meshes,
+        parts: compParts,
+        attachments:
+          comp.attachments && typeof comp.attachments === 'object' ? { ...comp.attachments } : {},
+        metadata,
+        vertexCount: comp.vertexCount ?? 0,
+        triangleCount: comp.triangleCount ?? 0,
+      };
+    }
+
+    if (parts.length === 0) {
+      throw new ModelCompatibilityError(
+        `Model '${modelId}' produced no renderable geometry components.`
+      );
+    }
+
+    // Populate backwards-compatible head/body views when present
+    let decodedHead: DecodedCharacterMesh['head'] | undefined;
+    const headComp = components.head;
+    if (
+      headComp &&
+      headComp.meshes.bust &&
+      headComp.meshes.leftEar &&
+      headComp.meshes.rightEar &&
+      headComp.meshes.leftBrow &&
+      headComp.meshes.rightBrow &&
+      headComp.meshes.leftLash &&
+      headComp.meshes.rightLash &&
+      headComp.metadata.leftEye &&
+      headComp.metadata.rightEye
+    ) {
+      const leftEye = headComp.metadata.leftEye as RawEyeTransform;
+      const rightEye = headComp.metadata.rightEye as RawEyeTransform;
+      decodedHead = {
+        bust: headComp.meshes.bust,
+        leftEar: headComp.meshes.leftEar,
+        rightEar: headComp.meshes.rightEar,
+        leftBrow: headComp.meshes.leftBrow,
+        rightBrow: headComp.meshes.rightBrow,
+        leftLash: headComp.meshes.leftLash,
+        rightLash: headComp.meshes.rightLash,
+        leftEye: {
+          position: new THREE.Vector3(...leftEye.position),
+          radius: leftEye.radius,
+        },
+        rightEye: {
+          position: new THREE.Vector3(...rightEye.position),
+          radius: rightEye.radius,
+        },
+        bustBottomY:
+          typeof headComp.metadata.bustBottomY === 'number'
+            ? headComp.metadata.bustBottomY
+            : raw.groundY,
+      };
+    }
+
+    let decodedBody: DecodedCharacterMesh['body'] | undefined;
+    const bodyComp = components.body;
+    if (
+      bodyComp &&
+      bodyComp.meshes.torso &&
+      bodyComp.meshes.leftArm &&
+      bodyComp.meshes.rightArm &&
+      bodyComp.meshes.leftLeg &&
+      bodyComp.meshes.rightLeg
+    ) {
+      decodedBody = {
+        torso: bodyComp.meshes.torso,
+        leftArm: bodyComp.meshes.leftArm,
+        rightArm: bodyComp.meshes.rightArm,
+        leftLeg: bodyComp.meshes.leftLeg,
+        rightLeg: bodyComp.meshes.rightLeg,
+        soleY:
+          typeof bodyComp.metadata.soleY === 'number' ? bodyComp.metadata.soleY : raw.groundY,
+        topY: typeof bodyComp.metadata.topY === 'number' ? bodyComp.metadata.topY : 0,
+      };
+    }
+
+    return {
+      modelId,
+      modelVersion: raw.modelVersion,
+      resolution: raw.resolution,
+      includeBody: Boolean(raw.includeBody ?? Boolean(components.body)),
+      vertexCount: raw.vertexCount,
+      triangleCount: raw.triangleCount,
+      groundY: raw.groundY,
+      generationMs: raw.generationMs,
+      components,
+      parts,
+      cacheHits: raw.cacheHits,
+      cacheMisses: raw.cacheMisses,
+      head: decodedHead,
+      body: decodedBody,
+      dispose: disposeAll,
+    };
+  } catch (err) {
+    disposeAll();
+    throw err;
+  }
+}
+
+export async function generateModelMesh(
+  request: ModelGenerationRequest,
+  signal?: AbortSignal
+): Promise<DecodedModelMesh> {
+  if (!request.modelId) {
+    throw new Error('Model ID is required for mesh generation.');
+  }
+  const payload: Record<string, unknown> = {
+    resolution: request.resolution,
+    values: request.values,
+  };
+  if (Array.isArray(request.components) && request.components.length > 0) {
+    payload.components = request.components;
+  }
+  if (typeof request.includeBody === 'boolean') {
+    payload.includeBody = request.includeBody;
+  }
+  if (request.face) {
+    payload.face = request.face;
+  }
+  if (request.body) {
+    payload.body = request.body;
+  }
+  if (typeof request.lipColor === 'string') {
+    payload.lipColor = request.lipColor;
+  }
+  if (typeof request.lipIntensity === 'number') {
+    payload.lipIntensity = request.lipIntensity;
+  }
+  if (typeof request.skinTone === 'string') {
+    payload.skinTone = request.skinTone;
+  }
+
+  const data = await apiRequest<RawGenerateModelResponse>(
+    `/api/models/${encodeURIComponent(request.modelId)}/generate`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      signal,
+    }
+  );
+  return decodeGeneratedModelResponse(data, request.modelId);
 }
 
 export async function generateCharacterMesh(
@@ -412,7 +975,7 @@ export async function generateCharacterMesh(
   signal?: AbortSignal
 ): Promise<DecodedCharacterMesh> {
   const modelId = params.modelId || 'human';
-  const data = await apiRequest<GenerateMeshResponse>(
+  const data = await apiRequest<RawGenerateModelResponse>(
     `/api/models/${encodeURIComponent(modelId)}/generate`,
     {
       method: 'POST',
@@ -421,40 +984,20 @@ export async function generateCharacterMesh(
     }
   );
 
+  const decoded = decodeGeneratedModelResponse(data, modelId);
+  if (!decoded.head) {
+    decoded.dispose();
+    throw new ModelCompatibilityError(
+      `Model '${modelId}' did not return a legacy head component.`
+    );
+  }
   return {
-    vertexCount: data.vertexCount,
-    triangleCount: data.triangleCount,
-    groundY: data.groundY,
-    generationMs: data.generationMs,
-    head: {
-      bust: buildBufferGeometry(data.head.bust),
-      leftEar: buildBufferGeometry(data.head.leftEar),
-      rightEar: buildBufferGeometry(data.head.rightEar),
-      leftBrow: buildBufferGeometry(data.head.leftBrow),
-      rightBrow: buildBufferGeometry(data.head.rightBrow),
-      leftLash: buildBufferGeometry(data.head.leftLash),
-      rightLash: buildBufferGeometry(data.head.rightLash),
-      leftEye: {
-        position: new THREE.Vector3(...data.head.leftEye.position),
-        radius: data.head.leftEye.radius,
-      },
-      rightEye: {
-        position: new THREE.Vector3(...data.head.rightEye.position),
-        radius: data.head.rightEye.radius,
-      },
-      bustBottomY: data.head.bustBottomY,
-    },
-    body: data.body
-      ? {
-          torso: buildBufferGeometry(data.body.torso),
-          leftArm: buildBufferGeometry(data.body.leftArm),
-          rightArm: buildBufferGeometry(data.body.rightArm),
-          leftLeg: buildBufferGeometry(data.body.leftLeg),
-          rightLeg: buildBufferGeometry(data.body.rightLeg),
-          soleY: data.body.soleY,
-          topY: data.body.topY,
-        }
-      : undefined,
+    vertexCount: decoded.vertexCount,
+    triangleCount: decoded.triangleCount,
+    groundY: decoded.groundY,
+    generationMs: decoded.generationMs,
+    head: decoded.head,
+    body: decoded.body,
   };
 }
 
@@ -510,16 +1053,20 @@ export interface ExportStats {
   approxMB: number;
 }
 
+export interface ModelExportStatsRequest {
+  modelId?: string;
+  resolution: MeshResolution;
+  components?: string[];
+  values?: Record<string, ModelParameterValue>;
+  includeBody?: boolean;
+  includeEars?: boolean;
+  includeEyes?: boolean;
+  includeBrows?: boolean;
+  includeLashes?: boolean;
+}
+
 export async function estimateExportOnBackend(
-  params: {
-    modelId?: string;
-    resolution: MeshResolution;
-    includeBody: boolean;
-    includeEars: boolean;
-    includeEyes: boolean;
-    includeBrows: boolean;
-    includeLashes: boolean;
-  },
+  params: ModelExportStatsRequest,
   signal?: AbortSignal
 ): Promise<ExportStats> {
   const modelId = params.modelId || 'human';
@@ -540,26 +1087,33 @@ export interface ObjExportResponse {
   byteSize: number;
 }
 
-export async function exportObjOnBackend(params: {
+export interface ModelExportObjRequest {
   modelId?: string;
-  face: FaceParams;
-  body: BodyParams;
+  face?: FaceParams;
+  body?: BodyParams;
   values?: Record<string, ModelParameterValue>;
   resolution: MeshResolution;
-  includeBody: boolean;
-  includeEars: boolean;
-  includeEyes: boolean;
-  includeBrows: boolean;
-  includeLashes: boolean;
+  components?: string[];
+  includeBody?: boolean;
+  includeEars?: boolean;
+  includeEyes?: boolean;
+  includeBrows?: boolean;
+  includeLashes?: boolean;
   includeMtl: boolean;
   filename: string;
-}): Promise<ObjExportResponse> {
+}
+
+export async function exportObjOnBackend(
+  params: ModelExportObjRequest,
+  signal?: AbortSignal
+): Promise<ObjExportResponse> {
   const modelId = params.modelId || 'human';
   return apiRequest<ObjExportResponse>(
     `/api/models/${encodeURIComponent(modelId)}/export/obj`,
     {
       method: 'POST',
       body: JSON.stringify(params),
+      signal,
     }
   );
 }

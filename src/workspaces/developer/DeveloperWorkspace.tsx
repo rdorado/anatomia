@@ -1,8 +1,23 @@
+import ModelSelector from '../../components/ModelSelector';
+import type {
+  ModelCatalogError,
+  ModelDetail,
+  ModelSummary,
+} from '../../api/backendClient';
 import DeveloperToolbar from './DeveloperToolbar';
+import ModelInspector from './ModelInspector';
 import type { DeveloperWorkspaceState } from './DeveloperWorkspaceState';
 
 interface DeveloperWorkspaceProps {
   state: DeveloperWorkspaceState;
+  catalogModels?: ModelSummary[];
+  catalogErrors?: ModelCatalogError[];
+  catalogLoading?: boolean;
+  catalogError?: string | null;
+  selectedModelDetail?: ModelDetail | null;
+  selectedModelLoading?: boolean;
+  selectedModelError?: string | null;
+  onSelectModel?: (modelId: string) => void;
   onUpdateState?: (next: DeveloperWorkspaceState) => void;
 }
 
@@ -50,7 +65,24 @@ const PLANNED_MODULES: readonly PlannedModuleItem[] = [
   },
 ] as const;
 
-export default function DeveloperWorkspace({ state }: DeveloperWorkspaceProps) {
+export default function DeveloperWorkspace({
+  state,
+  catalogModels = [],
+  catalogErrors = [],
+  catalogLoading = false,
+  catalogError = null,
+  selectedModelDetail = null,
+  selectedModelLoading = false,
+  selectedModelError = null,
+  onSelectModel,
+}: DeveloperWorkspaceProps) {
+  const selectedSummary = state.selectedModelId
+    ? catalogModels.find((m) => m.modelId === state.selectedModelId) ?? null
+    : null;
+  const selectedCatalogError = state.selectedModelId
+    ? catalogErrors.find((e) => e.modelId === state.selectedModelId) ?? null
+    : null;
+
   return (
     <section
       aria-label="Developer Mode workspace"
@@ -76,11 +108,36 @@ export default function DeveloperWorkspace({ state }: DeveloperWorkspaceProps) {
           </div>
         </div>
 
-        {/* Side Placeholder Panel for Future Developer Tools */}
+        {/* Side Panel: Shared Model Selector, Model Inspector & Planned Developer Tools */}
         <aside
           aria-label="Planned developer modules"
-          className="pointer-events-auto studio-scroll flex w-80 max-w-[90vw] shrink-0 flex-col overflow-y-auto border-l border-white/10 bg-[#191b1f]/90 p-5 backdrop-blur-md"
+          className="pointer-events-auto studio-scroll flex w-80 sm:w-96 max-w-[90vw] shrink-0 flex-col overflow-y-auto border-l border-white/10 bg-[#191b1f]/90 p-5 backdrop-blur-md"
         >
+          <div className="border-b border-white/10 pb-4 mb-4">
+            <ModelSelector
+              id="developer-model-selector"
+              workspace="developer"
+              models={catalogModels}
+              catalogErrors={catalogErrors}
+              selectedModelId={state.selectedModelId}
+              onSelectModel={(modelId) => onSelectModel?.(modelId)}
+              loading={catalogLoading}
+              error={catalogError}
+              selectionError={state.selectionError}
+              allowEmptySelection
+            />
+          </div>
+
+          <ModelInspector
+            selectedModelId={state.selectedModelId}
+            summary={selectedSummary}
+            detail={selectedModelDetail}
+            catalogError={selectedCatalogError}
+            selectionError={state.selectionError}
+            loading={selectedModelLoading}
+            error={selectedModelError}
+          />
+
           <div className="border-b border-white/10 pb-3">
             <h2 className="font-display text-xs font-semibold uppercase tracking-wider text-[#d98a5c]">
               Planned Tools

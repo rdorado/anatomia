@@ -19,35 +19,49 @@ flowchart TD
 
 ## Key Modules
 
-### `src/App.tsx` & `src/workspaces/modelSelectionState.ts`
+### `src/App.tsx`, `src/workspaces/modelSelectionState.ts` & `src/workspaces/sculpt/modelParameters.ts`
 - Loads the model catalog via `fetchModelCatalog()` (ANAT-201) into `catalogState` without blocking initial `human` sculpting.
 - Maintains independent model selection state per workspace using pure React state helpers (`src/workspaces/modelSelectionState.ts`):
-  - **Sculpt:** `sculptSelection` (`selectedModelId` defaulting to `'human'`, `error`, and `byModelId[modelId]` storing `face`, `body`, `extraValues`, `history`/`future` capped at 25 snapshots, `sculptMode`, `activeCategory`, `appearance`, `resolution`, `customPresets`, and `meshStats`). Published-only validation protects Sculpt selection while keeping current state intact on invalid/missing/unavailable IDs.
+  - **Sculpt:** `sculptSelection` (`selectedModelId` defaulting to `'human'`, `error`, and `byModelId[modelId]` storing schema-scoped `values`, `schemaInitialized`, `face`, `body`, `extraValues`, `history`/`future` capped at 25 deep-cloned snapshots, `sculptMode`, `activeCategory`, `appearance`, `resolution`, `customPresets`, and `meshStats`). Published-only validation protects Sculpt selection while keeping current state intact on invalid/missing/unavailable IDs.
   - **Developer:** `developerState` (`selectedModelId` defaulting to `null`, `selectionError`, allowing draft/deprecated models without affecting Sculpt or `Viewport3D`).
-- Caches `ModelDetail` objects in `modelDetailsById` and preserves `extraValues` object references via `mergeMissingExtraDefaults()` so loading metadata or switching workspaces never triggers unnecessary geometry regeneration.
-- Coalesces continuous slider drags into a single undo snapshot (`450ms` timer, cleared on model switch) scoped to the target `modelId`; async randomize/preset handlers also write back to their captured `modelId`.
-- Registers Sculpt-scoped keyboard shortcuts (`1`–`5` cameras, `H` dock toggle, `Ctrl/Cmd+Z` undo, `Ctrl/Cmd+Shift+Z` redo, `Esc` close export dialog), ignoring keys while typing in inputs/textareas.
-- Renders a 3-zone floating top header (`Anatomia` wordmark + `WorkspaceSelector` | 5 camera buttons in Sculpt | `Export OBJ` button in Sculpt). No visible model selector UI is rendered yet (deferred to ANAT-203/204).
+- Caches `ModelDetail` objects in `modelDetailsById` and guards async Sculpt schema loads with `createAsyncRequestGuard()` (`src/workspaces/sculpt/modelParameters.ts`) so stale responses from rapid model switches cannot overwrite the active model's loading/error/selection state.
+- Applies loaded schemas via `applySchemaToSculptCustomization()` (strictly schema-scoped `initializeModelParameterValues()`, preventing parameter leakage across models while keeping `face`/`body`/`extraValues` object references stable on initial human load so `Viewport3D` does not regenerate unnecessarily).
+- Routes dynamic control edits through `handleChangeParam()` → `setSculptParameterValue()` (validating via `validateParameterValue()` and mirroring into `face`/`body` only for human-compatible models), resolves arbitrary mode/category transitions dynamically in `handleSelectMode()`, and scopes drag snapshots, undo/redo, resets, presets, and randomization to the captured `modelId`.
+- Registers Sculpt-scoped keyboard shortcuts (`1`–`5` cameras, `H` dock toggle, `Ctrl/Cmd+Z` undo, `Ctrl/Cmd+Shift+Z` redo, `Esc` close export dialog), ignoring keys while typing in inputs, textareas, or focused `<select>` elements.
+- Tracks `catalogLoading`, `catalogError`, `sculptDetailLoading`, and `sculptDetailError` and wires the shared `ModelSelector` independently into both `SculptWorkspace` and `DeveloperWorkspace`.
 
-### `src/api/backendClient.ts` (557 lines)
+### `src/components/ModelSelector.tsx`
+- Reusable accessible `<select>`-based model selector populated strictly from `fetchModelCatalog()` responses (zero hardcoded model IDs or names).
+- **Sculpt Mode (`workspace="sculpt"`):** Filters strictly to `published` and available models, bound to `sculptSelection.selectedModelId` / `handleSelectSculptModel`.
+- **Developer Mode (`workspace="developer"`):** Lists all supported statuses (`published`, `draft`, `deprecated`) plus disabled unavailable models and controlled catalog errors (`plugin_unavailable`, `invalid_model`, `duplicate_model_id`), bound to `developerState.selectedModelId` / `handleSelectDeveloperModel`.
+- Displays model name, version, status (in Developer Mode), and unavailable/error state; handles loading (`aria-busy`), empty catalog, API errors (`role="alert"`), and invalid selections (`aria-invalid`) with visible `focus-visible` rings.
+
+### `src/workspaces/developer/ModelInspector.tsx`
+- Strictly read-only metadata inspector embedded in `DeveloperWorkspace`, bound to `developerState.selectedModelId` and fed by an isolated `developerDetailsById` cache in `src/App.tsx` via `fetchModelDetail()` (`GET /api/models/{id}`).
+- Displays model name, model ID, version, description, publication status, family plugin, origin (packaged/user-defined when provided), available components (name, ID, plugin, dependencies, supported capabilities), parameter categories with counts, and model capabilities.
+- Handles no-selection, loading (`aria-busy`), missing optional metadata fallbacks, invalid/missing model errors, unavailable plugins, and backend API errors (`role="alert"`) without touching Sculpt state or `Viewport3D`.
+
+### `src/api/backendClient.ts` & `src/workspaces/sculpt/modelGeneration.ts`
 - Resolves backend base URL once via `getBackendBaseUrl()`:
   - In Electron: calls `window.electronAPI.getBackendUrl()` (`http://127.0.0.1:<port>`).
   - In web mode: uses empty string `''` (relative `/api/...` proxied by `server.ts`).
-- Provides typed fetch helpers: `fetchModels`, `fetchModelDetail`, `fetchModelParameters`, `fetchModelComponents`, `fetchModelPresets`, `fetchCustomPresets`, `createCustomPreset`, `removeCustomPreset`, `randomizeOnBackend`, `estimateExportOnBackend`, `exportObjOnBackend`, `generateCharacterMesh`.
-- Decodes base64-encoded little-endian `Float32Array` (`positions`, `uvs`, `normals`, `colors`) and `Uint32Array` (`indices`) buffers into `THREE.BufferGeometry` instances (`buildBufferGeometry()`).
+- Provides typed fetch helpers: `fetchModelCatalog`, `fetchModels`, `fetchModelDetail`, `fetchModelParameters`, `fetchModelComponents`, `fetchModelPresets`, `fetchCustomPresets`, `createCustomPreset`, `removeCustomPreset`, `randomizeOnBackend`, `estimateExportOnBackend`, `exportObjOnBackend`, `generateModelMesh`, and legacy-compatible `generateCharacterMesh`.
+- Decodes base64-encoded little-endian `Float32Array` (`positions`, `uvs`, `normals`, `colors`) and `Uint32Array` (`indices`) buffers via `buildBufferGeometry()` and `decodeGeneratedModelResponse()` into a model-independent `DecodedModelMesh` (`components`, normalized `parts[]` with `id`, `geometry` or `sphere` primitive, `transform`, `materialRef`, `visibilityKey`, `wireframeOverlay`, `metadata`, optional backwards-compatible `head`/`body`, and `dispose()`), raising `ModelCompatibilityError` on invalid/empty buffers or unsupported primitives.
+- `src/workspaces/sculpt/modelGeneration.ts` provides pure, model-aware helpers: `buildModelGenerationRequest()` (strictly schema-scoped `values`, zero human default leakage, defers non-human requests until schema loads), `buildGenerationCacheKey()`, `resolvePartMaterialSlot()`, `validateDecodedModelCompatibility()`, `resolveComponentsWithDependencies()`, `buildExportStatsRequest()`, `buildModelExportRequest()`, and `getDefaultExportFilename()`.
 - `saveExportResult()` writes via `window.electronAPI.saveExportFiles` (native dialog) in Electron or triggers Blob `<a download>` in browsers (`.mtl` delayed by `200ms`).
 
-### `src/components/Viewport3D.tsx` (887 lines)
+### `src/components/Viewport3D.tsx`
 - Initializes WebGL renderer (`ACESFilmicToneMapping`, `SRGBColorSpace`, exposure `1.08`, `PCFSoftShadowMap`), `OrbitControls` with damping, and procedural `RoomEnvironment` IBL via `PMREMGenerator`.
 - **Lighting rig:** hemisphere light, shadow-casting key directional light (re-targeted dynamically between head bust and full body bounds), fill, rim, bounce directional lights, and (on hardware GL) a `RectAreaLight` softbox.
 - **Software GL detection (`detectSoftwareGL()`):** Checks `WEBGL_debug_renderer_info` for `SwiftShader|llvmpipe|softpipe|Software|Basic Render`. When detected, disables antialiasing, shadow maps, `RectAreaLight`, and damping, uses pixel ratio `1`, snaps camera presets immediately, and throttles frames via `gl.fenceSync` polling.
 - **On-demand rendering:** Renders only when `requestRender()` is triggered by camera transitions, orbit interaction, resize, appearance updates, or geometry swaps.
-- **Reactive geometry fetching:**
-  - Initial mount fetches immediately (`immediate = true`).
-  - Subsequent changes to `modelId`, `face`, `body`, `extraValues`, `resolution`, `showBody`, `lipColor`, `lipIntensity`, or `skinTone` debounce for `65ms` and cancel in-flight requests via `AbortController`.
-  - Disposes superseded `THREE.BufferGeometry` buffers and aborted responses immediately to avoid GPU memory leaks.
-- **Eye rendering:** Uses a shared unit `SphereGeometry(1, 28, 28)` rotated `-Math.PI / 2` around Y, positioned and scaled from `head.leftEye` / `head.rightEye` transforms. Note subtle fixed yaw rotations (`+0.035` / `-0.035` rad).
-- Handles `webglcontextlost` / `webglcontextrestored` overlays and displays backend fetch errors in a top banner.
+- **Model-aware dynamic component rendering & async safety:**
+  - Mounts and disposes Three.js meshes dynamically from `DecodedModelMesh.parts` (applying per-part `transform`, resolving `primary`/`hair`/`eye` material slots, and syncing component visibility & wireframe overlays without hardcoding human mesh variables).
+  - On `modelId` switch, immediately aborts in-flight requests, clears stale meshes from the previous model, invalidates request deduplication keys, and rebuilds immediately once the new model's schema is ready.
+  - Guards async generation responses with `AbortController` + `createAsyncRequestGuard()` so stale responses from a previous model or parameter state are disposed and ignored; deduplicates no-op re-renders with `buildGenerationCacheKey()`.
+  - Validates compatibility (`validateDecodedModelCompatibility()`) and displays a `role="alert"` compatibility error banner if a model returns unsupported geometry or materials.
+- **Eye rendering:** Reuses a shared unit `SphereGeometry(1, 28, 28)` rotated `-Math.PI / 2` around Y for `primitive.kind === 'sphere'` parts (`head.leftEye`/`head.rightEye` with `+0.035` / `-0.035` rad yaw).
+- Handles `webglcontextlost` / `webglcontextrestored` overlays and displays backend/compatibility errors in a top `role="alert"` banner.
 
 ### `src/three/materials.ts` (408 lines)
 - Deterministically generates four `256×256` procedural `CanvasTexture` maps using a `mulberry32` PRNG:
@@ -58,26 +72,26 @@ flowchart TD
 - `createEyeTexture(irisHex, maxAnisotropy)` generates a `512×512` eye albedo texture with sclera, limbal ring, radial iris crypts, collarette, and subtle upper-lid shadow.
 - Material factories (`createHeadMaterial`, `createEyeMaterial`, `createHairMaterial`) support 6 finishes: `clay`, `plaster`, `skin`, `graphite`, `bronze`, and `normals`.
 
-### `src/components/ControlDock.tsx` (907 lines)
-- Schema-driven collapsible bottom sculpting dock that consumes `ModelDetail` with static fallback arrays from `src/types/faceParams.ts`.
-- Drives modes, category tabs, parameter controls (via `SchemaParameterControl`), material finishes, skin/iris/hair/lip palettes, resolution buttons, and built-in/custom presets from `ModelDetail`.
-- Gates visibility toggles (`showBody`, `showEyes`, `showBrows`, `showLashes`, `showEars`) and lip tint controls from component capabilities.
-- Note: Several top-level manifest capabilities (`genderQuickSelect`, `randomization`, `presets`, `customPresets`, `symmetry`, `materials`, `resolution`, `componentVisibility`) are **not yet checked** in `ControlDock.tsx` (see [TECHNICAL_DEBT.md](../project/TECHNICAL_DEBT.md)).
+### `src/components/ControlDock.tsx`
+- Model-aware, schema-driven collapsible bottom sculpting dock consuming `ModelDetail`, `selectedModelId`, `parameterValues`, `schemaLoading`, and `schemaError` via helpers in `src/workspaces/sculpt/modelParameters.ts`.
+- Dynamically renders arbitrary model modes (`getModelModes()`), mode-scoped categories (`getCategoriesForMode()`), and component-/visibility-filtered parameters (`getVisibleParametersForCategory()`) through `SchemaParameterControl` without filtering to human mode IDs (`face`/`body`/`surface`).
+- Restricts static human fallbacks (`STATIC_PARAM_SCHEMAS`, `HUMAN_FALLBACK_MODES`, `BUILT_IN_PRESETS`, `SKIN_TONES`/`IRIS_COLORS`/`HAIR_COLORS`/`LIP_COLORS`) strictly to the human model before its detail loads; non-human models show accessible loading (`role="status"`, `aria-busy="true"`) or error (`role="alert"`) states instead of leaking human sliders or presets.
+- Capability-gates `genderQuickSelect` (requiring a declared `gender` parameter), `presets`, `customPresets`, `randomization`, `fullBody`, `lipTint` (requiring a `head` component), and `head` visibility toggles (`showEyes`, `showBrows`, `showLashes`, `showEars`).
 
-### `src/components/SchemaParameterControl.tsx` (289 lines)
+### `src/components/SchemaParameterControl.tsx`
 - Renders controls dynamically by `ParameterSchema.type`:
   - `float` / `integer`: range slider (`studio-slider` CSS class) with `leftLabel`/`rightLabel`, tooltip, modified highlight, and double-click reset.
-  - `boolean`: toggle switch.
-  - `enum`: segmented control (`<= 3` options) or `<select>` (`> 3` options). *(Known mismatch with backend `options` shape — see [TECHNICAL_DEBT.md](../project/TECHNICAL_DEBT.md).)*
+  - `boolean`: toggle switch (`role="switch"`).
+  - `enum`: segmented control (`<= 3` options) or `<select>` (`> 3` options) using canonical `{ value, label }` options.
   - `color`: hex readout + native `<input type="color">`.
-  - `vector`: numeric grid (`X/Y/Z/W`).
+  - `vector`: numeric grid honoring `def.vectorSize` (2/3/4 axes `X/Y/Z/W`) with per-axis `aria-label` and `min`/`max` clamping.
   - `string`: text input.
-- Exports `isParameterVisible(def, allValues)` for `visibleWhen` conditional display (supports scalar equality and array membership).
+- Exports `isParameterVisible(def, allValues)` for `visibleWhen` conditional display (supports scalar equality, array membership, and structured operator rules `{ equals, not, in, min, max }`).
 
-### `src/components/ExportModal.tsx` (445 lines)
-- Capability-gated export dialog for filename, scope (`Head Bust` vs `Full Character`), mesh density (from `modelDetail.resolutions`), sub-mesh checkboxes (`ears`, `eyes`, `brows`, `lashes`), and companion `.mtl` toggle.
-- Fetches live vertex/triangle/MB estimates via `POST /api/models/{id}/stats` (aborted on change/close).
-- Runs `POST /api/models/{id}/export/obj`, saves via Electron native dialog or browser download, and offers a `Show` button calling `window.electronAPI.revealFile()` in Electron.
+### `src/components/ExportModal.tsx`
+- Model-aware, capability-gated export dialog bound to `selectedModelId`, `modelDetail`, and schema-scoped `parameterValues` via `buildExportStatsRequest()` and `buildModelExportRequest()`.
+- Displays active model label & version, model-appropriate default filename, mesh density (from `modelDetail.resolutions`), human sub-mesh options (`Head Bust`/`Full Character`, `ears`, `eyes`, `brows`, `lashes`) for human-compatible models OR schema-driven component checkboxes (with dependency resolution and required badges) for non-human models, and capability-gated `.mtl` / `exportObj` controls.
+- Fetches live vertex/triangle/MB estimates via `POST /api/models/{id}/stats` and exports via `POST /api/models/{id}/export/obj` with `AbortController` + `createAsyncRequestGuard()` so switching models cancels and discards stale export requests. Saves via Electron native dialog or browser download, and offers a `Show` button calling `window.electronAPI.revealFile()` in Electron.
 
 ### `src/types/faceParams.ts` (704 lines) & `src/types/electron.d.ts` (35 lines)
 - `faceParams.ts` defines TypeScript interfaces (`FaceParams`, `BodyParams`, `MaterialAppearance`, etc.) plus static fallback defaults, slider metadata, palettes, and presets used before `ModelDetail` finishes loading (or if metadata fetch fails).

@@ -30,6 +30,13 @@ class ComponentOutput:
     vertex_count: int = 0
     triangle_count: int = 0
 
+    def __post_init__(self) -> None:
+        if self.meshes:
+            if self.vertex_count == 0:
+                self.vertex_count = sum(m.vertex_count for m in self.meshes.values())
+            if self.triangle_count == 0:
+                self.triangle_count = sum(m.triangle_count for m in self.meshes.values())
+
 
 class ComponentPlugin(ABC):
     """Trusted Python plugin generating a single model component."""

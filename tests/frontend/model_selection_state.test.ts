@@ -337,10 +337,15 @@ describe('Workspace-specific model selection state (ANAT-202)', () => {
           onDeletePreset: noop,
           meshStats: active.meshStats,
         }),
-        developerWorkspace: React.createElement(DeveloperWorkspace, { state: devState }),
+        developerWorkspace: React.createElement(DeveloperWorkspace, {
+          state: devState,
+          catalogModels: SYNTHETIC_CATALOG.models,
+          catalogErrors: SYNTHETIC_CATALOG.errors,
+          onSelectModel: noop,
+        }),
       })
     );
-    assert.doesNotMatch(html, /<select\b/i);
+    assert.match(html, /id="developer-model-selector"/);
 
     // App.tsx passes activeModelId (Sculpt) — never developerState.selectedModelId — to Viewport3D
     const appSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf8');

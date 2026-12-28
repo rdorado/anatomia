@@ -39,6 +39,7 @@ Loaded and validated by `load_model_definition(model_dir)` and cached by `ModelL
 - Every parameter requires `category` (validated against declared categories) and `label`, and its `id` must be a valid Python identifier (`isidentifier()`).
 - `sanitize(value)` enforces type coercion, finite checks, min/max clamping, enum allow-lists, `#RRGGBB` color regex, vector length, and 128-char string truncation.
 - `affectsComponents` is validated against loaded component IDs in `load_model_definition()`.
+- **Frontend schema binding (`ANAT-205`):** `src/workspaces/sculpt/modelParameters.ts` mirrors all 7 parameter types via `validateParameterValue()` and `initializeModelParameterValues()` (stripping keys absent from the active model's schema so parameters never leak across models), resolves arbitrary `modes` (supporting `defaultCategory` and optional `showBody`) and `categories` without restricting to human IDs, filters parameters by declared `components`, and evaluates `visibleWhen` scalar, array, and operator rules (`equals`, `not`, `in`, `min`, `max`).
 
 #### Current `human` Parameter Inventory (verified via `ModelLoader`)
 - **Total:** `78` parameters (all `type: float`), `12` categories.

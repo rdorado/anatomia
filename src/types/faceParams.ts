@@ -1,6 +1,8 @@
 export type GenderPresentation = 'feminine' | 'androgynous' | 'masculine';
 
-export type SculptMode = 'face' | 'body' | 'surface';
+export type HumanSculptMode = 'face' | 'body' | 'surface';
+
+export type SculptMode = HumanSculptMode | (string & {});
 
 export type MaterialFinish =
   | 'clay'
@@ -31,7 +33,7 @@ export type FaceCategory =
 
 export type BodyCategory = 'build' | 'torso' | 'arms' | 'legs';
 
-export type ControlCategory = FaceCategory | BodyCategory | 'surface';
+export type ControlCategory = FaceCategory | BodyCategory | 'surface' | (string & {});
 
 export interface FaceParams {
   // Identity

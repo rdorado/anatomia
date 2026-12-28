@@ -24,6 +24,17 @@ export function isParameterVisible(
     const actual = allValues[depKey];
     if (Array.isArray(expected)) {
       if (!expected.includes(actual)) return false;
+    } else if (expected !== null && typeof expected === 'object') {
+      const rule = expected as Record<string, unknown>;
+      if ('equals' in rule && actual !== rule.equals) return false;
+      if ('not' in rule && actual === rule.not) return false;
+      if ('in' in rule && Array.isArray(rule.in) && !rule.in.includes(actual)) return false;
+      if ('min' in rule && typeof rule.min === 'number') {
+        if (typeof actual !== 'number' || actual < rule.min) return false;
+      }
+      if ('max' in rule && typeof rule.max === 'number') {
+        if (typeof actual !== 'number' || actual > rule.max) return false;
+      }
     } else if (actual !== expected) {
       return false;
     }
@@ -178,12 +189,21 @@ export default function SchemaParameterControl({
   }
 
   if (def.type === 'vector') {
-    const arr = Array.isArray(value)
-      ? value
-      : Array.isArray(def.default)
-        ? def.default
-        : [0, 0, 0];
+    const defaultArr = Array.isArray(def.default) ? def.default : [0, 0, 0];
+    const targetSize =
+      typeof def.vectorSize === 'number' && def.vectorSize > 0
+        ? Math.floor(def.vectorSize)
+        : defaultArr.length || 3;
+    const rawArr = Array.isArray(value) ? value : defaultArr;
+    const arr = Array.from({ length: targetSize }, (_, i) => {
+      const v = rawArr[i];
+      if (typeof v === 'number' && Number.isFinite(v)) return v;
+      const d = defaultArr[i];
+      return typeof d === 'number' && Number.isFinite(d) ? d : 0;
+    });
     const axisLabels = ['X', 'Y', 'Z', 'W'];
+    const gridColsClass =
+      targetSize === 2 ? 'grid-cols-2' : targetSize >= 4 ? 'grid-cols-4' : 'grid-cols-3';
     return (
       <div className="flex flex-col gap-1 min-w-0">
         <span
@@ -193,17 +213,27 @@ export default function SchemaParameterControl({
         >
           {def.label}
         </span>
-        <div className="grid grid-cols-3 gap-1">
+        <div className={`grid ${gridColsClass} gap-1`}>
           {arr.map((comp, i) => (
-            <label key={i} className="flex items-center gap-1 rounded bg-[#111216] border border-white/10 px-1.5 py-0.5">
+            <label
+              key={i}
+              className="flex items-center gap-1 rounded bg-[#111216] border border-white/10 px-1.5 py-0.5"
+            >
               <span className="text-[9px] text-[#6d7380]">{axisLabels[i] ?? i}</span>
               <input
                 type="number"
+                aria-label={`${def.label} ${axisLabels[i] ?? i}`}
+                min={def.min}
+                max={def.max}
                 step={def.step ?? 0.01}
                 value={comp}
                 onChange={(e) => {
                   const next = [...arr];
-                  next[i] = parseFloat(e.target.value) || 0;
+                  let parsed = parseFloat(e.target.value);
+                  if (!Number.isFinite(parsed)) parsed = 0;
+                  if (typeof def.min === 'number') parsed = Math.max(def.min, parsed);
+                  if (typeof def.max === 'number') parsed = Math.min(def.max, parsed);
+                  next[i] = parsed;
                   onChange(next);
                 }}
                 className="w-full bg-transparent text-[11px] font-mono text-[#eceef2] focus:outline-none"

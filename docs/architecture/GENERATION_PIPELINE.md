@@ -15,13 +15,13 @@ sequenceDiagram
   participant Head as HumanHeadPlugin
   participant Body as HumanBodyPlugin
 
-  UI->>VP: Updated face/body/extra/appearance/resolution
-  VP->>VP: Debounce 65ms (skip on initial mount) + Abort previous
-  VP->>Client: generateCharacterMesh(...)
-  Client->>API: POST /api/models/human/generate
+  UI->>VP: Updated modelId/modelDetail/values/appearance/resolution
+  VP->>VP: Invalidate on model switch, dedupe key, 65ms debounce + AbortController + async guard
+  VP->>Client: generateModelMesh(buildModelGenerationRequest(...))
+  Client->>API: POST /api/models/{modelId}/generate
   API->>API: Merge face < body < values & sanitize
   API->>Comp: generate(model, values, GenerationOptions)
-  Comp->>Comp: Resolve deps & topological order [head, body]
+  Comp->>Comp: Resolve deps & topological order
 
   alt Head cache miss
     Comp->>Head: generate(model, params, options, {})
@@ -49,9 +49,9 @@ sequenceDiagram
 
   Comp-->>API: AssemblyResult (cacheHits, cacheMisses, groundY, ms)
   API->>API: Pack Float32/Uint32 arrays as base64 payloads
-  API-->>Client: JSON response (components + legacy head/body)
-  Client->>VP: Decoded THREE.BufferGeometry meshes
-  VP->>VP: Dispose old geometries, swap, re-ground floor, requestRender()
+  API-->>Client: JSON response (components + optional legacy head/body)
+  Client->>VP: DecodedModelMesh (components + normalized parts + dispose())
+  VP->>VP: Validate compatibility, dispose old meshes, mount parts/transforms, re-ground floor, requestRender()
 ```
 
 ## Procedural Geometry Systems (What Actually Exists)
@@ -73,7 +73,7 @@ sequenceDiagram
 - **Torso (`_build_torso`):** 9-station Catmull-Rom loft (`LoftStation`) anchored directly to `neck_base.position` and `dimensions` (`rx`, `rzFront`, `rzBack`), deformed for clavicles, trapezius, pectorals, bust volume, waist/ribs, glutes, and pelvic cleft.
 - **Arms & Hands (`_build_arm`):** Lofted shoulder→elbow→wrist→palm tube plus 5 tapered articulated digits (4 fingers + thumb via `build_tapered_tube()`), merged via `merge_meshes()`.
 - **Legs & Feet (`_build_leg`):** Lofted hip→thigh→knee→calf→ankle→foot tube plus 5 tapered toes, merged via `merge_meshes()`.
-- **Grounding metadata:** Returns `soleY` and `topY` in `ComponentOutput.metadata`. `CompositionEngine` sets `ground_y = soleY` when `body` is present (else `head.bust.bbox_min[1]`).
+- **Grounding metadata:** Returns `soleY` and `topY` in `ComponentOutput.metadata`. `CompositionEngine` sets `ground_y = soleY` when `body` is present, else `head.bust.bbox_min[1]`, and falls back to the minimum `mesh.bbox_min[1]` across all generated component meshes for non-human models without `head`/`body`. `ComponentOutput.__post_init__` automatically sums `vertex_count` and `triangle_count` from `meshes` when omitted by a component plugin.
 
 ### 3. Shared Geometry Primitives (`python_backend/core/mesh.py`)
 - `MeshData` stores flat `array('f')` positions/uvs/normals/colors and `array('I')` triangle indices.
@@ -92,16 +92,19 @@ sequenceDiagram
 - **Practical effect:** Editing a body-only parameter (e.g., `waistWidth`, `armLength`) hits the cached `head` output and rebuilds only `body`. Editing a head parameter that shifts `neck_base` invalidates both `head` and `body`. *(Note: `height`, `muscleTone`, and `bodyWeight` are currently `scope: global`, so they also invalidate `head` — see [TECHNICAL_DEBT.md](../project/TECHNICAL_DEBT.md).)*
 
 ### 5. Wavefront OBJ & MTL Export (`services/generation_service.py`)
-`GenerationService.export_obj()`:
-1. Reuses `CompositionEngine.generate(..., use_cache=True)` so exporting the current viewport state hits the component cache when resolution/parameters match.
-2. Formats named objects (`Head_Neck` or `Head_Bust`, `Ear_Left/Right`, `Eye_Left/Right`, `Eyebrow_Left/Right`, `Eyelash_Left/Right`, `Torso`, `Arm_Left/Right`, `Leg_Left/Right`, plus fallback `{cid}_{meshName}` for custom families) with 1-based `v/vt/vn` indices and `5` decimal places.
-3. Generates eyeballs on demand using `build_uv_sphere(radius, eyeSegs, eyeSegs, position, -pi/2)`.
-4. Optionally writes `.mtl` definitions from `data/models/human/materials.yaml` (`mtl` section: `Skin_Sculpt`, `Eye_Surface`, `Hair_Sculpt`).
-5. **Known scope:** Vertex colors (e.g., lip tint) are **not** exported to `.obj`/`.mtl`; `.mtl` uses static YAML material colors rather than the active UI finish/skin/lip/hair swatches.
+`GenerationService.export_obj()` and `estimate_stats()`:
+1. Enforce `capabilities.exportObj` (raising `ValueError` → HTTP `400` when `false`) and gate `.mtl` emission by `capabilities.exportMtl`.
+2. Reuse `CompositionEngine.generate(..., use_cache=True)` so exporting the current viewport state hits the component cache when resolution/parameters match. When a custom `ModelFamilyPlugin` does not implement `estimate_export_stats()`, `estimate_stats()` falls back to cached `CompositionEngine.generate()` to report exact vertex/triangle/MB estimates.
+3. Format named objects (`Head_Neck` or `Head_Bust`, `Ear_Left/Right`, `Eye_Left/Right`, `Eyebrow_Left/Right`, `Eyelash_Left/Right`, `Torso`, `Arm_Left/Right`, `Leg_Left/Right` for human layouts; `{cid}_{meshName}` with component/model-declared MTL materials and `# Scope: components (...)` headers for non-human models) with 1-based `v/vt/vn` indices and `5` decimal places.
+4. Generate human eyeballs on demand using `build_uv_sphere(radius, eyeSegs, eyeSegs, position, -pi/2)`.
+5. Optionally write `.mtl` definitions from `model.materials["mtl"]` (`Skin_Sculpt`, `Eye_Surface`, `Hair_Sculpt` for `human`; declared material names for custom models).
+6. **Known scope:** Vertex colors (e.g., lip tint) are **not** exported to `.obj`/`.mtl`; `.mtl` uses static YAML material colors rather than the active UI finish/skin/lip/hair swatches.
 
-### 6. Rendering Pipeline (`src/components/Viewport3D.tsx`)
-- Decodes base64 buffers into `THREE.BufferGeometry` (`Float32Array` / `Uint32Array`).
-- Renders on-demand with `ACESFilmicToneMapping`, `RoomEnvironment` IBL, 5 lights (+ `RectAreaLight` on hardware GL), procedural `CanvasTexture` PBR maps (`src/three/materials.ts`), optional wireframe overlay (`scale: 1.0015`), and dynamic floor/plinth repositioning from `groundY`.
+### 6. Rendering Pipeline (`src/components/Viewport3D.tsx` & `src/workspaces/sculpt/modelGeneration.ts`)
+- Builds strictly schema-scoped requests via `buildModelGenerationRequest()` (`src/workspaces/sculpt/modelGeneration.ts`), deduplicates with `buildGenerationCacheKey()`, and protects against out-of-order responses using `AbortController` + `createAsyncRequestGuard()`.
+- Decodes `components` (or legacy top-level `head`/`body` fallback) via `decodeGeneratedModelResponse()` into `DecodedModelMesh` (`components`, normalized `parts[]` with `BufferGeometry` or `sphere` primitives, `transform`, `materialRef`, `visibilityKey`, `wireframeOverlay`, and `dispose()`).
+- Validates geometry & material compatibility via `validateDecodedModelCompatibility()` before mounting; displays a clear `role="alert"` error and clears stale meshes if a model contains unsupported geometry or materials.
+- Renders on-demand with `ACESFilmicToneMapping`, `RoomEnvironment` IBL, 5 lights (+ `RectAreaLight` on hardware GL), procedural `CanvasTexture` PBR maps (`src/three/materials.ts`), per-part wireframe overlays (`scale: 1.0015`), and dynamic floor/plinth repositioning from `groundY`.
 - Uses `detectSoftwareGL()` to fall back cleanly on SwiftShader/llvmpipe environments.
 
 ## Performance Baseline (Verified Locally)

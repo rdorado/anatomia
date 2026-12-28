@@ -2,6 +2,62 @@
 
 > **Git history notice:** This workspace does not contain a `.git` repository (`git log` returns `fatal: not a git repository`). No historical commits or release dates can be reconstructed from Git. Entries below reflect only changes directly evidenced by the current codebase and documentation.
 
+## [ANAT-206 — Model-Aware Generation and Export] — 2026-12-28
+
+### Added
+- Generic model-independent geometry representation and decoder (`DecodedModelMesh`, `DecodedComponentGeometry`, `DecodedComponentMeshPart`, `ModelCompatibilityError`, `decodeGeneratedModelResponse()`, `generateModelMesh()`) in `src/api/backendClient.ts`, preserving legacy `generateCharacterMesh()` and human `head`/`body` compatibility.
+- Pure model-aware generation, compatibility validation, cache keying, and export request builders in `src/workspaces/sculpt/modelGeneration.ts` (`buildModelGenerationRequest()`, `buildGenerationCacheKey()`, `resolvePartMaterialSlot()`, `validateDecodedModelCompatibility()`, `resolveComponentsWithDependencies()`, `buildExportStatsRequest()`, `buildModelExportRequest()`, `getDefaultExportFilename()`).
+- Refactored `src/components/Viewport3D.tsx` to render dynamic decoded component parts (mesh buffers, sphere primitives, per-part transforms, material slots, visibility keys, wireframe overlays), validate geometry/material compatibility with `role="alert"` error reporting, immediately invalidate stale meshes on model switches, deduplicate requests via model-scoped cache keys, and guard against out-of-order async responses with `AbortController` + `createAsyncRequestGuard()`.
+- Updated `src/components/ExportModal.tsx` and `src/workspaces/sculpt/SculptWorkspace.tsx` to bind OBJ stats and export to `selectedModelId`, schema-scoped `parameterValues`, dynamic component checkboxes with dependency resolution, `exportObj`/`exportMtl` capability enforcement, model-aware default filenames, and abort/guard protection across model switches.
+- Backend generic enhancements in `python_backend/models/base.py` (`ComponentOutput.__post_init__` mesh count auto-sum), `python_backend/models/composition.py` (generic `ground_y` bounding-box fallback), and `python_backend/services/generation_service.py` (cached `estimate_stats()` fallback, `exportObj`/`exportMtl` capability checks, and non-human OBJ headers/material lookup) while keeping human output identical.
+- Automated tests in `tests/frontend/model_aware_generation_export.test.ts` (11 new tests; 50 total frontend tests) and `python_backend/tests/test_model_aware_generation_export.py` (4 new tests; 48 total backend tests, 1 E2E).
+
+### Unchanged
+- Procedural human geometry algorithms, `data/models/human/`, and `python_backend/tests/fixtures/baseline.json` (11/11 regression cases SHA-256 identical); no fake models added to `data/models/` and no new export formats introduced.
+
+---
+
+## [ANAT-205 — Sculpt Mode Model-Aware Parameters] — 2026-12-28
+
+### Added
+- Pure model-aware parameter module `src/workspaces/sculpt/modelParameters.ts` providing schema-driven mode/category resolution (`getModelModes`, `getCategoriesForMode`, `resolveModeAndCategoryForModel`), component- and visibility-aware parameter filtering (`getVisibleParametersForCategory`), strict 7-type validation (`validateParameterValue`, `initializeModelParameterValues`), and monotonic `createAsyncRequestGuard()` against out-of-order async schema responses.
+- Schema-scoped per-model `values`, `schemaInitialized`, `applySchemaToSculptCustomization()`, and `setSculptParameterValue()` in `src/workspaces/modelSelectionState.ts`, with deep-cloned parameter values (including vector arrays) in per-model undo/redo snapshots.
+- Widened `SculptMode` and `ControlCategory` in `src/types/faceParams.ts` and added optional `showBody` to `ModelModeSchema` in `src/api/backendClient.ts` so arbitrary model modes/categories work without hardcoding human identifiers.
+- Extended `SchemaParameterControl.tsx` (`vectorSize` 2/3/4 grids with per-axis `aria-label` and bounds clamping; `isParameterVisible` structured operator rules `{ equals, not, in, min, max }`).
+- Refactored `src/components/ControlDock.tsx`, `src/workspaces/sculpt/SculptWorkspace.tsx`, and `src/App.tsx` to load and render selected model schemas dynamically, gate human-specific controls/fallbacks (`Gender`, lip tint, human presets, surface swatches) by model metadata/capabilities, handle loading/error states without human fallback leakage, and preserve human Sculpt behavior and reference stability.
+- Frontend tests in `tests/frontend/model_aware_parameters.test.ts` using synthetic multi-model schemas (11 new tests; 39 total frontend tests, 44 backend, 1 E2E).
+
+### Unchanged
+- No Python backend changes, no procedural geometry or export pipeline changes, no `baseline.json` edits, and no fake models added to `data/models/`.
+
+---
+
+## [ANAT-204 — Developer Mode Model Inspector] — 2026-12-28
+
+### Added
+- Strictly read-only `ModelInspector` component (`src/workspaces/developer/ModelInspector.tsx`) displaying model name, ID, version, description, publication status, family plugin, origin (packaged/user-defined when provided), available components (name, ID, plugin, dependencies, supported capabilities), parameter categories with counts, and model capabilities.
+- Integrated `ModelInspector` into `DeveloperWorkspace` (`src/workspaces/developer/DeveloperWorkspace.tsx`) directly beneath `ModelSelector`, backed by an isolated `developerDetailsById` cache (`fetchModelDetail()`) and loading/error state in `src/App.tsx`.
+- Added optional `origin` field to `ModelSummary` in `src/api/backendClient.ts` for forward compatibility when backend model manifests expose origin metadata.
+- Frontend tests in `tests/frontend/model_inspector.test.ts` (4 new tests; 28 total frontend tests, 44 backend, 1 E2E).
+
+### Unchanged
+- No model editing, model creation, draft management, mesh import, backend endpoint changes, geometry/export changes, or `baseline.json` edits.
+
+---
+
+## [ANAT-203 — Shared Model Selector Component] — 2026-12-28
+
+### Added
+- Reusable accessible `ModelSelector` component (`src/components/ModelSelector.tsx`) populated strictly from `fetchModelCatalog()` responses (zero hardcoded model IDs or names), with pure helpers `getModelSelectorEntries()` and `formatModelOptionLabel()`.
+- Workspace integrations: compact published-only `ModelSelector` inside `SculptWorkspace` bound to `sculptSelection.selectedModelId` / `handleSelectSculptModel`, and all-status `ModelSelector` (including disabled unavailable/plugin-error/corrupt entries) inside `DeveloperWorkspace` bound to `developerState.selectedModelId` / `handleSelectDeveloperModel`.
+- `catalogLoading` and `catalogError` tracking in `src/App.tsx`, plus `target.tagName === 'SELECT'` guard so keyboard navigation inside `<select>` never triggers global Sculpt shortcuts.
+- Frontend tests in `tests/frontend/model_selector.test.ts` (7 new tests; 24 total frontend tests, 44 backend, 1 E2E).
+
+### Unchanged
+- No model editing, draft management, mesh import, backend endpoint changes, geometry/export changes, or `baseline.json` edits.
+
+---
+
 ## [ANAT-202 — Workspace-Specific Model Selection State] — 2026-12-28
 
 ### Added

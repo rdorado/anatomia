@@ -96,8 +96,15 @@ Parameter merge precedence: `face` < `body` < `values` (unknown keys ignored; kn
 ```
 `normals` and `colors` are included when non-`None`.
 
+### `POST /api/models/{id}/stats`
+Accepts `{ resolution, components?, values?, includeBody?, includeEars?, includeEyes?, includeBrows?, includeLashes? }`. Delegates to `ModelFamilyPlugin.estimate_export_stats()` when implemented; otherwise falls back to cached `CompositionEngine.generate()` to return exact `{ vertices, triangles, approxMB }`.
+
 ### `POST /api/models/{id}/export/obj`
-Accepts generation params plus `includeEars`, `includeEyes`, `includeBrows`, `includeLashes`, `includeMtl` (default `false`), and `filename`. Returns:
+Accepts generation params (`values`, `components`, `resolution`, plus optional human flags `face`, `body`, `includeBody`, `includeEars`, `includeEyes`, `includeBrows`, `includeLashes`), `includeMtl` (default `false`), and `filename`.
+- Returns HTTP `400` if `capabilities.exportObj` is `false`.
+- Forces `includeMtl` to `false` if `capabilities.exportMtl` is `false`.
+- For non-human models without a `head` component, emits `# Scope: components (<ids>)` and resolves per-part material references from component `metadata.materials` / `metadata.material` against `model.materials.mtl`.
+Returns:
 ```json
 {
   "filename": "anatomia-character.obj",

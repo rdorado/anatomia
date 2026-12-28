@@ -10,7 +10,15 @@ import {
   MaterialAppearance,
   MeshResolution,
 } from '../types/faceParams';
-import { ModelParameterValue, generateCharacterMesh } from '../api/backendClient';
+import {
+  DecodedComponentMeshPart,
+  DecodedModelMesh,
+  MeshTransform,
+  ModelCompatibilityError,
+  ModelDetail,
+  ModelParameterValue,
+  generateModelMesh,
+} from '../api/backendClient';
 import {
   ProceduralTextureSet,
   createEyeMaterial,
@@ -19,6 +27,14 @@ import {
   createHeadMaterial,
   createProceduralTextures,
 } from '../three/materials';
+import { createAsyncRequestGuard } from '../workspaces/sculpt/modelParameters';
+import {
+  ViewportMaterialSlot,
+  buildGenerationCacheKey,
+  buildModelGenerationRequest,
+  resolvePartMaterialSlot,
+  validateDecodedModelCompatibility,
+} from '../workspaces/sculpt/modelGeneration';
 
 import {
   DEFAULT_SCULPT_VIEWPORT_CONFIG,
@@ -33,9 +49,11 @@ export interface MeshStats {
 
 interface Viewport3DProps {
   modelId?: string;
+  modelDetail?: ModelDetail | null;
   face: FaceParams;
   body: BodyParams;
   extraValues?: Record<string, ModelParameterValue>;
+  parameterValues?: Record<string, ModelParameterValue>;
   appearance: MaterialAppearance;
   resolution: MeshResolution;
   cameraView: CameraViewId;
@@ -89,9 +107,11 @@ function detectSoftwareGL(): boolean {
 
 export default function Viewport3D({
   modelId = 'human',
+  modelDetail = null,
   face,
   body,
   extraValues,
+  parameterValues,
   appearance,
   resolution,
   cameraView,
@@ -105,14 +125,7 @@ export default function Viewport3D({
   const [backendError, setBackendError] = useState<string | null>(null);
 
   const apiRef = useRef<{
-    rebuildGeometry: (
-      f: FaceParams,
-      b: BodyParams,
-      res: MeshResolution,
-      app: MaterialAppearance,
-      immediate?: boolean,
-      extra?: Record<string, ModelParameterValue>
-    ) => void;
+    rebuildGeometry: (immediate?: boolean) => void;
     updateAppearance: (app: MaterialAppearance) => void;
     setCameraPreset: (view: CameraViewId, isDockOpen: boolean, isBody: boolean) => void;
     setDockOffset: (isDockOpen: boolean, isBody: boolean) => void;
@@ -124,9 +137,11 @@ export default function Viewport3D({
 
   const latestPropsRef = useRef({
     modelId,
+    modelDetail,
     face,
     body,
     extraValues,
+    parameterValues,
     appearance,
     resolution,
     dockOpen,
@@ -135,9 +150,11 @@ export default function Viewport3D({
   });
   latestPropsRef.current = {
     modelId,
+    modelDetail,
     face,
     body,
     extraValues,
+    parameterValues,
     appearance,
     resolution,
     dockOpen,
@@ -333,78 +350,115 @@ export default function Viewport3D({
       depthWrite: false,
     });
 
-    const makeSculptMesh = (name: string, mat: THREE.Material) => {
-      const m = new THREE.Mesh(new THREE.BufferGeometry(), mat);
-      m.castShadow = true;
-      m.receiveShadow = true;
-      m.name = name;
-      return m;
-    };
-
-    const makeWireOverlay = (geo: THREE.BufferGeometry) => {
-      const w = new THREE.Mesh(geo, wireMat);
-      w.scale.setScalar(1.0015);
-      return w;
-    };
-
-    // Head & Facial meshes
-    const bustMesh = makeSculptMesh('Head_Bust', headMat);
-    const leftEarMesh = makeSculptMesh('Ear_Left', headMat);
-    const rightEarMesh = makeSculptMesh('Ear_Right', headMat);
-    const leftBrowMesh = makeSculptMesh('Eyebrow_Left', hairMat);
-    const rightBrowMesh = makeSculptMesh('Eyebrow_Right', hairMat);
-    const leftLashMesh = makeSculptMesh('Eyelash_Left', hairMat);
-    const rightLashMesh = makeSculptMesh('Eyelash_Right', hairMat);
-
-    // Body meshes
-    const torsoMesh = makeSculptMesh('Torso', headMat);
-    const leftArmMesh = makeSculptMesh('Arm_Left', headMat);
-    const rightArmMesh = makeSculptMesh('Arm_Right', headMat);
-    const leftLegMesh = makeSculptMesh('Leg_Left', headMat);
-    const rightLegMesh = makeSculptMesh('Leg_Right', headMat);
-
-    // Wireframe overlays
-    const bustWire = makeWireOverlay(bustMesh.geometry);
-    const leftEarWire = makeWireOverlay(leftEarMesh.geometry);
-    const rightEarWire = makeWireOverlay(rightEarMesh.geometry);
-    const torsoWire = makeWireOverlay(torsoMesh.geometry);
-    const leftArmWire = makeWireOverlay(leftArmMesh.geometry);
-    const rightArmWire = makeWireOverlay(rightArmMesh.geometry);
-    const leftLegWire = makeWireOverlay(leftLegMesh.geometry);
-    const rightLegWire = makeWireOverlay(rightLegMesh.geometry);
-
     const eyeBaseGeo = new THREE.SphereGeometry(1, 28, 28);
     eyeBaseGeo.rotateY(-Math.PI / 2);
 
-    const leftEyeMesh = new THREE.Mesh(eyeBaseGeo, eyeMat);
-    leftEyeMesh.name = 'Eye_Left';
-    const rightEyeMesh = new THREE.Mesh(eyeBaseGeo, eyeMat);
-    rightEyeMesh.name = 'Eye_Right';
+    interface RenderedPartEntry {
+      part: DecodedComponentMeshPart;
+      materialSlot: ViewportMaterialSlot;
+      mesh: THREE.Mesh;
+      wire?: THREE.Mesh;
+      ownsGeometry: boolean;
+    }
 
-    characterGroup.add(
-      bustMesh,
-      leftEarMesh,
-      rightEarMesh,
-      leftBrowMesh,
-      rightBrowMesh,
-      leftLashMesh,
-      rightLashMesh,
-      torsoMesh,
-      leftArmMesh,
-      rightArmMesh,
-      leftLegMesh,
-      rightLegMesh,
-      bustWire,
-      leftEarWire,
-      rightEarWire,
-      torsoWire,
-      leftArmWire,
-      rightArmWire,
-      leftLegWire,
-      rightLegWire,
-      leftEyeMesh,
-      rightEyeMesh
-    );
+    const renderedParts = new Map<string, RenderedPartEntry>();
+
+    const getMaterialForSlot = (slot: ViewportMaterialSlot): THREE.Material => {
+      if (slot === 'eye') return eyeMat;
+      if (slot === 'hair') return hairMat;
+      return headMat;
+    };
+
+    const applyTransformToObject = (
+      obj: THREE.Object3D,
+      transform?: MeshTransform,
+      scaleMultiplier = 1
+    ) => {
+      if (transform?.position) {
+        obj.position.set(transform.position[0], transform.position[1], transform.position[2]);
+      } else {
+        obj.position.set(0, 0, 0);
+      }
+      if (transform?.rotation) {
+        obj.rotation.set(transform.rotation[0], transform.rotation[1], transform.rotation[2]);
+      } else {
+        obj.rotation.set(0, 0, 0);
+      }
+      if (typeof transform?.scale === 'number') {
+        obj.scale.setScalar(transform.scale * scaleMultiplier);
+      } else if (Array.isArray(transform?.scale)) {
+        obj.scale.set(
+          transform.scale[0] * scaleMultiplier,
+          transform.scale[1] * scaleMultiplier,
+          transform.scale[2] * scaleMultiplier
+        );
+      } else {
+        obj.scale.setScalar(scaleMultiplier);
+      }
+    };
+
+    const clearRenderedParts = () => {
+      for (const entry of renderedParts.values()) {
+        characterGroup.remove(entry.mesh);
+        if (entry.wire) {
+          characterGroup.remove(entry.wire);
+        }
+        if (entry.ownsGeometry) {
+          entry.mesh.geometry.dispose();
+        }
+      }
+      renderedParts.clear();
+    };
+
+    const applyDecodedModel = (
+      decoded: DecodedModelMesh,
+      detail: ModelDetail | null
+    ): boolean => {
+      const compatibility = validateDecodedModelCompatibility(decoded, detail);
+      if (!compatibility.compatible) {
+        decoded.dispose();
+        clearRenderedParts();
+        setBackendError(
+          compatibility.reason ||
+            `Model '${decoded.modelId}' contains unsupported geometry or materials.`
+        );
+        requestRender();
+        return false;
+      }
+
+      clearRenderedParts();
+
+      for (const part of decoded.parts) {
+        const slot = resolvePartMaterialSlot(part, detail);
+        const mat = getMaterialForSlot(slot);
+        const isSpherePrimitive = !part.geometry && part.primitive?.kind === 'sphere';
+        const geo = isSpherePrimitive ? eyeBaseGeo : part.geometry!;
+        const mesh = new THREE.Mesh(geo, mat);
+        mesh.name = part.name;
+        mesh.castShadow = slot !== 'eye';
+        mesh.receiveShadow = slot !== 'eye';
+        applyTransformToObject(mesh, part.transform, 1);
+        characterGroup.add(mesh);
+
+        let wire: THREE.Mesh | undefined;
+        if (part.wireframeOverlay && part.geometry) {
+          wire = new THREE.Mesh(part.geometry, wireMat);
+          wire.name = `${part.name}_Wire`;
+          applyTransformToObject(wire, part.transform, 1.0015);
+          characterGroup.add(wire);
+        }
+
+        renderedParts.set(part.id, {
+          part,
+          materialSlot: slot,
+          mesh,
+          wire,
+          ownsGeometry: !isSpherePrimitive,
+        });
+      }
+
+      return true;
+    };
 
     const updateLightingAndFloor = (isBody: boolean, groundY: number) => {
       if (isBody) {
@@ -442,32 +496,16 @@ export default function Viewport3D({
       }
     };
 
-    // Visibility sync helper
+    // Component-aware visibility sync helper
     const syncVisibility = (app: MaterialAppearance) => {
-      bustWire.visible = app.wireframe;
-      leftEarMesh.visible = app.showEars;
-      rightEarMesh.visible = app.showEars;
-      leftEarWire.visible = app.wireframe && app.showEars;
-      rightEarWire.visible = app.wireframe && app.showEars;
-      leftEyeMesh.visible = app.showEyes;
-      rightEyeMesh.visible = app.showEyes;
-      leftBrowMesh.visible = app.showBrows;
-      rightBrowMesh.visible = app.showBrows;
-      leftLashMesh.visible = app.showLashes;
-      rightLashMesh.visible = app.showLashes;
-
-      torsoMesh.visible = app.showBody;
-      leftArmMesh.visible = app.showBody;
-      rightArmMesh.visible = app.showBody;
-      leftLegMesh.visible = app.showBody;
-      rightLegMesh.visible = app.showBody;
-
-      const bodyWire = app.wireframe && app.showBody;
-      torsoWire.visible = bodyWire;
-      leftArmWire.visible = bodyWire;
-      rightArmWire.visible = bodyWire;
-      leftLegWire.visible = bodyWire;
-      rightLegWire.visible = bodyWire;
+      for (const entry of renderedParts.values()) {
+        const visKey = entry.part.visibilityKey;
+        const partVisible = visKey ? Boolean(app[visKey]) : true;
+        entry.mesh.visible = partVisible;
+        if (entry.wire) {
+          entry.wire.visible = Boolean(app.wireframe) && partVisible;
+        }
+      }
     };
 
     // Smooth camera transition loop
@@ -561,29 +599,59 @@ export default function Viewport3D({
     controls.addEventListener('start', onControlStart);
     controls.addEventListener('change', onControlChange);
 
-    const swapGeometry = (
-      mesh: THREE.Mesh,
-      next: THREE.BufferGeometry,
-      wire?: THREE.Mesh
-    ) => {
-      mesh.geometry.dispose();
-      mesh.geometry = next;
-      if (wire) wire.geometry = next;
-    };
-
     let activeAbort: AbortController | null = null;
     let rebuildTimer: number | null = null;
     let isDisposed = false;
     let hasBuiltOnce = false;
+    let activeModelIdInScene = latestPropsRef.current.modelId;
+    let lastCompletedRequestKey: string | null = null;
+    let pendingRequestKey: string | null = null;
+    const generationGuard = createAsyncRequestGuard();
 
-    const rebuildGeometry = (
-      f: FaceParams,
-      b: BodyParams,
-      res: MeshResolution,
-      app: MaterialAppearance,
-      immediate = false,
-      extra?: Record<string, ModelParameterValue>
-    ) => {
+    const rebuildGeometry = (immediate = false) => {
+      const props = latestPropsRef.current;
+      const modelSwitched = props.modelId !== activeModelIdInScene;
+
+      if (modelSwitched) {
+        activeModelIdInScene = props.modelId;
+        if (rebuildTimer !== null) {
+          window.clearTimeout(rebuildTimer);
+          rebuildTimer = null;
+        }
+        if (activeAbort) {
+          activeAbort.abort();
+          activeAbort = null;
+        }
+        // Invalidate stale geometry from the previous model immediately
+        generationGuard.begin(props.modelId);
+        clearRenderedParts();
+        lastCompletedRequestKey = null;
+        pendingRequestKey = null;
+        setBackendError(null);
+        requestRender();
+        immediate = true;
+      }
+
+      const request = buildModelGenerationRequest({
+        modelId: props.modelId,
+        modelDetail: props.modelDetail,
+        parameterValues: props.parameterValues,
+        face: props.face,
+        body: props.body,
+        extraValues: props.extraValues || {},
+        appearance: props.appearance,
+        resolution: props.resolution,
+      });
+
+      if (!request) {
+        return;
+      }
+
+      const requestKey = buildGenerationCacheKey(request);
+      if (requestKey === lastCompletedRequestKey || requestKey === pendingRequestKey) {
+        return;
+      }
+
       if (rebuildTimer !== null) {
         window.clearTimeout(rebuildTimer);
         rebuildTimer = null;
@@ -596,67 +664,36 @@ export default function Viewport3D({
         }
         const controller = new AbortController();
         activeAbort = controller;
+        const token = generationGuard.begin(request.modelId);
+        pendingRequestKey = requestKey;
 
         try {
-          const decoded = await generateCharacterMesh(
-            {
-              modelId: latestPropsRef.current.modelId,
-              face: f,
-              body: b,
-              values: extra && Object.keys(extra).length > 0 ? { ...f, ...b, ...extra } : undefined,
-              resolution: res,
-              includeBody: app.showBody,
-              lipColor: app.lipColor,
-              lipIntensity: app.lipIntensity,
-              skinTone: app.skinTone,
-            },
-            controller.signal
-          );
+          const decoded = await generateModelMesh(request, controller.signal);
 
-          if (isDisposed || controller.signal.aborted) {
-            decoded.head.bust.dispose();
-            decoded.head.leftEar.dispose();
-            decoded.head.rightEar.dispose();
-            decoded.head.leftBrow.dispose();
-            decoded.head.rightBrow.dispose();
-            decoded.head.leftLash.dispose();
-            decoded.head.rightLash.dispose();
-            if (decoded.body) {
-              decoded.body.torso.dispose();
-              decoded.body.leftArm.dispose();
-              decoded.body.rightArm.dispose();
-              decoded.body.leftLeg.dispose();
-              decoded.body.rightLeg.dispose();
-            }
+          if (
+            isDisposed ||
+            controller.signal.aborted ||
+            !generationGuard.isCurrent(token, request.modelId)
+          ) {
+            decoded.dispose();
             return;
           }
 
-          swapGeometry(bustMesh, decoded.head.bust, bustWire);
-          swapGeometry(leftEarMesh, decoded.head.leftEar, leftEarWire);
-          swapGeometry(rightEarMesh, decoded.head.rightEar, rightEarWire);
-          swapGeometry(leftBrowMesh, decoded.head.leftBrow);
-          swapGeometry(rightBrowMesh, decoded.head.rightBrow);
-          swapGeometry(leftLashMesh, decoded.head.leftLash);
-          swapGeometry(rightLashMesh, decoded.head.rightLash);
-
-          leftEyeMesh.position.copy(decoded.head.leftEye.position);
-          leftEyeMesh.scale.setScalar(decoded.head.leftEye.radius);
-          leftEyeMesh.rotation.set(0, 0.035, 0);
-
-          rightEyeMesh.position.copy(decoded.head.rightEye.position);
-          rightEyeMesh.scale.setScalar(decoded.head.rightEye.radius);
-          rightEyeMesh.rotation.set(0, -0.035, 0);
-
-          if (decoded.body) {
-            swapGeometry(torsoMesh, decoded.body.torso, torsoWire);
-            swapGeometry(leftArmMesh, decoded.body.leftArm, leftArmWire);
-            swapGeometry(rightArmMesh, decoded.body.rightArm, rightArmWire);
-            swapGeometry(leftLegMesh, decoded.body.leftLeg, leftLegWire);
-            swapGeometry(rightLegMesh, decoded.body.rightLeg, rightLegWire);
+          const latestDetail = latestPropsRef.current.modelDetail ?? null;
+          const matchingDetail =
+            latestDetail && latestDetail.modelId === request.modelId ? latestDetail : null;
+          const applied = applyDecodedModel(decoded, matchingDetail);
+          if (!applied) {
+            lastCompletedRequestKey = null;
+            return;
           }
 
+          lastCompletedRequestKey = requestKey;
           const latestApp = latestPropsRef.current.appearance;
-          updateLightingAndFloor(decoded.body !== undefined, decoded.groundY);
+          updateLightingAndFloor(
+            decoded.includeBody && Boolean(decoded.components.body),
+            decoded.groundY
+          );
           syncVisibility(latestApp);
           setBackendError(null);
           hasBuiltOnce = true;
@@ -668,7 +705,18 @@ export default function Viewport3D({
 
           requestRender();
         } catch (err) {
-          if (controller.signal.aborted || isDisposed) return;
+          if (
+            controller.signal.aborted ||
+            isDisposed ||
+            !generationGuard.isCurrent(token, request.modelId)
+          ) {
+            return;
+          }
+          if (err instanceof ModelCompatibilityError) {
+            clearRenderedParts();
+            lastCompletedRequestKey = null;
+            requestRender();
+          }
           setBackendError(
             err instanceof Error ? err.message : 'Unable to reach Python backend.'
           );
@@ -676,10 +724,13 @@ export default function Viewport3D({
           if (activeAbort === controller) {
             activeAbort = null;
           }
+          if (pendingRequestKey === requestKey) {
+            pendingRequestKey = null;
+          }
         }
       };
 
-      if (immediate || !hasBuiltOnce) {
+      if (immediate || !hasBuiltOnce || renderedParts.size === 0) {
         void execute();
       } else {
         rebuildTimer = window.setTimeout(() => {
@@ -704,22 +755,9 @@ export default function Viewport3D({
       eyeMat = createEyeMaterial(app.finish, currentEyeTex);
       hairMat = createHairMaterial(app.finish, app.hairColor);
 
-      bustMesh.material = headMat;
-      leftEarMesh.material = headMat;
-      rightEarMesh.material = headMat;
-      torsoMesh.material = headMat;
-      leftArmMesh.material = headMat;
-      rightArmMesh.material = headMat;
-      leftLegMesh.material = headMat;
-      rightLegMesh.material = headMat;
-
-      leftEyeMesh.material = eyeMat;
-      rightEyeMesh.material = eyeMat;
-
-      leftBrowMesh.material = hairMat;
-      rightBrowMesh.material = hairMat;
-      leftLashMesh.material = hairMat;
-      rightLashMesh.material = hairMat;
+      for (const entry of renderedParts.values()) {
+        entry.mesh.material = getMaterialForSlot(entry.materialSlot);
+      }
 
       prevHeadMat.dispose();
       prevEyeMat.dispose();
@@ -798,13 +836,7 @@ export default function Viewport3D({
       applyViewportConfig,
     };
 
-    rebuildGeometry(
-      latestPropsRef.current.face,
-      latestPropsRef.current.body,
-      latestPropsRef.current.resolution,
-      latestPropsRef.current.appearance,
-      true
-    );
+    rebuildGeometry(true);
 
     if (!isSoftwareGl) {
       renderer.compile(scene, camera);
@@ -852,18 +884,7 @@ export default function Viewport3D({
       canvas.removeEventListener('webglcontextlost', onContextLost);
       canvas.removeEventListener('webglcontextrestored', onContextRestored);
 
-      bustMesh.geometry.dispose();
-      leftEarMesh.geometry.dispose();
-      rightEarMesh.geometry.dispose();
-      leftBrowMesh.geometry.dispose();
-      rightBrowMesh.geometry.dispose();
-      leftLashMesh.geometry.dispose();
-      rightLashMesh.geometry.dispose();
-      torsoMesh.geometry.dispose();
-      leftArmMesh.geometry.dispose();
-      rightArmMesh.geometry.dispose();
-      leftLegMesh.geometry.dispose();
-      rightLegMesh.geometry.dispose();
+      clearRenderedParts();
       eyeBaseGeo.dispose();
 
       shadowGeo.dispose();
@@ -900,14 +921,16 @@ export default function Viewport3D({
     };
   }, []);
 
-  // Reactive geometry rebuilds
+  // Reactive model-aware geometry rebuilds
   useEffect(() => {
-    apiRef.current?.rebuildGeometry(face, body, resolution, appearance, false, extraValues);
+    apiRef.current?.rebuildGeometry(false);
   }, [
     modelId,
+    modelDetail,
     face,
     body,
     extraValues,
+    parameterValues,
     resolution,
     appearance.showBody,
     appearance.lipColor,
@@ -959,7 +982,10 @@ export default function Viewport3D({
       <div ref={mountRef} className="h-full w-full" />
 
       {backendError && !contextLost && viewportConfig.workspace === 'sculpt' && (
-        <div className="pointer-events-auto fixed left-1/2 top-16 z-30 -translate-x-1/2 rounded-lg border border-red-400/30 bg-[#221618]/95 px-4 py-2 text-xs text-red-200 shadow-lg">
+        <div
+          role="alert"
+          className="pointer-events-auto fixed left-1/2 top-16 z-30 -translate-x-1/2 rounded-lg border border-red-400/30 bg-[#221618]/95 px-4 py-2 text-xs text-red-200 shadow-lg"
+        >
           {backendError}
         </div>
       )}

@@ -13,7 +13,6 @@ import {
   BodyParams,
   CameraViewId,
   CharacterParams,
-  CharacterPreset,
   ControlCategory,
   DEFAULT_BODY_PARAMS,
   DEFAULT_FACE_PARAMS,
@@ -28,8 +27,12 @@ import {
   SculptMode,
 } from './types/faceParams';
 import {
+  ModelDetail,
+  ModelParameterValue,
+  ModelPresetDTO,
   createCustomPreset,
   fetchCustomPresets,
+  fetchModelDetail,
   randomizeOnBackend,
   removeCustomPreset,
 } from './api/backendClient';
@@ -42,10 +45,16 @@ const CAMERA_NAV_ITEMS: { id: CameraViewId; label: string; key: string }[] = [
   { id: 'top', label: 'Top', key: '5' },
 ];
 
+interface HistorySnapshot extends CharacterParams {
+  extra: Record<string, ModelParameterValue>;
+}
+
 export default function App() {
+  const [modelDetail, setModelDetail] = useState<ModelDetail | null>(null);
   const [face, setFace] = useState<FaceParams>(() => ({ ...DEFAULT_FACE_PARAMS }));
   const [body, setBody] = useState<BodyParams>(() => ({ ...DEFAULT_BODY_PARAMS }));
-  const [history, setHistory] = useState<CharacterParams[]>([]);
+  const [extraValues, setExtraValues] = useState<Record<string, ModelParameterValue>>({});
+  const [history, setHistory] = useState<HistorySnapshot[]>([]);
   const [sculptMode, setSculptMode] = useState<SculptMode>('face');
   const [activeCategory, setActiveCategory] = useState<ControlCategory>('identity');
   const [dockOpen, setDockOpen] = useState(true);
@@ -54,17 +63,29 @@ export default function App() {
   const [cameraTrigger, setCameraTrigger] = useState(0);
   const [resolution, setResolution] = useState<MeshResolution>('medium');
   const [meshStats, setMeshStats] = useState<MeshStats | null>(null);
-  const [customPresets, setCustomPresets] = useState<CharacterPreset[]>([]);
+  const [customPresets, setCustomPresets] = useState<ModelPresetDTO[]>([]);
 
   useEffect(() => {
     let active = true;
-    fetchCustomPresets()
-      .then((presets) => {
-        if (active) setCustomPresets(presets);
-      })
-      .catch(() => {
-        // Keep empty list if backend isn't ready yet
-      });
+    Promise.allSettled([fetchModelDetail('human'), fetchCustomPresets('human')]).then(
+      ([detailRes, presetsRes]) => {
+        if (!active) return;
+        if (detailRes.status === 'fulfilled') {
+          const detail = detailRes.value;
+          setModelDetail(detail);
+          const nextExtra: Record<string, ModelParameterValue> = {};
+          for (const pdef of detail.parameters) {
+            if (!(pdef.id in DEFAULT_FACE_PARAMS) && !(pdef.id in DEFAULT_BODY_PARAMS)) {
+              nextExtra[pdef.id] = pdef.default;
+            }
+          }
+          setExtraValues(nextExtra);
+        }
+        if (presetsRes.status === 'fulfilled') {
+          setCustomPresets(presetsRes.value);
+        }
+      }
+    );
     return () => {
       active = false;
     };
@@ -87,13 +108,17 @@ export default function App() {
 
   // Coalesce continuous slider drags into a single undo snapshot
   const dragSnapshotTimer = useRef<number | null>(null);
-  const charRef = useRef<CharacterParams>({ face, body });
-  charRef.current = { face, body };
+  const charRef = useRef<HistorySnapshot>({ face, body, extra: extraValues });
+  charRef.current = { face, body, extra: extraValues };
 
-  const pushHistory = useCallback((snapshot: CharacterParams) => {
+  const pushHistory = useCallback((snapshot: HistorySnapshot) => {
     setHistory((prev) => [
       ...prev.slice(-24),
-      { face: { ...snapshot.face }, body: { ...snapshot.body } },
+      {
+        face: { ...snapshot.face },
+        body: { ...snapshot.body },
+        extra: { ...snapshot.extra },
+      },
     ]);
   }, []);
 
@@ -124,8 +149,16 @@ export default function App() {
     [scheduleDragSnapshot]
   );
 
+  const handleChangeExtraParam = useCallback(
+    (id: string, value: ModelParameterValue) => {
+      scheduleDragSnapshot();
+      setExtraValues((prev) => ({ ...prev, [id]: value }));
+    },
+    [scheduleDragSnapshot]
+  );
+
   const handleCommitCharacter = useCallback(
-    (next: CharacterParams) => {
+    (next: CharacterParams, extra?: Record<string, ModelParameterValue>) => {
       if (dragSnapshotTimer.current !== null) {
         window.clearTimeout(dragSnapshotTimer.current);
         dragSnapshotTimer.current = null;
@@ -133,13 +166,47 @@ export default function App() {
       pushHistory(charRef.current);
       setFace(next.face);
       setBody(next.body);
+      if (extra) {
+        setExtraValues(extra);
+      }
     },
     [pushHistory]
   );
 
   const handleResetCategory = useCallback(
-    (cat: Exclude<ControlCategory, 'surface'>) => {
+    (cat: string) => {
       pushHistory(charRef.current);
+      if (modelDetail) {
+        const defs = modelDetail.parameters.filter((p) => p.category === cat);
+        setFace((prev) => {
+          const next = { ...prev };
+          for (const d of defs) {
+            if (d.id in DEFAULT_FACE_PARAMS && typeof d.default === 'number') {
+              next[d.id as keyof FaceParams] = d.default;
+            }
+          }
+          return next;
+        });
+        setBody((prev) => {
+          const next = { ...prev };
+          for (const d of defs) {
+            if (d.id in DEFAULT_BODY_PARAMS && typeof d.default === 'number') {
+              next[d.id as keyof BodyParams] = d.default;
+            }
+          }
+          return next;
+        });
+        setExtraValues((prev) => {
+          const next = { ...prev };
+          for (const d of defs) {
+            if (!(d.id in DEFAULT_FACE_PARAMS) && !(d.id in DEFAULT_BODY_PARAMS)) {
+              next[d.id] = d.default;
+            }
+          }
+          return next;
+        });
+        return;
+      }
       if (cat in FACE_SLIDERS) {
         const defs = FACE_SLIDERS[cat as keyof typeof FACE_SLIDERS];
         setFace((prev) => {
@@ -160,26 +227,48 @@ export default function App() {
         });
       }
     },
-    [pushHistory]
+    [modelDetail, pushHistory]
   );
 
   const handleResetAll = useCallback(() => {
     pushHistory(charRef.current);
     setFace({ ...DEFAULT_FACE_PARAMS });
     setBody({ ...DEFAULT_BODY_PARAMS });
-  }, [pushHistory]);
+    if (modelDetail) {
+      const nextExtra: Record<string, ModelParameterValue> = {};
+      for (const pdef of modelDetail.parameters) {
+        if (!(pdef.id in DEFAULT_FACE_PARAMS) && !(pdef.id in DEFAULT_BODY_PARAMS)) {
+          nextExtra[pdef.id] = pdef.default;
+        }
+      }
+      setExtraValues(nextExtra);
+    } else {
+      setExtraValues({});
+    }
+  }, [modelDetail, pushHistory]);
 
   const handleRandomize = useCallback(() => {
-    void randomizeOnBackend()
+    const modelId = modelDetail?.modelId || 'human';
+    void randomizeOnBackend(undefined, modelId)
       .then((next) => {
         pushHistory(charRef.current);
         setFace(next.face);
         setBody(next.body);
+        if (next.values && modelDetail) {
+          const nextExtra: Record<string, ModelParameterValue> = {};
+          for (const pdef of modelDetail.parameters) {
+            if (!(pdef.id in DEFAULT_FACE_PARAMS) && !(pdef.id in DEFAULT_BODY_PARAMS)) {
+              nextExtra[pdef.id] =
+                pdef.id in next.values ? next.values[pdef.id] : pdef.default;
+            }
+          }
+          setExtraValues(nextExtra);
+        }
       })
       .catch(() => {
         // Ignore transient randomization failure
       });
-  }, [pushHistory]);
+  }, [modelDetail, pushHistory]);
 
   const handleUndo = useCallback(() => {
     setHistory((prev) => {
@@ -187,6 +276,7 @@ export default function App() {
       const last = prev[prev.length - 1];
       setFace(last.face);
       setBody(last.body);
+      setExtraValues(last.extra);
       return prev.slice(0, -1);
     });
   }, []);
@@ -213,25 +303,39 @@ export default function App() {
     setCameraTrigger((n) => n + 1);
   }, []);
 
-  const handleSavePreset = useCallback((name: string) => {
-    void createCustomPreset(name, charRef.current.face, charRef.current.body)
-      .then((created) => {
-        setCustomPresets((prev) => [...prev, created]);
-      })
-      .catch(() => {
-        // Ignore failed preset write
-      });
-  }, []);
+  const handleSavePreset = useCallback(
+    (name: string) => {
+      const modelId = modelDetail?.modelId || 'human';
+      void createCustomPreset(
+        name,
+        charRef.current.face,
+        charRef.current.body,
+        charRef.current.extra,
+        modelId
+      )
+        .then((created) => {
+          setCustomPresets((prev) => [...prev, created]);
+        })
+        .catch(() => {
+          // Ignore failed preset write
+        });
+    },
+    [modelDetail]
+  );
 
-  const handleDeletePreset = useCallback((id: string) => {
-    void removeCustomPreset(id)
-      .then(() => {
-        setCustomPresets((prev) => prev.filter((p) => p.id !== id));
-      })
-      .catch(() => {
-        // Ignore failed preset delete
-      });
-  }, []);
+  const handleDeletePreset = useCallback(
+    (id: string) => {
+      const modelId = modelDetail?.modelId || 'human';
+      void removeCustomPreset(id, modelId)
+        .then(() => {
+          setCustomPresets((prev) => prev.filter((p) => p.id !== id));
+        })
+        .catch(() => {
+          // Ignore failed preset delete
+        });
+    },
+    [modelDetail]
+  );
 
   // Studio keyboard shortcuts
   useEffect(() => {
@@ -275,8 +379,10 @@ export default function App() {
       {/* Full-Viewport 3D Studio Canvas */}
       <div className="fixed inset-0 z-0">
         <Viewport3D
+          modelId={modelDetail?.modelId || 'human'}
           face={face}
           body={body}
+          extraValues={extraValues}
           appearance={appearance}
           resolution={resolution}
           cameraView={cameraView}
@@ -330,14 +436,17 @@ export default function App() {
       <ControlDock
         open={dockOpen}
         onToggleOpen={() => setDockOpen((o) => !o)}
+        modelDetail={modelDetail}
         sculptMode={sculptMode}
         onSelectMode={handleSelectMode}
         activeCategory={activeCategory}
         onSelectCategory={setActiveCategory}
         face={face}
         body={body}
+        extraValues={extraValues}
         onChangeFaceParam={handleChangeFaceParam}
         onChangeBodyParam={handleChangeBodyParam}
+        onChangeExtraParam={handleChangeExtraParam}
         onCommitCharacter={handleCommitCharacter}
         onResetCategory={handleResetCategory}
         onResetAll={handleResetAll}
@@ -358,8 +467,10 @@ export default function App() {
       <ExportModal
         open={exportOpen}
         onClose={() => setExportOpen(false)}
+        modelDetail={modelDetail}
         face={face}
         body={body}
+        extraValues={extraValues}
         defaultResolution={resolution}
         defaultIncludeBody={appearance.showBody}
         defaultIncludeEars={appearance.showEars}

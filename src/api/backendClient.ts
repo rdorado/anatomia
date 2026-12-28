@@ -4,8 +4,138 @@ import type {
   CharacterParams,
   CharacterPreset,
   FaceParams,
+  MaterialFinish,
   MeshResolution,
 } from '../types/faceParams';
+
+export type ModelParameterValue = number | boolean | string | number[];
+
+export interface CategorySchema {
+  id: string;
+  label: string;
+  group: string;
+  order: number;
+  component: string;
+  description?: string;
+}
+
+export interface ParameterSchema {
+  id: string;
+  type: 'float' | 'integer' | 'boolean' | 'enum' | 'color' | 'vector' | 'string';
+  scope: 'global' | 'family' | 'component';
+  group: string;
+  component: string;
+  affectsComponents: string[];
+  category: string;
+  order: number;
+  label: string;
+  description?: string;
+  default: ModelParameterValue;
+  min?: number;
+  max?: number;
+  step?: number;
+  leftLabel?: string;
+  rightLabel?: string;
+  unit?: string;
+  options?: string[];
+  length?: number;
+  visibleWhen?: Record<string, unknown>;
+  uiHint?: string;
+}
+
+export interface AttachmentDeclSchema {
+  name: string;
+  kind: string;
+  direction: 'provides' | 'requires';
+  space: string;
+  description?: string;
+}
+
+export interface ComponentDescriptorSchema {
+  id: string;
+  label: string;
+  plugin: string;
+  description?: string;
+  optional: boolean;
+  defaultEnabled: boolean;
+  dependencies: string[];
+  meshes: string[];
+  capabilities: Record<string, unknown>;
+  attachments: AttachmentDeclSchema[];
+  parameterGroups: string[];
+  toggleKey?: string | null;
+}
+
+export interface ModelModeSchema {
+  id: string;
+  label: string;
+  component?: string;
+  defaultCategory?: string;
+}
+
+export interface MaterialOptionSchema {
+  id: MaterialFinish;
+  label: string;
+  swatch: string;
+}
+
+export interface ColorSwatchSchema {
+  id: string;
+  label: string;
+  hex: string;
+}
+
+export interface ModelMaterialsSchema {
+  finishes: MaterialOptionSchema[];
+  skinTones: ColorSwatchSchema[];
+  irisColors: ColorSwatchSchema[];
+  hairColors: ColorSwatchSchema[];
+  lipColors: ColorSwatchSchema[];
+  defaults?: {
+    finish?: MaterialFinish;
+    skinTone?: string;
+    irisColor?: string;
+    hairColor?: string;
+    lipColor?: string;
+    lipIntensity?: number;
+  };
+}
+
+export interface ModelPresetDTO extends CharacterPreset {
+  modelId?: string;
+  modelVersion?: string;
+  values?: Record<string, ModelParameterValue>;
+}
+
+export interface ModelSummary {
+  schemaVersion: string;
+  modelId: string;
+  modelVersion: string;
+  family: string;
+  variation?: string | null;
+  label: string;
+  description: string;
+  plugin: string;
+  coordinateSystem: {
+    units: string;
+    upAxis: string;
+    forwardAxis: string;
+    rightAxis: string;
+    handedness: string;
+  };
+  capabilities: Record<string, unknown>;
+  resolutions: MeshResolution[];
+  modes: ModelModeSchema[];
+  componentIds: string[];
+}
+
+export interface ModelDetail extends ModelSummary {
+  categories: CategorySchema[];
+  parameters: ParameterSchema[];
+  components: ComponentDescriptorSchema[];
+  materials: ModelMaterialsSchema;
+  presets: ModelPresetDTO[];
+}
 
 let cachedBaseUrl: string | null = null;
 let resolvingBaseUrl: Promise<string> | null = null;
@@ -58,6 +188,49 @@ async function apiRequest<T>(
   return (await res.json()) as T;
 }
 
+export async function fetchModels(): Promise<ModelSummary[]> {
+  const res = await apiRequest<{ models: ModelSummary[] }>('/api/models', {
+    method: 'GET',
+  });
+  return Array.isArray(res.models) ? res.models : [];
+}
+
+export async function fetchModelDetail(modelId = 'human'): Promise<ModelDetail> {
+  return apiRequest<ModelDetail>(`/api/models/${encodeURIComponent(modelId)}`, {
+    method: 'GET',
+  });
+}
+
+export async function fetchModelParameters(modelId = 'human'): Promise<{
+  modelId: string;
+  modelVersion: string;
+  categories: CategorySchema[];
+  parameters: ParameterSchema[];
+  defaults: Record<string, ModelParameterValue>;
+}> {
+  return apiRequest(`/api/models/${encodeURIComponent(modelId)}/parameters`, {
+    method: 'GET',
+  });
+}
+
+export async function fetchModelComponents(modelId = 'human'): Promise<{
+  modelId: string;
+  modelVersion: string;
+  components: ComponentDescriptorSchema[];
+}> {
+  return apiRequest(`/api/models/${encodeURIComponent(modelId)}/components`, {
+    method: 'GET',
+  });
+}
+
+export async function fetchModelPresets(modelId = 'human'): Promise<ModelPresetDTO[]> {
+  const res = await apiRequest<{ presets: ModelPresetDTO[] }>(
+    `/api/models/${encodeURIComponent(modelId)}/presets`,
+    { method: 'GET' }
+  );
+  return Array.isArray(res.presets) ? res.presets : [];
+}
+
 interface RawMeshPayload {
   vertexCount: number;
   triangleCount: number;
@@ -76,8 +249,12 @@ interface RawEyeTransform {
 }
 
 interface GenerateMeshResponse {
+  modelId?: string;
+  modelVersion?: string;
   resolution: MeshResolution;
   includeBody: boolean;
+  cacheHits?: string[];
+  cacheMisses?: string[];
   vertexCount: number;
   triangleCount: number;
   groundY: number;
@@ -177,8 +354,10 @@ function buildBufferGeometry(raw: RawMeshPayload): THREE.BufferGeometry {
 
 export async function generateCharacterMesh(
   params: {
+    modelId?: string;
     face: FaceParams;
     body: BodyParams;
+    values?: Record<string, ModelParameterValue>;
     resolution: MeshResolution;
     includeBody: boolean;
     lipColor: string;
@@ -187,11 +366,15 @@ export async function generateCharacterMesh(
   },
   signal?: AbortSignal
 ): Promise<DecodedCharacterMesh> {
-  const data = await apiRequest<GenerateMeshResponse>('/api/mesh/generate', {
-    method: 'POST',
-    body: JSON.stringify(params),
-    signal,
-  });
+  const modelId = params.modelId || 'human';
+  const data = await apiRequest<GenerateMeshResponse>(
+    `/api/models/${encodeURIComponent(modelId)}/generate`,
+    {
+      method: 'POST',
+      body: JSON.stringify(params),
+      signal,
+    }
+  );
 
   return {
     vertexCount: data.vertexCount,
@@ -231,9 +414,10 @@ export async function generateCharacterMesh(
 }
 
 export async function randomizeOnBackend(
-  currentGender?: number
-): Promise<CharacterParams> {
-  return apiRequest<CharacterParams>('/api/randomize', {
+  currentGender?: number,
+  modelId = 'human'
+): Promise<CharacterParams & { values?: Record<string, ModelParameterValue> }> {
+  return apiRequest(`/api/models/${encodeURIComponent(modelId)}/randomize`, {
     method: 'POST',
     body: JSON.stringify(
       currentGender !== undefined ? { currentGender } : {}
@@ -241,29 +425,38 @@ export async function randomizeOnBackend(
   });
 }
 
-export async function fetchCustomPresets(): Promise<CharacterPreset[]> {
-  const res = await apiRequest<{ presets: CharacterPreset[] }>('/api/presets', {
-    method: 'GET',
-  });
-  return Array.isArray(res.presets) ? res.presets : [];
+export async function fetchCustomPresets(modelId = 'human'): Promise<ModelPresetDTO[]> {
+  const presets = await fetchModelPresets(modelId);
+  return presets.filter((p) => p.custom);
 }
 
 export async function createCustomPreset(
   name: string,
   face: FaceParams,
-  body: BodyParams
-): Promise<CharacterPreset> {
-  const res = await apiRequest<{ preset: CharacterPreset }>('/api/presets', {
-    method: 'POST',
-    body: JSON.stringify({ name, face, body }),
-  });
+  body: BodyParams,
+  extraValues?: Record<string, ModelParameterValue>,
+  modelId = 'human'
+): Promise<ModelPresetDTO> {
+  const res = await apiRequest<{ preset: ModelPresetDTO }>(
+    `/api/models/${encodeURIComponent(modelId)}/presets`,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        name,
+        face,
+        body,
+        values: { ...face, ...body, ...(extraValues || {}) },
+      }),
+    }
+  );
   return res.preset;
 }
 
-export async function removeCustomPreset(id: string): Promise<void> {
-  await apiRequest<{ deleted: boolean }>(`/api/presets/${encodeURIComponent(id)}`, {
-    method: 'DELETE',
-  });
+export async function removeCustomPreset(id: string, modelId = 'human'): Promise<void> {
+  await apiRequest<{ deleted: boolean }>(
+    `/api/models/${encodeURIComponent(modelId)}/presets/${encodeURIComponent(id)}`,
+    { method: 'DELETE' }
+  );
 }
 
 export interface ExportStats {
@@ -274,6 +467,7 @@ export interface ExportStats {
 
 export async function estimateExportOnBackend(
   params: {
+    modelId?: string;
     resolution: MeshResolution;
     includeBody: boolean;
     includeEars: boolean;
@@ -283,7 +477,8 @@ export async function estimateExportOnBackend(
   },
   signal?: AbortSignal
 ): Promise<ExportStats> {
-  return apiRequest<ExportStats>('/api/mesh/stats', {
+  const modelId = params.modelId || 'human';
+  return apiRequest<ExportStats>(`/api/models/${encodeURIComponent(modelId)}/stats`, {
     method: 'POST',
     body: JSON.stringify(params),
     signal,
@@ -301,8 +496,10 @@ export interface ObjExportResponse {
 }
 
 export async function exportObjOnBackend(params: {
+  modelId?: string;
   face: FaceParams;
   body: BodyParams;
+  values?: Record<string, ModelParameterValue>;
   resolution: MeshResolution;
   includeBody: boolean;
   includeEars: boolean;
@@ -312,10 +509,14 @@ export async function exportObjOnBackend(params: {
   includeMtl: boolean;
   filename: string;
 }): Promise<ObjExportResponse> {
-  return apiRequest<ObjExportResponse>('/api/export/obj', {
-    method: 'POST',
-    body: JSON.stringify(params),
-  });
+  const modelId = params.modelId || 'human';
+  return apiRequest<ObjExportResponse>(
+    `/api/models/${encodeURIComponent(modelId)}/export/obj`,
+    {
+      method: 'POST',
+      body: JSON.stringify(params),
+    }
+  );
 }
 
 function browserDownload(filename: string, content: string): void {

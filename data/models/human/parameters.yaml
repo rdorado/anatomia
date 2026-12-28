@@ -1,0 +1,118 @@
+schema_version: "1.0"
+
+categories:
+  - {id: identity, label: Identity, group: face, order: 0, component: head, description: "Global expression, maturity, and head proportions"}
+  - {id: cranium, label: Cranium, group: face, order: 1, component: head, description: "Forehead, cheekbones, jawline, and chin"}
+  - {id: eyes, label: Eyes, group: face, order: 2, component: head, description: "Orbital placement, eyelids, and eyelashes"}
+  - {id: brows, label: Brows, group: face, order: 3, component: head, description: "Brow ridge and eyebrow hair shaping"}
+  - {id: nose, label: Nose, group: face, order: 4, component: head, description: "Nasal bridge, tip, and nostrils"}
+  - {id: mouth, label: Mouth, group: face, order: 5, component: head, description: "Mouth width, lip volume, and philtrum"}
+  - {id: ears, label: Ears, group: face, order: 6, component: head, description: "Ear scale, placement, flare, and helix"}
+  - {id: neck, label: Neck, group: face, order: 7, component: head, description: "Neck proportions, larynx, and shoulders"}
+  - {id: build, label: Build, group: body, order: 0, component: body, description: "Overall height, muscle definition, mass, and stance"}
+  - {id: torso, label: Torso, group: body, order: 1, component: body, description: "Torso length, chest, waist, hips, and glutes"}
+  - {id: arms, label: Arms, group: body, order: 2, component: body, description: "Arm length, volume, and hands"}
+  - {id: legs, label: Legs, group: body, order: 3, component: body, description: "Leg length, thighs, calves, and feet"}
+
+parameters:
+  # Identity (shared/family parameters propagate to head and body)
+  gender: {type: float, scope: family, group: face, component: head, affectsComponents: [head, body], category: identity, order: 0, label: Gender Expression, description: Shared feminine-to-masculine anatomical expression, default: 0.0, min: -1.0, max: 1.0, step: 0.01, leftLabel: Feminine, rightLabel: Masculine}
+  age: {type: float, scope: family, group: face, component: head, affectsComponents: [head], category: identity, order: 1, label: Maturity, description: Youthful to mature facial fullness and folds, default: 0.14, min: 0.0, max: 1.0, step: 0.01, leftLabel: Youthful, rightLabel: Mature}
+  headScaleX: {type: float, scope: component, group: face, component: head, affectsComponents: [head], category: identity, order: 2, label: Face Width, default: 0.0, min: -1.0, max: 1.0, step: 0.01}
+  headScaleY: {type: float, scope: component, group: face, component: head, affectsComponents: [head], category: identity, order: 3, label: Face Length, default: 0.0, min: -1.0, max: 1.0, step: 0.01}
+  headScaleZ: {type: float, scope: component, group: face, component: head, affectsComponents: [head], category: identity, order: 4, label: Skull Depth, default: 0.0, min: -1.0, max: 1.0, step: 0.01}
+
+  # Cranium
+  foreheadHeight: {type: float, scope: component, group: face, component: head, affectsComponents: [head], category: cranium, order: 0, label: Forehead Height, default: 0.0, min: -1.0, max: 1.0, step: 0.01}
+  foreheadSlope: {type: float, scope: component, group: face, component: head, affectsComponents: [head], category: cranium, order: 1, label: Forehead Slope, default: 0.0, min: -1.0, max: 1.0, step: 0.01}
+  cheekboneHeight: {type: float, scope: component, group: face, component: head, affectsComponents: [head], category: cranium, order: 2, label: Cheekbone Height, default: 0.08, min: -1.0, max: 1.0, step: 0.01}
+  cheekboneWidth: {type: float, scope: component, group: face, component: head, affectsComponents: [head], category: cranium, order: 3, label: Cheekbone Width, default: 0.0, min: -1.0, max: 1.0, step: 0.01}
+  cheekFullness: {type: float, scope: component, group: face, component: head, affectsComponents: [head], category: cranium, order: 4, label: Cheek Fullness, default: 0.0, min: -1.0, max: 1.0, step: 0.01}
+  jawWidth: {type: float, scope: component, group: face, component: head, affectsComponents: [head], category: cranium, order: 5, label: Jaw Width, default: 0.0, min: -1.0, max: 1.0, step: 0.01}
+  jawAngle: {type: float, scope: component, group: face, component: head, affectsComponents: [head], category: cranium, order: 6, label: Jaw Angle, default: 0.0, min: -1.0, max: 1.0, step: 0.01}
+  chinWidth: {type: float, scope: component, group: face, component: head, affectsComponents: [head], category: cranium, order: 7, label: Chin Width, default: 0.0, min: -1.0, max: 1.0, step: 0.01}
+  chinHeight: {type: float, scope: component, group: face, component: head, affectsComponents: [head], category: cranium, order: 8, label: Chin Height, default: 0.0, min: -1.0, max: 1.0, step: 0.01}
+  chinProjection: {type: float, scope: component, group: face, component: head, affectsComponents: [head], category: cranium, order: 9, label: Chin Projection, default: 0.0, min: -1.0, max: 1.0, step: 0.01}
+
+  # Eyes & Eyelashes
+  eyeSize: {type: float, scope: component, group: face, component: head, affectsComponents: [head], category: eyes, order: 0, label: Eye Size, default: 0.04, min: -1.0, max: 1.0, step: 0.01}
+  eyeSpacing: {type: float, scope: component, group: face, component: head, affectsComponents: [head], category: eyes, order: 1, label: Eye Spacing, default: 0.0, min: -1.0, max: 1.0, step: 0.01}
+  eyeHeight: {type: float, scope: component, group: face, component: head, affectsComponents: [head], category: eyes, order: 2, label: Eye Height, default: 0.0, min: -1.0, max: 1.0, step: 0.01}
+  eyeDepth: {type: float, scope: component, group: face, component: head, affectsComponents: [head], category: eyes, order: 3, label: Socket Depth, default: 0.0, min: -1.0, max: 1.0, step: 0.01}
+  eyeTilt: {type: float, scope: component, group: face, component: head, affectsComponents: [head], category: eyes, order: 4, label: Canthal Tilt, default: 0.05, min: -1.0, max: 1.0, step: 0.01}
+  eyelidOpenness: {type: float, scope: component, group: face, component: head, affectsComponents: [head], category: eyes, order: 5, label: Lid Openness, default: 0.05, min: -1.0, max: 1.0, step: 0.01}
+  lashLength: {type: float, scope: component, group: face, component: head, affectsComponents: [head], category: eyes, order: 6, label: Lash Length, default: 0.42, min: 0.0, max: 1.0, step: 0.01}
+  lashDensity: {type: float, scope: component, group: face, component: head, affectsComponents: [head], category: eyes, order: 7, label: Lash Volume, default: 0.55, min: 0.0, max: 1.0, step: 0.01}
+  lashCurl: {type: float, scope: component, group: face, component: head, affectsComponents: [head], category: eyes, order: 8, label: Lash Curl, default: 0.5, min: 0.0, max: 1.0, step: 0.01}
+
+  # Eyebrows
+  browHeight: {type: float, scope: component, group: face, component: head, affectsComponents: [head], category: brows, order: 0, label: Brow Height, default: 0.0, min: -1.0, max: 1.0, step: 0.01}
+  browRidge: {type: float, scope: component, group: face, component: head, affectsComponents: [head], category: brows, order: 1, label: Brow Bone, default: 0.0, min: -1.0, max: 1.0, step: 0.01}
+  browThickness: {type: float, scope: component, group: face, component: head, affectsComponents: [head], category: brows, order: 2, label: Thickness, default: 0.48, min: 0.0, max: 1.0, step: 0.01}
+  browArch: {type: float, scope: component, group: face, component: head, affectsComponents: [head], category: brows, order: 3, label: Arch, default: 0.18, min: -1.0, max: 1.0, step: 0.01}
+  browLength: {type: float, scope: component, group: face, component: head, affectsComponents: [head], category: brows, order: 4, label: Length, default: 0.05, min: -1.0, max: 1.0, step: 0.01}
+  browAngle: {type: float, scope: component, group: face, component: head, affectsComponents: [head], category: brows, order: 5, label: Slope Angle, default: 0.05, min: -1.0, max: 1.0, step: 0.01}
+
+  # Nose
+  noseLength: {type: float, scope: component, group: face, component: head, affectsComponents: [head], category: nose, order: 0, label: Nose Length, default: 0.0, min: -1.0, max: 1.0, step: 0.01}
+  noseWidth: {type: float, scope: component, group: face, component: head, affectsComponents: [head], category: nose, order: 1, label: Bridge Width, description: Controls nose bridge width, default: 0.0, min: -1.0, max: 1.0, step: 0.01}
+  noseBridge: {type: float, scope: component, group: face, component: head, affectsComponents: [head], category: nose, order: 2, label: Bridge Height, default: 0.0, min: -1.0, max: 1.0, step: 0.01}
+  noseBump: {type: float, scope: component, group: face, component: head, affectsComponents: [head], category: nose, order: 3, label: Dorsal Curve, default: 0.0, min: -1.0, max: 1.0, step: 0.01}
+  noseTipSize: {type: float, scope: component, group: face, component: head, affectsComponents: [head], category: nose, order: 4, label: Tip Volume, default: 0.0, min: -1.0, max: 1.0, step: 0.01}
+  noseTipAngle: {type: float, scope: component, group: face, component: head, affectsComponents: [head], category: nose, order: 5, label: Tip Upturn, default: 0.0, min: -1.0, max: 1.0, step: 0.01}
+  nostrilFlare: {type: float, scope: component, group: face, component: head, affectsComponents: [head], category: nose, order: 6, label: Nostril Flare, default: 0.0, min: -1.0, max: 1.0, step: 0.01}
+  nostrilSize: {type: float, scope: component, group: face, component: head, affectsComponents: [head], category: nose, order: 7, label: Nostril Depth, default: 0.0, min: -1.0, max: 1.0, step: 0.01}
+
+  # Mouth & Lips
+  mouthWidth: {type: float, scope: component, group: face, component: head, affectsComponents: [head], category: mouth, order: 0, label: Mouth Width, default: 0.0, min: -1.0, max: 1.0, step: 0.01}
+  mouthHeight: {type: float, scope: component, group: face, component: head, affectsComponents: [head], category: mouth, order: 1, label: Mouth Height, default: 0.0, min: -1.0, max: 1.0, step: 0.01}
+  lipFullness: {type: float, scope: component, group: face, component: head, affectsComponents: [head], category: mouth, order: 2, label: Lip Fullness, default: 0.08, min: -1.0, max: 1.0, step: 0.01}
+  upperLipFullness: {type: float, scope: component, group: face, component: head, affectsComponents: [head], category: mouth, order: 3, label: Upper Lip, default: 0.06, min: -1.0, max: 1.0, step: 0.01}
+  lowerLipFullness: {type: float, scope: component, group: face, component: head, affectsComponents: [head], category: mouth, order: 4, label: Lower Lip, default: 0.1, min: -1.0, max: 1.0, step: 0.01}
+  upperLipShape: {type: float, scope: component, group: face, component: head, affectsComponents: [head], category: mouth, order: 5, label: "Cupid's Bow", default: 0.15, min: -1.0, max: 1.0, step: 0.01}
+  mouthCurve: {type: float, scope: component, group: face, component: head, affectsComponents: [head], category: mouth, order: 6, label: Corner Curve, default: 0.1, min: -1.0, max: 1.0, step: 0.01}
+  mouthProtrusion: {type: float, scope: component, group: face, component: head, affectsComponents: [head], category: mouth, order: 7, label: Projection, default: 0.0, min: -1.0, max: 1.0, step: 0.01}
+  philtrumDepth: {type: float, scope: component, group: face, component: head, affectsComponents: [head], category: mouth, order: 8, label: Philtrum, default: 0.15, min: -1.0, max: 1.0, step: 0.01}
+
+  # Ears
+  earSize: {type: float, scope: component, group: face, component: head, affectsComponents: [head], category: ears, order: 0, label: Ear Size, default: 0.0, min: -1.0, max: 1.0, step: 0.01}
+  earHeight: {type: float, scope: component, group: face, component: head, affectsComponents: [head], category: ears, order: 1, label: Ear Position, default: 0.0, min: -1.0, max: 1.0, step: 0.01}
+  earAngle: {type: float, scope: component, group: face, component: head, affectsComponents: [head], category: ears, order: 2, label: Ear Flare, default: 0.0, min: -1.0, max: 1.0, step: 0.01}
+  earLobeSize: {type: float, scope: component, group: face, component: head, affectsComponents: [head], category: ears, order: 3, label: Earlobe Size, default: 0.0, min: -1.0, max: 1.0, step: 0.01}
+  earPoint: {type: float, scope: component, group: face, component: head, affectsComponents: [head], category: ears, order: 4, label: Helix Point, default: 0.0, min: 0.0, max: 1.0, step: 0.01}
+
+  # Neck & Bust (neck/shoulders/collarbone propagate to body attachment & torso)
+  neckLength: {type: float, scope: component, group: face, component: head, affectsComponents: [head, body], category: neck, order: 0, label: Neck Length, default: 0.0, min: -1.0, max: 1.0, step: 0.01}
+  neckWidth: {type: float, scope: component, group: face, component: head, affectsComponents: [head, body], category: neck, order: 1, label: Neck Width, default: 0.0, min: -1.0, max: 1.0, step: 0.01}
+  neckDepth: {type: float, scope: component, group: face, component: head, affectsComponents: [head, body], category: neck, order: 2, label: Neck Depth, default: 0.0, min: -1.0, max: 1.0, step: 0.01}
+  adamsApple: {type: float, scope: component, group: face, component: head, affectsComponents: [head], category: neck, order: 3, label: "Adam's Apple", default: 0.0, min: -1.0, max: 1.0, step: 0.01}
+  shoulderWidth: {type: float, scope: family, group: face, component: head, affectsComponents: [head, body], category: neck, order: 4, label: Shoulder Width, description: Shared shoulder span for bust and full-body torso, default: 0.0, min: -1.0, max: 1.0, step: 0.01}
+  collarbone: {type: float, scope: family, group: face, component: head, affectsComponents: [head, body], category: neck, order: 5, label: Collarbone, description: Shared clavicle definition across bust and torso, default: 0.18, min: -1.0, max: 1.0, step: 0.01}
+
+  # Global Body Build Parameters
+  height: {type: float, scope: global, group: body, component: body, affectsComponents: [body], category: build, order: 0, label: Height, default: 0.0, min: -1.0, max: 1.0, step: 0.01}
+  muscleTone: {type: float, scope: global, group: body, component: body, affectsComponents: [body], category: build, order: 1, label: Muscle Tone, default: 0.35, min: 0.0, max: 1.0, step: 0.01}
+  bodyWeight: {type: float, scope: global, group: body, component: body, affectsComponents: [body], category: build, order: 2, label: Body Mass, default: 0.0, min: -1.0, max: 1.0, step: 0.01}
+  stanceWidth: {type: float, scope: component, group: body, component: body, affectsComponents: [body], category: build, order: 3, label: Stance Width, default: 0.0, min: -1.0, max: 1.0, step: 0.01}
+
+  # Torso
+  torsoLength: {type: float, scope: component, group: body, component: body, affectsComponents: [body], category: torso, order: 0, label: Torso Length, default: 0.0, min: -1.0, max: 1.0, step: 0.01}
+  chestSize: {type: float, scope: component, group: body, component: body, affectsComponents: [body], category: torso, order: 1, label: Chest Volume, default: 0.0, min: -1.0, max: 1.0, step: 0.01}
+  bustSize: {type: float, scope: component, group: body, component: body, affectsComponents: [body], category: torso, order: 2, label: Bust Fullness, default: 0.18, min: 0.0, max: 1.0, step: 0.01}
+  waistWidth: {type: float, scope: component, group: body, component: body, affectsComponents: [body], category: torso, order: 3, label: Waist Width, default: 0.0, min: -1.0, max: 1.0, step: 0.01}
+  hipWidth: {type: float, scope: component, group: body, component: body, affectsComponents: [body], category: torso, order: 4, label: Hip Width, default: 0.0, min: -1.0, max: 1.0, step: 0.01}
+  abdomenDepth: {type: float, scope: component, group: body, component: body, affectsComponents: [body], category: torso, order: 5, label: Abdomen Depth, default: 0.0, min: -1.0, max: 1.0, step: 0.01}
+  gluteVolume: {type: float, scope: component, group: body, component: body, affectsComponents: [body], category: torso, order: 6, label: Glute Volume, default: 0.1, min: -1.0, max: 1.0, step: 0.01}
+
+  # Arms & Hands
+  armLength: {type: float, scope: component, group: body, component: body, affectsComponents: [body], category: arms, order: 0, label: Arm Length, default: 0.0, min: -1.0, max: 1.0, step: 0.01}
+  armThickness: {type: float, scope: component, group: body, component: body, affectsComponents: [body], category: arms, order: 1, label: Arm Thickness, default: 0.0, min: -1.0, max: 1.0, step: 0.01}
+  bicepSize: {type: float, scope: component, group: body, component: body, affectsComponents: [body], category: arms, order: 2, label: Upper Arm, default: 0.0, min: -1.0, max: 1.0, step: 0.01}
+  forearmSize: {type: float, scope: component, group: body, component: body, affectsComponents: [body], category: arms, order: 3, label: Forearm, default: 0.0, min: -1.0, max: 1.0, step: 0.01}
+  handSize: {type: float, scope: component, group: body, component: body, affectsComponents: [body], category: arms, order: 4, label: Hand Size, default: 0.0, min: -1.0, max: 1.0, step: 0.01}
+
+  # Legs & Feet
+  legLength: {type: float, scope: component, group: body, component: body, affectsComponents: [body], category: legs, order: 0, label: Leg Length, default: 0.0, min: -1.0, max: 1.0, step: 0.01}
+  thighThickness: {type: float, scope: component, group: body, component: body, affectsComponents: [body], category: legs, order: 1, label: Thigh Width, default: 0.0, min: -1.0, max: 1.0, step: 0.01}
+  calfSize: {type: float, scope: component, group: body, component: body, affectsComponents: [body], category: legs, order: 2, label: Calf Volume, default: 0.0, min: -1.0, max: 1.0, step: 0.01}
+  footSize: {type: float, scope: component, group: body, component: body, affectsComponents: [body], category: legs, order: 3, label: Foot Size, default: 0.0, min: -1.0, max: 1.0, step: 0.01}

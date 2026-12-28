@@ -1,0 +1,111 @@
+schema_version: "1.0"
+
+# Extracted exact profile station ratios and digit/toe layouts from the existing
+# face_generator.py and body_generator.py.
+
+head:
+  # s, rx/zFront/zBack/zCenter multipliers & shaping weights
+  yOffset: 0.20
+  fullBodyTrimS: 0.83
+  neckJointStationIndex: 12
+  radialWarpK: 0.50
+  focusTFullBody: 0.48
+  focusTBust: 0.39
+  bustDropHeight: 0.44
+  chinToNeckTopOffset: 0.145
+  jawBaseRefWidth: 0.57
+  chinBaseRefWidth: 0.175
+  stations:
+    - {s: 0.00, y: crownY, rx: 0.002, zFront: 0.002, zBack: 0.002, zCenter: -0.14, faceFlat: 0.0, backFullness: 0.0, scaleAbs: true}
+    - {s: 0.055, yOff: -0.08, rx: 0.47, zFront: 0.44, zBack: 0.54, zCenter: -0.13, faceFlat: 0.04, backFullness: 0.10}
+    - {s: 0.125, yOff: 0.04, rx: 0.69, zFront: 0.72, zBack: 0.84, zCenter: -0.12, faceFlat: 0.12, backFullness: 0.20}
+    - {s: 0.195, yScale: 0.73, rx: 0.735, zFront: 0.81, zBack: 0.94, zCenter: -0.10, faceFlat: 0.22, backFullness: 0.24}
+    - {s: 0.265, y: browY, rx: 0.728, zFront: 0.835, zBack: 0.95, zCenter: -0.075, faceFlat: 0.26, backFullness: 0.22}
+    - {s: 0.315, y: eyeY, rx: 0.715, zFront: 0.795, zBack: 0.89, zCenter: -0.07, faceFlat: 0.26, backFullness: 0.18}
+    - {s: 0.38, y: cheekY, rx: 0.70, zFront: 0.805, zBack: 0.76, zCenter: -0.07, faceFlat: 0.26, backFullness: 0.14}
+    - {s: 0.46, y: mouthY, rx: 0.62, zFront: 0.795, zBack: 0.61, zCenter: -0.07, faceFlat: 0.22, backFullness: 0.10, jawLerp: 0.78, rxMin: 0.48, rxMax: 0.78}
+    - {s: 0.54, yOff: 0.06, rx: 0.48, zFront: chinZFront, zBack: 0.44, zCenter: -0.08, faceFlat: 0.16, backFullness: 0.08, jawLerp: 0.64, chinAdd: 0.4, rxMin: 0.37, rxMax: 0.65}
+    - {s: 0.59, yOff: -0.012, rx: 0.36, zFrontRatio: 0.76, zBack: 0.37, zCenter: -0.13, faceFlat: 0.12, backFullness: 0.06, chinAdd: 0.44, rxMin: 0.29, rxMax: 0.55}
+    - {s: 0.64, yOff: 0.02, rxNeck: 0.94, zFrontNeck: 0.96, zBackNeck: 1.02, zCenter: -0.155, faceFlat: 0.05, backFullness: 0.06}
+    - {s: 0.74, yLerp: 0.52, rxNeck: 0.93, zFrontNeck: 0.93, zBackNeck: 0.98, zCenter: -0.11, faceFlat: 0.04, backFullness: 0.05}
+    - {s: 0.83, y: neckBottomY, rxNeck: 1.18, zFrontNeck: 1.06, zBackNeck: 1.04, zCenter: -0.06, faceFlat: 0.08, backFullness: 0.06}
+    - {s: 0.92, yLerp: 0.52, rxShoulder: 0.88, zFrontAbs: 0.54, zBackAbs: 0.48, zCenterAbs: -0.05, faceFlat: 0.20, backFullness: 0.14}
+    - {s: 1.00, y: bustBottomY, rxShoulder: 1.0, zFrontAbs: 0.56, zBackAbs: 0.50, zCenterAbs: -0.05, faceFlat: 0.22, backFullness: 0.14}
+
+body:
+  torso:
+    neckAttachYOffset: 0.08
+    shoulderDropBase: 0.56
+    chestRatio: 0.24
+    ribsRatio: 0.44
+    waistRatio: 0.62
+    hipRatio: 0.80
+    pelvisRatio: 1.00
+    stations:
+      - {s: 0.00, flat: 0.06, neckScale: 0.99}
+      - {s: 0.08, yLerp: 0.52, z: -0.09, rxLerp: 0.56, rxTarget: 0.86, dfLerp: 0.56, dfTarget: 0.78, dbLerp: 0.56, dbTarget: 0.85, flat: 0.14}
+      - {s: 0.16, z: -0.14, rxScale: 1.0, dfScale: 0.90, dbScale: 0.98, flat: 0.25}
+      - {s: 0.30, z: -0.16, rxScale: 1.05, dfScale: 1.02, dbScale: 1.03, flat: 0.28}
+      - {s: 0.46, z: -0.08, rxScale: 0.89, dfLerp: 0.56, dbLerp: 0.56, flat: 0.24}
+      - {s: 0.62, z: 0.06, rxScale: 1.0, dfScale: 1.0, dbScale: 0.90, flat: 0.20}
+      - {s: 0.78, z: -0.06, rxScale: 1.0, dfScale: 1.0, dbScale: 1.0, flat: 0.18}
+      - {s: 0.91, yLerp: 0.70, z: -0.12, rxScale: 0.87, dfScale: 0.80, dbScale: 1.02, flat: 0.14}
+      - {s: 1.00, z: -0.05, rxScale: 0.26, dfScale: 0.30, dbScale: 0.32, flat: 0.04}
+  arm:
+    shoulderInsetX: 0.22
+    shoulderOffsetY: 0.10
+    wristXRatio: 0.27
+    wristYRatio: 0.96
+    wristZBase: 0.08
+    handOriginOffsetY: -0.39
+    handOriginOffsetZ: 0.05
+    handOriginOffsetX: 0.065
+    splayAxisX: 0.22
+    # [z_off, length_f, r_f, curl, splay]
+    fingers:
+      - [0.22, 0.49, 0.065, 0.14, 0.045]
+      - [0.07, 0.55, 0.067, 0.17, 0.00]
+      - [-0.075, 0.50, 0.063, 0.19, -0.03]
+      - [-0.20, 0.40, 0.053, 0.21, -0.055]
+    thumbRadii: [0.088, 0.080, 0.070, 0.046]
+    fingerRadiiScale: [1.0, 0.90, 0.78, 0.46]
+    fingerFlatten: [1.0, 0.92]
+    thumbFlatten: [1.05, 0.95]
+    digitSegsRatio: 0.45
+    stations:
+      - {s: 0.00, xOff: -0.16, yOff: 0.14, z: -0.10, rx: 0.36, rzF: 0.36, rzB: 0.38, mult: bicep, flat: 0.0}
+      - {s: 0.10, tx: 0.06, ty: 0.07, z: -0.09, rx: 0.53, rzF: 0.50, rzB: 0.52, mult: bicep, flat: 0.05}
+      - {s: 0.28, tx: 0.26, ty: 0.26, z: -0.06, rx: 0.43, rzF: 0.48, rzB: 0.46, mult: bicep, flat: 0.05}
+      - {s: 0.47, tx: 0.48, ty: 0.48, z: -0.11, rx: 0.35, rzF: 0.32, rzB: 0.37, mult: thick, flat: 0.08}
+      - {s: 0.60, tx: 0.60, ty: 0.60, z: -0.03, rx: 0.39, rzF: 0.39, rzB: 0.38, mult: forearm, flat: 0.06}
+      - {s: 0.80, tx: 0.82, ty: 0.82, z: 0.04, rx: 0.27, rzF: 0.25, rzB: 0.25, mult: forearm, flat: 0.10}
+      - {s: 0.90, tx: 0.92, ty: 0.92, zWrist: 0.85, rx: 0.21, rzF: 0.25, rzB: 0.24, mult: hand, flat: 0.16}
+      - {s: 0.97, wristXOff: 0.06, wristYOff: -0.34, wristZOff: 0.05, rx: 0.13, rzF: 0.34, rzB: 0.26, mult: hand, flat: 0.28}
+      - {s: 1.00, wristXOff: 0.07, wristYOff: -0.44, wristZOff: 0.05, rx: 0.11, rzF: 0.31, rzB: 0.22, mult: hand, flat: 0.26}
+  leg:
+    hipSocketXRatio: 0.50
+    ankleXRatio: 0.96
+    startYLerp: 0.36
+    digitSegsRatio: 0.42
+    # [x_off, length_f, r_f]
+    toes:
+      - [-0.20, 0.36, 0.095]
+      - [-0.06, 0.34, 0.068]
+      - [0.06, 0.29, 0.062]
+      - [0.17, 0.24, 0.056]
+      - [0.27, 0.19, 0.048]
+    toeRadiiScale: [0.96, 0.90, 0.78, 0.45]
+    toeFlatten: [0.85, 0.95]
+    ballZBase: 1.06
+    stations:
+      - {s: 0.00, xHipScale: 0.86, yOff: 0.34, z: -0.07, rx: 0.62, rzF: 0.64, rzB: 0.74, mult: thigh, flat: 0.04}
+      - {s: 0.12, tx: 0.10, yFrac: 0.10, z: -0.02, rx: 0.67, rzF: 0.70, rzB: 0.76, mult: thigh, flat: 0.08}
+      - {s: 0.29, tx: 0.28, yFrac: 0.28, z: 0.04, rx: 0.56, rzF: 0.62, rzB: 0.58, mult: thigh, flat: 0.08}
+      - {s: 0.44, tx: 0.45, yFrac: 0.45, z: 0.04, rx: 0.418, rzF: 0.4465, rzB: 0.418, mult: thigh, flat: 0.10}
+      - {s: 0.51, tx: 0.52, yFrac: 0.52, z: 0.07, rx: 0.39, rzF: 0.43, rzB: 0.36, mult: none, flat: 0.14}
+      - {s: 0.64, tx: 0.64, yFrac: 0.64, z: -0.08, rx: 0.44, rzF: 0.41, rzB: 0.59, mult: calf, flat: 0.08}
+      - {s: 0.79, tx: 0.80, yFrac: 0.80, z: -0.06, rx: 0.2726, rzF: 0.282, rzB: 0.3196, mult: calf, flat: 0.08}
+      - {s: 0.885, xAnkleScale: 1.0, yFrac: 0.90, z: -0.05, rx: 0.24, rzF: 0.29, rzB: 0.27, mult: none, flat: 0.10}
+      - {s: 0.945, xAnkleScale: 1.01, soleYOff: 0.36, zFoot: 0.22, rx: 0.30, rzF: 0.68, rzB: 0.44, mult: foot, flat: 0.20}
+      - {s: 0.985, xAnkleScale: 1.02, soleYAbs: 0.10, zFoot: 0.40, rx: 0.33, rzF: 0.72, rzB: 0.46, mult: foot, flat: 0.26}
+      - {s: 1.00, xAnkleScale: 1.02, soleYAbs: 0.0, zFoot: 0.36, rx: 0.22, rzF: 0.48, rzB: 0.28, mult: foot, flat: 0.20}

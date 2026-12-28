@@ -1,0 +1,42 @@
+id: editorial
+model_id: human
+model_version: "1.0.0"
+name: Editorial
+subtitle: Tall slender silhouette
+values:
+  gender: -0.45
+  age: 0.16
+  headScaleX: -0.14
+  headScaleY: 0.14
+  cheekboneHeight: 0.56
+  cheekboneWidth: 0.34
+  cheekFullness: -0.38
+  jawWidth: -0.08
+  jawAngle: 0.3
+  chinWidth: -0.26
+  eyeTilt: 0.42
+  lashLength: 0.85
+  lashDensity: 0.85
+  lashCurl: 0.82
+  browHeight: 0.24
+  browArch: 0.65
+  browThickness: 0.44
+  noseWidth: -0.22
+  noseBridge: 0.25
+  lipFullness: 0.42
+  upperLipShape: 0.48
+  neckLength: 0.26
+  collarbone: 0.52
+  height: 0.48
+  muscleTone: 0.24
+  bodyWeight: -0.45
+  torsoLength: 0.12
+  chestSize: -0.28
+  bustSize: 0.35
+  waistWidth: -0.45
+  hipWidth: 0.14
+  armLength: 0.18
+  armThickness: -0.36
+  legLength: 0.36
+  thighThickness: -0.26
+  calfSize: -0.22

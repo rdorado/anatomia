@@ -1,0 +1,37 @@
+id: athletic
+model_id: human
+model_version: "1.0.0"
+name: Athletic
+subtitle: Lean sculpted physique
+values:
+  gender: 0.32
+  age: 0.18
+  cheekboneHeight: 0.38
+  cheekFullness: -0.25
+  jawWidth: 0.22
+  jawAngle: 0.34
+  chinProjection: 0.16
+  browThickness: 0.56
+  browArch: 0.1
+  browAngle: 0.22
+  lashLength: 0.36
+  noseBridge: 0.28
+  lipFullness: 0.06
+  neckWidth: 0.18
+  shoulderWidth: 0.28
+  collarbone: 0.4
+  height: 0.22
+  muscleTone: 0.92
+  bodyWeight: -0.22
+  chestSize: 0.28
+  bustSize: 0.12
+  waistWidth: -0.26
+  hipWidth: -0.08
+  abdomenDepth: -0.25
+  gluteVolume: 0.32
+  armThickness: 0.24
+  bicepSize: 0.36
+  forearmSize: 0.26
+  legLength: 0.16
+  thighThickness: 0.18
+  calfSize: 0.34

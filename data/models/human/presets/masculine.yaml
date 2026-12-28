@@ -1,0 +1,53 @@
+id: masculine
+model_id: human
+model_version: "1.0.0"
+name: Masculine
+subtitle: "Broad shoulders & strong jaw"
+values:
+  gender: 0.92
+  age: 0.26
+  headScaleX: 0.1
+  foreheadSlope: 0.22
+  cheekboneWidth: 0.12
+  cheekFullness: -0.14
+  jawWidth: 0.36
+  jawAngle: 0.48
+  chinWidth: 0.32
+  chinHeight: 0.16
+  chinProjection: 0.18
+  eyeDepth: 0.26
+  eyelidOpenness: -0.1
+  lashLength: 0.24
+  lashDensity: 0.35
+  lashCurl: 0.22
+  browHeight: -0.2
+  browRidge: 0.48
+  browThickness: 0.72
+  browArch: -0.15
+  browAngle: 0.32
+  noseLength: 0.16
+  noseWidth: 0.2
+  noseBridge: 0.32
+  noseBump: 0.2
+  nostrilFlare: 0.14
+  lipFullness: -0.14
+  mouthWidth: 0.14
+  neckWidth: 0.34
+  neckDepth: 0.22
+  adamsApple: 0.65
+  shoulderWidth: 0.38
+  height: 0.28
+  muscleTone: 0.68
+  bodyWeight: 0.12
+  chestSize: 0.42
+  bustSize: 0.0
+  waistWidth: 0.12
+  hipWidth: -0.22
+  gluteVolume: 0.05
+  armThickness: 0.36
+  bicepSize: 0.45
+  forearmSize: 0.32
+  handSize: 0.22
+  thighThickness: 0.22
+  calfSize: 0.24
+  footSize: 0.22

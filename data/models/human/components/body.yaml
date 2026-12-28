@@ -1,0 +1,24 @@
+id: body
+label: Full Body
+plugin: human.body
+description: Parametric human torso, articulated arms/hands with digits, and legs/feet with toes.
+optional: true
+defaultEnabled: false
+toggleKey: showBody
+dependencies: [head]
+parameterGroups: [body]
+meshes:
+  - torso
+  - leftArm
+  - rightArm
+  - leftLeg
+  - rightLeg
+capabilities:
+  digits: true
+  grounding: true
+attachments:
+  - name: neck_base
+    kind: elliptic_ring
+    direction: requires
+    space: world
+    description: Attaches torso top ring seamlessly to the head component's neck_base joint.

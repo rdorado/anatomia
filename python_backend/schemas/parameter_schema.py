@@ -1,0 +1,354 @@
+"""Typed parameter schema definitions, validation, and sanitization."""
+
+from __future__ import annotations
+
+import math
+import re
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Tuple
+
+VALID_PARAM_TYPES = {"float", "integer", "boolean", "enum", "color", "vector", "string"}
+VALID_PARAM_SCOPES = {"global", "family", "component"}
+
+_HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+
+
+class SchemaValidationError(ValueError):
+    """Raised when a model definition, parameter schema, or preset fails validation."""
+
+
+@dataclass(frozen=True)
+class ParameterDefinition:
+    id: str
+    type: str
+    scope: str
+    default: Any
+    category: str
+    label: str
+    description: str = ""
+    group: str = "face"  # legacy transport group ('face' | 'body' | 'appearance' | custom)
+    component: Optional[str] = None
+    affects_components: Tuple[str, ...] = ()
+    min_value: Optional[float] = None
+    max_value: Optional[float] = None
+    step: Optional[float] = None
+    unit: Optional[str] = None
+    order: int = 0
+    advanced: bool = False
+    left_label: Optional[str] = None
+    right_label: Optional[str] = None
+    options: Tuple[Dict[str, str], ...] = ()
+    vector_size: Optional[int] = None
+    visible_when: Optional[Dict[str, Any]] = None
+    dependencies: Tuple[str, ...] = ()
+    randomize: Optional[Dict[str, Any]] = None
+
+    def sanitize(self, value: Any) -> Any:
+        if self.type == "float":
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                fval = float(value)
+                if math.isfinite(fval):
+                    lo = self.min_value if self.min_value is not None else -math.inf
+                    hi = self.max_value if self.max_value is not None else math.inf
+                    return lo if fval < lo else hi if fval > hi else fval
+            return float(self.default)
+
+        if self.type == "integer":
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                fval = float(value)
+                if math.isfinite(fval):
+                    ival = int(round(fval))
+                    lo = int(self.min_value) if self.min_value is not None else ival
+                    hi = int(self.max_value) if self.max_value is not None else ival
+                    return lo if ival < lo else hi if ival > hi else ival
+            return int(self.default)
+
+        if self.type == "boolean":
+            if isinstance(value, bool):
+                return value
+            return bool(self.default)
+
+        if self.type == "enum":
+            allowed = {opt["value"] for opt in self.options}
+            if isinstance(value, str) and value in allowed:
+                return value
+            return self.default
+
+        if self.type == "color":
+            if isinstance(value, str) and _HEX_COLOR_RE.match(value.strip()):
+                return value.strip()
+            return str(self.default)
+
+        if self.type == "vector":
+            size = self.vector_size or len(self.default)
+            if isinstance(value, (list, tuple)) and len(value) == size:
+                out: List[float] = []
+                for idx, item in enumerate(value):
+                    if isinstance(item, (int, float)) and not isinstance(item, bool) and math.isfinite(float(item)):
+                        fval = float(item)
+                        if self.min_value is not None:
+                            fval = max(self.min_value, fval)
+                        if self.max_value is not None:
+                            fval = min(self.max_value, fval)
+                        out.append(fval)
+                    else:
+                        out.append(float(self.default[idx]))
+                return out
+            return list(self.default)
+
+        if self.type == "string":
+            if isinstance(value, str):
+                return value[:128]
+            return str(self.default)
+
+        return self.default
+
+    def to_json(self) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "id": self.id,
+            "key": self.id,
+            "type": self.type,
+            "scope": self.scope,
+            "default": self.default,
+            "category": self.category,
+            "group": self.group,
+            "label": self.label,
+            "description": self.description,
+            "order": self.order,
+            "advanced": self.advanced,
+            "affectsComponents": list(self.affects_components),
+        }
+        if self.component is not None:
+            payload["component"] = self.component
+        if self.min_value is not None:
+            payload["min"] = self.min_value
+        if self.max_value is not None:
+            payload["max"] = self.max_value
+        if self.step is not None:
+            payload["step"] = self.step
+        if self.unit is not None:
+            payload["unit"] = self.unit
+        if self.left_label is not None:
+            payload["leftLabel"] = self.left_label
+        if self.right_label is not None:
+            payload["rightLabel"] = self.right_label
+        if self.options:
+            payload["options"] = [dict(o) for o in self.options]
+        if self.vector_size is not None:
+            payload["vectorSize"] = self.vector_size
+        if self.visible_when is not None:
+            payload["visibleWhen"] = dict(self.visible_when)
+        if self.dependencies:
+            payload["dependencies"] = list(self.dependencies)
+        return payload
+
+
+@dataclass(frozen=True)
+class CategoryDefinition:
+    id: str
+    label: str
+    group: str
+    order: int = 0
+    component: Optional[str] = None
+    description: str = ""
+
+    def to_json(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "label": self.label,
+            "group": self.group,
+            "order": self.order,
+            "component": self.component,
+            "description": self.description,
+        }
+
+
+def parse_parameter_definitions(raw: Any, source: str) -> Tuple[List[CategoryDefinition], Dict[str, ParameterDefinition]]:
+    if not isinstance(raw, dict):
+        raise SchemaValidationError(f"{source}: root must be a mapping.")
+
+    categories_raw = raw.get("categories", [])
+    categories: List[CategoryDefinition] = []
+    seen_cats: set[str] = set()
+    if not isinstance(categories_raw, list):
+        raise SchemaValidationError(f"{source}: 'categories' must be a list.")
+    for idx, c in enumerate(categories_raw):
+        if not isinstance(c, dict):
+            raise SchemaValidationError(f"{source}: category #{idx} must be a mapping.")
+        cid = c.get("id")
+        label = c.get("label")
+        group = c.get("group", "face")
+        if not isinstance(cid, str) or not cid:
+            raise SchemaValidationError(f"{source}: category #{idx} missing valid 'id'.")
+        if cid in seen_cats:
+            raise SchemaValidationError(f"{source}: duplicate category id '{cid}'.")
+        if not isinstance(label, str) or not label:
+            raise SchemaValidationError(f"{source}: category '{cid}' missing valid 'label'.")
+        seen_cats.add(cid)
+        categories.append(
+            CategoryDefinition(
+                id=cid,
+                label=label,
+                group=str(group),
+                order=int(c.get("order", idx)),
+                component=c.get("component"),
+                description=str(c.get("description", "")),
+            )
+        )
+
+    params_raw = raw.get("parameters")
+    if not isinstance(params_raw, dict):
+        raise SchemaValidationError(f"{source}: 'parameters' must be a mapping.")
+
+    params: Dict[str, ParameterDefinition] = {}
+    for order_idx, (pid, spec) in enumerate(params_raw.items()):
+        if not isinstance(pid, str) or not pid.isidentifier():
+            raise SchemaValidationError(f"{source}: invalid parameter id {pid!r}.")
+        if not isinstance(spec, dict):
+            raise SchemaValidationError(f"{source}: parameter '{pid}' must be a mapping.")
+
+        ptype = spec.get("type", "float")
+        if ptype not in VALID_PARAM_TYPES:
+            raise SchemaValidationError(
+                f"{source}: parameter '{pid}' has unsupported type '{ptype}'. Allowed: {sorted(VALID_PARAM_TYPES)}."
+            )
+
+        scope = spec.get("scope", "component")
+        if scope not in VALID_PARAM_SCOPES:
+            raise SchemaValidationError(
+                f"{source}: parameter '{pid}' has invalid scope '{scope}'. Allowed: {sorted(VALID_PARAM_SCOPES)}."
+            )
+
+        category = spec.get("category")
+        if not isinstance(category, str) or not category:
+            raise SchemaValidationError(f"{source}: parameter '{pid}' missing 'category'.")
+        if seen_cats and category not in seen_cats:
+            raise SchemaValidationError(f"{source}: parameter '{pid}' references unknown category '{category}'.")
+
+        label = spec.get("label")
+        if not isinstance(label, str) or not label:
+            raise SchemaValidationError(f"{source}: parameter '{pid}' missing 'label'.")
+
+        if "default" not in spec:
+            raise SchemaValidationError(f"{source}: parameter '{pid}' missing 'default'.")
+        default_val = spec["default"]
+
+        min_val: Optional[float] = None
+        max_val: Optional[float] = None
+        step_val: Optional[float] = None
+        options: List[Dict[str, str]] = []
+        vec_size: Optional[int] = None
+
+        if ptype in ("float", "integer"):
+            if "min" in spec and spec["min"] is not None:
+                min_val = float(spec["min"])
+            if "max" in spec and spec["max"] is not None:
+                max_val = float(spec["max"])
+            if min_val is not None and max_val is not None and min_val > max_val:
+                raise SchemaValidationError(f"{source}: parameter '{pid}' has min ({min_val}) > max ({max_val}).")
+            if not isinstance(default_val, (int, float)) or isinstance(default_val, bool):
+                raise SchemaValidationError(f"{source}: parameter '{pid}' default must be numeric.")
+            fdef = float(default_val)
+            if not math.isfinite(fdef):
+                raise SchemaValidationError(f"{source}: parameter '{pid}' default must be finite.")
+            if (min_val is not None and fdef < min_val) or (max_val is not None and fdef > max_val):
+                raise SchemaValidationError(
+                    f"{source}: parameter '{pid}' default ({fdef}) outside bounds [{min_val}, {max_val}]."
+                )
+            default_val = int(fdef) if ptype == "integer" else fdef
+            if "step" in spec and spec["step"] is not None:
+                step_val = float(spec["step"])
+                if step_val <= 0:
+                    raise SchemaValidationError(f"{source}: parameter '{pid}' step must be > 0.")
+
+        elif ptype == "boolean":
+            if not isinstance(default_val, bool):
+                raise SchemaValidationError(f"{source}: parameter '{pid}' default must be boolean.")
+
+        elif ptype == "enum":
+            opts_raw = spec.get("options")
+            if not isinstance(opts_raw, list) or not opts_raw:
+                raise SchemaValidationError(f"{source}: enum parameter '{pid}' must declare non-empty 'options'.")
+            allowed_vals = set()
+            for opt in opts_raw:
+                if isinstance(opt, str):
+                    options.append({"value": opt, "label": opt})
+                    allowed_vals.add(opt)
+                elif isinstance(opt, dict) and isinstance(opt.get("value"), str):
+                    options.append({"value": opt["value"], "label": str(opt.get("label", opt["value"]))})
+                    allowed_vals.add(opt["value"])
+                else:
+                    raise SchemaValidationError(f"{source}: invalid option {opt!r} in enum '{pid}'.")
+            if not isinstance(default_val, str) or default_val not in allowed_vals:
+                raise SchemaValidationError(f"{source}: enum '{pid}' default {default_val!r} not in options.")
+
+        elif ptype == "color":
+            if not isinstance(default_val, str) or not _HEX_COLOR_RE.match(default_val.strip()):
+                raise SchemaValidationError(f"{source}: color '{pid}' default {default_val!r} must be #RRGGBB.")
+            default_val = default_val.strip()
+
+        elif ptype == "vector":
+            if not isinstance(default_val, list) or not all(
+                isinstance(v, (int, float)) and not isinstance(v, bool) for v in default_val
+            ):
+                raise SchemaValidationError(f"{source}: vector '{pid}' default must be a numeric list.")
+            vec_size = int(spec.get("vectorSize", len(default_val)))
+            if vec_size != len(default_val):
+                raise SchemaValidationError(f"{source}: vector '{pid}' default length does not match vectorSize.")
+            if "min" in spec and spec["min"] is not None:
+                min_val = float(spec["min"])
+            if "max" in spec and spec["max"] is not None:
+                max_val = float(spec["max"])
+            if "step" in spec and spec["step"] is not None:
+                step_val = float(spec["step"])
+            default_val = [float(v) for v in default_val]
+
+        elif ptype == "string":
+            if not isinstance(default_val, str):
+                raise SchemaValidationError(f"{source}: string '{pid}' default must be a string.")
+
+        affects_raw = spec.get("affectsComponents", [])
+        if not isinstance(affects_raw, list) or not all(isinstance(x, str) for x in affects_raw):
+            raise SchemaValidationError(f"{source}: parameter '{pid}' affectsComponents must be a list of strings.")
+
+        deps_raw = spec.get("dependencies", [])
+        if not isinstance(deps_raw, list) or not all(isinstance(x, str) for x in deps_raw):
+            raise SchemaValidationError(f"{source}: parameter '{pid}' dependencies must be a list of strings.")
+
+        params[pid] = ParameterDefinition(
+            id=pid,
+            type=ptype,
+            scope=scope,
+            default=default_val,
+            category=category,
+            label=label,
+            description=str(spec.get("description", "")),
+            group=str(spec.get("group", "face")),
+            component=spec.get("component"),
+            affects_components=tuple(affects_raw),
+            min_value=min_val,
+            max_value=max_val,
+            step=step_val,
+            unit=spec.get("unit"),
+            order=int(spec.get("order", order_idx)),
+            advanced=bool(spec.get("advanced", False)),
+            left_label=spec.get("leftLabel"),
+            right_label=spec.get("rightLabel"),
+            options=tuple(options),
+            vector_size=vec_size,
+            visible_when=spec.get("visibleWhen") if isinstance(spec.get("visibleWhen"), dict) else None,
+            dependencies=tuple(deps_raw),
+            randomize=spec.get("randomize") if isinstance(spec.get("randomize"), dict) else None,
+        )
+
+    # Validate parameter dependency references
+    for pid, pdef in params.items():
+        for dep in pdef.dependencies:
+            if dep not in params:
+                raise SchemaValidationError(f"{source}: parameter '{pid}' depends on unknown parameter '{dep}'.")
+        if pdef.visible_when:
+            ref = pdef.visible_when.get("parameter")
+            if isinstance(ref, str) and ref not in params:
+                raise SchemaValidationError(f"{source}: parameter '{pid}' visibleWhen references unknown '{ref}'.")
+
+    return sorted(categories, key=lambda c: c.order), params

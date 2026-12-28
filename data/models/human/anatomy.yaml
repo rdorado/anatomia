@@ -1,0 +1,202 @@
+schema_version: "1.0"
+
+# Model-specific anatomical coefficients and safe declarative derived metrics.
+# All expressions are parsed via AST allow-list (never eval'd) and resolved in
+# topological order before per-vertex loops. Editing any coefficient or formula
+# here changes generated geometry immediately without modifying Python code.
+
+derivedHeadMetrics:
+  head_sx: "1.0 + headScaleX * 0.13 + gender * 0.035"
+  head_sy: "1.0 + headScaleY * 0.10 + gender * 0.02"
+  head_sz: "1.0 + headScaleZ * 0.10 + gender * 0.025"
+
+  crown_y: "(1.38 + foreheadHeight * 0.07) * head_sy"
+  hairline_y: "(0.98 + foreheadHeight * 0.05) * head_sy"
+  brow_y: "(0.425 + browHeight * 0.045) * head_sy"
+  eye_y: "(0.31 + eyeHeight * 0.05) * head_sy"
+
+  nose_top_y: "eye_y + 0.05"
+  nose_length: "0.455 + noseLength * 0.062 + gender * 0.018"
+  nose_base_y: "nose_top_y - nose_length"
+  nose_tip_y: "nose_base_y + 0.068"
+
+  mouth_y: "nose_base_y - 0.158 + mouthHeight * 0.045"
+  chin_y: "mouth_y - 0.362 - chinHeight * 0.058 - gender * 0.016"
+  chin_sulcus_y: "mouth_y - 0.128"
+  jaw_y: "mouth_y - 0.005"
+  cheek_y: "(0.045 + cheekboneHeight * 0.06) * head_sy"
+
+  eye_radius: "(0.114 + eyeSize * 0.016 - gender * 0.005) * min(head_sx, 1.08)"
+  eye_x: "(0.282 + eyeSpacing * 0.042) * head_sx"
+  eye_openness: "0.052 + eyelidOpenness * 0.014 - gender * 0.003 + eyeSize * 0.005"
+  eye_tilt_rad: "eyeTilt * 0.18 - gender * 0.03 + 0.035"
+  eye_depth: "0.040 + eyeDepth * 0.036 + gender * 0.020"
+
+  brow_ridge: "0.038 + gender * 0.038 + browRidge * 0.048"
+
+  nose_width: "0.060 + gender * 0.01 + noseWidth * 0.018"
+  nose_bridge_proj: "0.112 + gender * 0.020 + noseBridge * 0.044"
+  nose_tip_proj: "0.275 + gender * 0.022 + noseBridge * 0.048 + noseTipSize * 0.016"
+  nose_tip_size: "0.064 + gender * 0.009 + noseTipSize * 0.02"
+  nose_tip_angle: "noseTipAngle * 0.042 - gender * 0.012"
+  nose_bump: "noseBump * 0.034 + gender * 0.012"
+  nostril_flare: "0.086 + gender * 0.011 + nostrilFlare * 0.026 + noseWidth * 0.014"
+  nostril_size: "0.029 + nostrilSize * 0.01"
+
+  mouth_half_width: "(0.218 + gender * 0.012 + mouthWidth * 0.048) * head_sx"
+  mouth_curve: "mouthCurve * 0.028"
+  lip_fullness: "clamp(1.0 - gender * 0.10 + lipFullness * 0.36, 0.52, 1.58)"
+  upper_lip_thick: "0.040 * clamp(lip_fullness + upperLipFullness * 0.32, 0.45, 1.85)"
+  lower_lip_thick: "0.050 * clamp(lip_fullness + lowerLipFullness * 0.30, 0.45, 1.85)"
+  cupid_bow: "0.016 - gender * 0.003 + upperLipShape * 0.013"
+  mouth_protrusion: "mouthProtrusion * 0.032"
+  philtrum_depth: "0.015 + philtrumDepth * 0.012"
+
+  forehead_slope: "foreheadSlope * 0.06 + gender * 0.028"
+  cheekbone_width: "0.026 + cheekboneWidth * 0.056 - gender * 0.004"
+  cheek_fullness: "cheekFullness * 0.042 - gender * 0.014 - age * 0.026"
+  jaw_half_width: "(0.57 + gender * 0.052 + jawWidth * 0.085) * head_sx"
+  jaw_angle: "gender * 0.32 + jawAngle"
+  chin_half_width: "(0.175 + gender * 0.042 + chinWidth * 0.05) * head_sx"
+  chin_proj: "0.018 + gender * 0.024 + chinProjection * 0.058"
+
+  neck_length: "0.56 + neckLength * 0.12 - gender * 0.015"
+  neck_width: "0.385 + gender * 0.062 + neckWidth * 0.072"
+  neck_depth: "0.365 + gender * 0.048 + neckDepth * 0.055"
+  adams_apple: "clamp(0.14 + gender * 0.32 + adamsApple * 0.48, 0.0, 1.0)"
+  shoulder_width: "1.24 + gender * 0.15 + shoulderWidth * 0.22"
+  collarbone_val: "clamp(0.24 + collarbone * 0.48 - gender * 0.06, 0.0, 1.0)"
+
+  ear_scale: "1.0 + earSize * 0.2"
+  ear_top_y: "brow_y + 0.015 + earHeight * 0.05"
+  ear_bottom_y: "nose_base_y - 0.012 + earHeight * 0.05"
+  ear_center_y: "(ear_top_y + ear_bottom_y) * 0.5"
+  ear_height: "(ear_top_y - ear_bottom_y) * ear_scale"
+  ear_width: "ear_height * 0.56"
+  ear_center_z: "-0.075 * head_sz"
+  ear_flare: "0.34 + earAngle * 0.30"
+  ear_lobe_scale: "1.0 + earLobeSize * 0.38"
+
+derivedBodyMetrics:
+  hScale: "1.0 + height * 0.14"
+  torsoLen: "(5.45 + torsoLength * 0.72) * hScale"
+  shoulderW: "(1.84 + gender * 0.24 + shoulderWidth * 0.26 + muscleTone * 0.11 + bodyWeight * 0.13) * hScale"
+  chestW: "(1.44 + gender * 0.16 + chestSize * 0.22 + bodyWeight * 0.20 + muscleTone * 0.09) * hScale"
+  waistW: "(1.06 + gender * 0.10 + waistWidth * 0.24 + bodyWeight * 0.28 - muscleTone * 0.06) * hScale"
+  hipW: "(1.38 - gender * 0.16 + hipWidth * 0.26 + bodyWeight * 0.24) * hScale"
+  chestDF: "(0.86 + chestSize * 0.14 + muscleTone * 0.09 + bodyWeight * 0.14) * hScale"
+  chestDB: "(0.84 + chestSize * 0.08 + muscleTone * 0.10 + bodyWeight * 0.12) * hScale"
+  waistDF: "(0.71 + abdomenDepth * 0.16 + bodyWeight * 0.22 - muscleTone * 0.05) * hScale"
+  waistDB: "(0.70 + bodyWeight * 0.16) * hScale"
+  hipDF: "(0.78 + abdomenDepth * 0.08 + bodyWeight * 0.16) * hScale"
+  hipDB: "(0.90 - gender * 0.10 + gluteVolume * 0.25 + bodyWeight * 0.18) * hScale"
+  bustAmp: "clamp(bustSize * 0.58 + max(0.0, -gender) * 0.12, 0.0, 0.72) * hScale"
+  gluteAmp: "clamp(0.22 - gender * 0.12 + gluteVolume * 0.34, 0.0, 0.68) * hScale"
+
+  armLen: "(4.65 + armLength * 0.58) * hScale"
+  armThickBase: "1.0 + armThickness * 0.22 + bodyWeight * 0.14 + gender * 0.05"
+  bicepMult: "armThickBase * (1.0 + bicepSize * 0.26 + muscleTone * 0.14)"
+  forearmMult: "armThickBase * (1.0 + forearmSize * 0.24 + muscleTone * 0.10)"
+  handScale: "(1.0 + handSize * 0.22 + gender * 0.05) * hScale"
+
+  legLen: "(7.25 + legLength * 0.85) * hScale"
+  stanceMult: "1.0 + stanceWidth * 0.28"
+  thighMult: "1.0 + thighThickness * 0.25 + bodyWeight * 0.18 + max(0.0, -gender) * 0.06"
+  calfMult: "1.0 + calfSize * 0.26 + bodyWeight * 0.12 + muscleTone * 0.14"
+  footScale: "(1.0 + footSize * 0.24 + gender * 0.06) * hScale"
+
+eyebrows:
+  strandCount: 46
+  segLen: 3
+  baseHalfLen: 0.195
+  lengthGain: 0.048
+  genderLenGain: -0.004
+  innerOffsetFromEye: 0.165
+  minInnerX: 0.082
+  outerSpanScale: 1.98
+  baseThickY: 0.022
+  thickGain: 0.026
+  genderThickGain: 0.006
+  archBase: 0.026
+  archGain: 0.036
+  genderArchGain: -0.012
+  slopeGain: -0.042
+  tuftWidthBase: 0.009
+  tuftWidthGain: 0.0075
+
+eyelashes:
+  upperCount: 28
+  lowerCount: 16
+  segLen: 3
+  eyeHalfWRatio: 1.09
+  baseLen: 0.020
+  lenGain: 0.048
+  baseThick: 0.0042
+  thickGain: 0.0048
+  baseCurl: 0.012
+  curlGain: 0.032
+
+ears:
+  thickBase: 0.036
+  thickRefHalfHeight: 0.28
+  rake: -0.17
+  attachZOffset: 0.015
+  rootInset: 0.034
+  pointYGain: 0.16
+  pointZGain: -0.14
+  helixGain: 0.048
+  scaphaGain: -0.026
+  antiHelixGain: 0.028
+  conchaGain: -0.056
+  tragusGain: 0.038
+  antiTragusGain: 0.024
+  lobeGain: 0.022
+
+headSculpt:
+  eyeHalfWRatio: 1.13
+  lidRadiusRatio: 1.135
+  eyeDepthCenterOffset: 0.62
+  larynxLerp: 0.40
+  browAoScale: 0.048
+  orbitRecessBase: 0.054
+  orbitRecessDepthGain: 0.44
+  orbitAoScale: 0.075
+  nasionDepth: 0.030
+  noseTipBulbBase: 0.056
+  noseTipBulbSizeGain: 0.20
+  alaBulbZ: 0.084
+  alaBulbX: 0.034
+  nostrilHoleDepth: 0.068
+  lipScaleFullnessGain: 0.036
+  lipScaleBase: 0.016
+  upperLipDomeScale: 1.06
+  lowerLipDomeScale: 1.08
+  lipSeamDepth: 0.030
+  adamsAppleDepth: 0.076
+  clavRidgeBase: 0.048
+  clavRidgeGain: 0.068
+  clavHollowBase: 0.026
+  clavHollowGain: 0.040
+  notchBase: 0.044
+  notchGain: 0.046
+
+bodySculpt:
+  clavRidgeBase: 0.055
+  clavRidgeGain: 0.072
+  clavHollowBase: 0.032
+  clavHollowGain: 0.042
+  trapRise: 0.085
+  pecBase: 0.06
+  pecMuscleGain: 0.125
+  pecChestGain: 0.07
+  bustProjScale: 0.98
+  bustSpreadX: 0.20
+  bustDropY: -0.15
+  gluteProjScale: 1.04
+  cleftDepthBase: 0.105
+  cleftGluteGain: 0.30
+  deltoidGain: 0.065
+  bicepGain: 0.072
+  tricepGain: 0.062
+  patellaDepth: 0.044
+  calfSplitGain: 0.038

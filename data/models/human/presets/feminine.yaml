@@ -1,0 +1,55 @@
+id: feminine
+model_id: human
+model_version: "1.0.0"
+name: Feminine
+subtitle: "Soft high cheeks & hourglass"
+values:
+  gender: -0.92
+  age: 0.1
+  headScaleX: -0.08
+  cheekboneHeight: 0.32
+  cheekboneWidth: 0.12
+  cheekFullness: 0.14
+  jawWidth: -0.22
+  jawAngle: -0.32
+  chinWidth: -0.22
+  chinProjection: 0.0
+  eyeSize: 0.22
+  eyeTilt: 0.28
+  eyelidOpenness: 0.18
+  lashLength: 0.72
+  lashDensity: 0.78
+  lashCurl: 0.75
+  browHeight: 0.24
+  browRidge: -0.32
+  browThickness: 0.38
+  browArch: 0.52
+  browLength: 0.12
+  noseWidth: -0.25
+  noseBridge: -0.1
+  noseTipSize: -0.16
+  noseTipAngle: 0.28
+  noseBump: -0.18
+  lipFullness: 0.35
+  upperLipShape: 0.42
+  lowerLipFullness: 0.28
+  mouthCurve: 0.16
+  neckWidth: -0.2
+  adamsApple: -0.5
+  shoulderWidth: -0.28
+  collarbone: 0.35
+  height: -0.18
+  muscleTone: 0.28
+  bodyWeight: -0.05
+  chestSize: -0.18
+  bustSize: 0.68
+  waistWidth: -0.38
+  hipWidth: 0.42
+  gluteVolume: 0.45
+  armThickness: -0.25
+  bicepSize: -0.22
+  forearmSize: -0.22
+  handSize: -0.22
+  thighThickness: 0.18
+  calfSize: -0.06
+  footSize: -0.24

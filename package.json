@@ -33,8 +33,16 @@
         "from": "python_backend",
         "to": "python_backend",
         "filter": [
-          "*.py",
-          "requirements.txt"
+          "**/*.py",
+          "requirements.txt",
+          "!tests/**"
+        ]
+      },
+      {
+        "from": "data",
+        "to": "data",
+        "filter": [
+          "**/*"
         ]
       }
     ],

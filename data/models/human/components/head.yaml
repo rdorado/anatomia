@@ -1,0 +1,30 @@
+id: head
+label: Head & Bust
+plugin: human.head
+description: Parametric human cranium, face, ears, eyebrows, eyelashes, eyes, and neck/shoulder bust.
+optional: false
+defaultEnabled: true
+dependencies: []
+parameterGroups: [face]
+meshes:
+  - bust
+  - leftEar
+  - rightEar
+  - leftBrow
+  - rightBrow
+  - leftLash
+  - rightLash
+capabilities:
+  trimForAssembly: true
+  eyeTransforms: true
+  ears: true
+  brows: true
+  lashes: true
+  eyes: true
+  lipTint: true
+attachments:
+  - name: neck_base
+    kind: elliptic_ring
+    direction: provides
+    space: world
+    description: Cross-sectional neck ring where the body torso attaches.

@@ -1,0 +1,83 @@
+schema_version: "1.0"
+model_id: human
+model_version: "1.0.0"
+family: human
+label: Human
+description: Parametric anatomical human head, bust, and full-body character model.
+plugin: human
+
+coordinateSystem:
+  units: studio_meters
+  upAxis: Y
+  forwardAxis: "+Z"
+  rightAxis: "+X"
+  handedness: right
+
+capabilities:
+  symmetry: true
+  materials: true
+  resolution: true
+  exportObj: true
+  exportMtl: true
+  randomization: true
+  presets: true
+  customPresets: true
+  componentVisibility: true
+  genderQuickSelect: true
+  lipTint: true
+
+modes:
+  - id: face
+    label: Face
+    defaultCategory: identity
+    showBody: false
+  - id: body
+    label: Body
+    defaultCategory: build
+    showBody: true
+  - id: surface
+    label: Surface
+    defaultCategory: surface
+
+resolutions:
+  low:
+    radial: 68
+    vertical: 64
+    earU: 16
+    earV: 22
+    eyeSegs: 16
+    bodyRadial: 36
+    bodyVertical: 40
+    limbRadial: 16
+    limbVertical: 28
+  medium:
+    radial: 128
+    vertical: 114
+    earU: 24
+    earV: 32
+    eyeSegs: 24
+    bodyRadial: 72
+    bodyVertical: 76
+    limbRadial: 30
+    limbVertical: 50
+  high:
+    radial: 168
+    vertical: 144
+    earU: 32
+    earV: 44
+    eyeSegs: 36
+    bodyRadial: 92
+    bodyVertical: 98
+    limbRadial: 38
+    limbVertical: 62
+
+components:
+  - components/head.yaml
+  - components/body.yaml
+
+migrations:
+  - fromVersion: "0.9.0"
+    toVersion: "1.0.0"
+    renames: {}
+    removed: []
+    defaults: {}

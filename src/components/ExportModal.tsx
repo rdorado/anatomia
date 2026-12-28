@@ -8,6 +8,8 @@ import {
 } from '../types/faceParams';
 import {
   ExportStats,
+  ModelDetail,
+  ModelParameterValue,
   estimateExportOnBackend,
   exportObjOnBackend,
   saveExportResult,
@@ -16,8 +18,10 @@ import {
 interface ExportModalProps {
   open: boolean;
   onClose: () => void;
+  modelDetail: ModelDetail | null;
   face: FaceParams;
   body: BodyParams;
+  extraValues: Record<string, ModelParameterValue>;
   defaultResolution: MeshResolution;
   defaultIncludeBody: boolean;
   defaultIncludeEars: boolean;
@@ -26,11 +30,19 @@ interface ExportModalProps {
   defaultIncludeLashes: boolean;
 }
 
+const RESOLUTION_HINTS: Record<string, { label: string; hint: string }> = {
+  low: { label: 'Low', hint: 'Game-ready' },
+  medium: { label: 'Medium', hint: 'Balanced' },
+  high: { label: 'High', hint: 'Sculpt detail' },
+};
+
 export default function ExportModal({
   open,
   onClose,
+  modelDetail,
   face,
   body,
+  extraValues,
   defaultResolution,
   defaultIncludeBody,
   defaultIncludeEars,
@@ -38,6 +50,22 @@ export default function ExportModal({
   defaultIncludeBrows,
   defaultIncludeLashes,
 }: ExportModalProps) {
+  const modelId = modelDetail?.modelId || 'human';
+  const availableResolutions: MeshResolution[] =
+    modelDetail && modelDetail.resolutions.length > 0
+      ? modelDetail.resolutions
+      : ['low', 'medium', 'high'];
+
+  const supportsFullBody = modelDetail
+    ? modelDetail.componentIds.includes('body') && modelDetail.capabilities?.fullBody !== false
+    : true;
+  const headCaps = modelDetail?.components.find((c) => c.id === 'head')?.capabilities || {};
+  const supportsEars = headCaps.ears !== false;
+  const supportsEyes = headCaps.eyes !== false;
+  const supportsBrows = headCaps.brows !== false;
+  const supportsLashes = headCaps.lashes !== false;
+  const supportsMtl = modelDetail?.capabilities?.exportMtl !== false;
+
   const [resolution, setResolution] = useState<MeshResolution>(defaultResolution);
   const [includeBody, setIncludeBody] = useState(defaultIncludeBody);
   const [includeEars, setIncludeEars] = useState(defaultIncludeEars);
@@ -56,14 +84,14 @@ export default function ExportModal({
 
   useEffect(() => {
     if (!open) return;
-    setResolution(defaultResolution);
-    setIncludeBody(defaultIncludeBody);
-    setIncludeEars(defaultIncludeEars);
-    setIncludeEyes(defaultIncludeEyes);
-    setIncludeBrows(defaultIncludeBrows);
-    setIncludeLashes(defaultIncludeLashes);
+    setResolution(availableResolutions.includes(defaultResolution) ? defaultResolution : availableResolutions[0]);
+    setIncludeBody(supportsFullBody ? defaultIncludeBody : false);
+    setIncludeEars(supportsEars ? defaultIncludeEars : false);
+    setIncludeEyes(supportsEyes ? defaultIncludeEyes : false);
+    setIncludeBrows(supportsBrows ? defaultIncludeBrows : false);
+    setIncludeLashes(supportsLashes ? defaultIncludeLashes : false);
     setFilename(
-      `anatomia-${getGenderLabel(face.gender)}-${defaultIncludeBody ? 'character' : 'bust'}`
+      `anatomia-${getGenderLabel(face.gender)}-${supportsFullBody && defaultIncludeBody ? 'character' : 'bust'}`
     );
     setExportedInfo(null);
     setSavedPath(null);
@@ -77,19 +105,25 @@ export default function ExportModal({
     defaultIncludeBrows,
     defaultIncludeLashes,
     face.gender,
-  ]);
+    supportsFullBody,
+    supportsEars,
+    supportsEyes,
+    supportsBrows,
+    supportsLashes,
+  ]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (!open) return;
     const controller = new AbortController();
     estimateExportOnBackend(
       {
+        modelId,
         resolution,
-        includeBody,
-        includeEars,
-        includeEyes,
-        includeBrows,
-        includeLashes,
+        includeBody: supportsFullBody && includeBody,
+        includeEars: supportsEars && includeEars,
+        includeEyes: supportsEyes && includeEyes,
+        includeBrows: supportsBrows && includeBrows,
+        includeLashes: supportsLashes && includeLashes,
       },
       controller.signal
     )
@@ -104,7 +138,21 @@ export default function ExportModal({
         }
       });
     return () => controller.abort();
-  }, [open, resolution, includeBody, includeEars, includeEyes, includeBrows, includeLashes]);
+  }, [
+    open,
+    modelId,
+    resolution,
+    includeBody,
+    includeEars,
+    includeEyes,
+    includeBrows,
+    includeLashes,
+    supportsFullBody,
+    supportsEars,
+    supportsEyes,
+    supportsBrows,
+    supportsLashes,
+  ]);
 
   if (!open) return null;
 
@@ -127,15 +175,17 @@ export default function ExportModal({
 
     try {
       const result = await exportObjOnBackend({
+        modelId,
         face,
         body,
+        values: { ...face, ...body, ...extraValues },
         resolution,
-        includeBody,
-        includeEars,
-        includeEyes,
-        includeBrows,
-        includeLashes,
-        includeMtl,
+        includeBody: supportsFullBody && includeBody,
+        includeEars: supportsEars && includeEars,
+        includeEyes: supportsEyes && includeEyes,
+        includeBrows: supportsBrows && includeBrows,
+        includeLashes: supportsLashes && includeLashes,
+        includeMtl: supportsMtl && includeMtl,
         filename: objName,
       });
 
@@ -208,117 +258,127 @@ export default function ExportModal({
             </div>
           </div>
 
-          {/* Export Scope */}
-          <div className="flex flex-col gap-1.5">
-            <span className="text-xs text-[#9ea4b0]">Export scope</span>
-            <div className="grid grid-cols-2 gap-2">
-              <button
-                type="button"
-                onClick={() => setIncludeBody(false)}
-                className={`flex flex-col items-start rounded-lg border px-3 py-2 text-left transition-colors cursor-pointer ${
-                  !includeBody
-                    ? 'border-[#d98a5c] bg-[#d98a5c]/12 text-[#eceef2]'
-                    : 'border-white/[0.08] bg-white/[0.02] text-[#9ea4b0] hover:border-white/20 hover:text-[#eceef2]'
-                }`}
-              >
-                <span className="text-xs font-medium">Head Bust</span>
-                <span className="text-[10px] text-[#7c8391]">Head, neck &amp; shoulders</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setIncludeBody(true)}
-                className={`flex flex-col items-start rounded-lg border px-3 py-2 text-left transition-colors cursor-pointer ${
-                  includeBody
-                    ? 'border-[#d98a5c] bg-[#d98a5c]/12 text-[#eceef2]'
-                    : 'border-white/[0.08] bg-white/[0.02] text-[#9ea4b0] hover:border-white/20 hover:text-[#eceef2]'
-                }`}
-              >
-                <span className="text-xs font-medium">Full Character</span>
-                <span className="text-[10px] text-[#7c8391]">Complete head &amp; body</span>
-              </button>
+          {/* Export Scope (capability-gated) */}
+          {supportsFullBody && (
+            <div className="flex flex-col gap-1.5">
+              <span className="text-xs text-[#9ea4b0]">Export scope</span>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setIncludeBody(false)}
+                  className={`flex flex-col items-start rounded-lg border px-3 py-2 text-left transition-colors cursor-pointer ${
+                    !includeBody
+                      ? 'border-[#d98a5c] bg-[#d98a5c]/12 text-[#eceef2]'
+                      : 'border-white/[0.08] bg-white/[0.02] text-[#9ea4b0] hover:border-white/20 hover:text-[#eceef2]'
+                  }`}
+                >
+                  <span className="text-xs font-medium">Head Bust</span>
+                  <span className="text-[10px] text-[#7c8391]">Head, neck &amp; shoulders</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setIncludeBody(true)}
+                  className={`flex flex-col items-start rounded-lg border px-3 py-2 text-left transition-colors cursor-pointer ${
+                    includeBody
+                      ? 'border-[#d98a5c] bg-[#d98a5c]/12 text-[#eceef2]'
+                      : 'border-white/[0.08] bg-white/[0.02] text-[#9ea4b0] hover:border-white/20 hover:text-[#eceef2]'
+                  }`}
+                >
+                  <span className="text-xs font-medium">Full Character</span>
+                  <span className="text-[10px] text-[#7c8391]">Complete head &amp; body</span>
+                </button>
+              </div>
             </div>
-          </div>
+          )}
 
-          {/* Mesh Density */}
+          {/* Mesh Density (from model metadata) */}
           <div className="flex flex-col gap-1.5">
             <span className="text-xs text-[#9ea4b0]">Mesh density</span>
-            <div className="grid grid-cols-3 gap-2">
-              {(
-                [
-                  { id: 'low', label: 'Low', hint: 'Game-ready' },
-                  { id: 'medium', label: 'Medium', hint: 'Balanced' },
-                  { id: 'high', label: 'High', hint: 'Sculpt detail' },
-                ] as { id: MeshResolution; label: string; hint: string }[]
-              ).map((item) => {
-                const active = resolution === item.id;
+            <div
+              className="grid gap-2"
+              style={{ gridTemplateColumns: `repeat(${Math.min(4, availableResolutions.length)}, minmax(0, 1fr))` }}
+            >
+              {availableResolutions.map((resId) => {
+                const meta = RESOLUTION_HINTS[resId] || { label: resId, hint: 'Preset' };
+                const active = resolution === resId;
                 return (
                   <button
-                    key={item.id}
+                    key={resId}
                     type="button"
-                    onClick={() => setResolution(item.id)}
+                    onClick={() => setResolution(resId)}
                     className={`flex flex-col items-start rounded-lg border px-3 py-2 text-left transition-colors cursor-pointer ${
                       active
                         ? 'border-[#d98a5c] bg-[#d98a5c]/12 text-[#eceef2]'
                         : 'border-white/[0.08] bg-white/[0.02] text-[#9ea4b0] hover:border-white/20 hover:text-[#eceef2]'
                     }`}
                   >
-                    <span className="text-xs font-medium">{item.label}</span>
-                    <span className="text-[10px] text-[#7c8391]">{item.hint}</span>
+                    <span className="text-xs font-medium capitalize">{meta.label}</span>
+                    <span className="text-[10px] text-[#7c8391]">{meta.hint}</span>
                   </button>
                 );
               })}
             </div>
           </div>
 
-          {/* Included Sub-meshes */}
+          {/* Included Sub-meshes (capability-gated) */}
           <div className="flex flex-col gap-2">
             <span className="text-xs text-[#9ea4b0]">Included objects</span>
             <div className="flex flex-col divide-y divide-white/[0.06] rounded-lg border border-white/[0.08] bg-white/[0.02]">
-              <label className="flex items-center justify-between px-3 py-2 text-xs text-[#eceef2] cursor-pointer">
-                <span>Ears (Ear_Left, Ear_Right)</span>
-                <input
-                  type="checkbox"
-                  checked={includeEars}
-                  onChange={(e) => setIncludeEars(e.target.checked)}
-                  className="accent-[#d98a5c] h-3.5 w-3.5"
-                />
-              </label>
-              <label className="flex items-center justify-between px-3 py-2 text-xs text-[#eceef2] cursor-pointer">
-                <span>Eyeballs (Eye_Left, Eye_Right)</span>
-                <input
-                  type="checkbox"
-                  checked={includeEyes}
-                  onChange={(e) => setIncludeEyes(e.target.checked)}
-                  className="accent-[#d98a5c] h-3.5 w-3.5"
-                />
-              </label>
-              <label className="flex items-center justify-between px-3 py-2 text-xs text-[#eceef2] cursor-pointer">
-                <span>Eyebrows (Eyebrow_Left, Eyebrow_Right)</span>
-                <input
-                  type="checkbox"
-                  checked={includeBrows}
-                  onChange={(e) => setIncludeBrows(e.target.checked)}
-                  className="accent-[#d98a5c] h-3.5 w-3.5"
-                />
-              </label>
-              <label className="flex items-center justify-between px-3 py-2 text-xs text-[#eceef2] cursor-pointer">
-                <span>Eyelashes (Eyelash_Left, Eyelash_Right)</span>
-                <input
-                  type="checkbox"
-                  checked={includeLashes}
-                  onChange={(e) => setIncludeLashes(e.target.checked)}
-                  className="accent-[#d98a5c] h-3.5 w-3.5"
-                />
-              </label>
-              <label className="flex items-center justify-between px-3 py-2 text-xs text-[#eceef2] cursor-pointer">
-                <span>Include companion .mtl material file</span>
-                <input
-                  type="checkbox"
-                  checked={includeMtl}
-                  onChange={(e) => setIncludeMtl(e.target.checked)}
-                  className="accent-[#d98a5c] h-3.5 w-3.5"
-                />
-              </label>
+              {supportsEars && (
+                <label className="flex items-center justify-between px-3 py-2 text-xs text-[#eceef2] cursor-pointer">
+                  <span>Ears (Ear_Left, Ear_Right)</span>
+                  <input
+                    type="checkbox"
+                    checked={includeEars}
+                    onChange={(e) => setIncludeEars(e.target.checked)}
+                    className="accent-[#d98a5c] h-3.5 w-3.5"
+                  />
+                </label>
+              )}
+              {supportsEyes && (
+                <label className="flex items-center justify-between px-3 py-2 text-xs text-[#eceef2] cursor-pointer">
+                  <span>Eyeballs (Eye_Left, Eye_Right)</span>
+                  <input
+                    type="checkbox"
+                    checked={includeEyes}
+                    onChange={(e) => setIncludeEyes(e.target.checked)}
+                    className="accent-[#d98a5c] h-3.5 w-3.5"
+                  />
+                </label>
+              )}
+              {supportsBrows && (
+                <label className="flex items-center justify-between px-3 py-2 text-xs text-[#eceef2] cursor-pointer">
+                  <span>Eyebrows (Eyebrow_Left, Eyebrow_Right)</span>
+                  <input
+                    type="checkbox"
+                    checked={includeBrows}
+                    onChange={(e) => setIncludeBrows(e.target.checked)}
+                    className="accent-[#d98a5c] h-3.5 w-3.5"
+                  />
+                </label>
+              )}
+              {supportsLashes && (
+                <label className="flex items-center justify-between px-3 py-2 text-xs text-[#eceef2] cursor-pointer">
+                  <span>Eyelashes (Eyelash_Left, Eyelash_Right)</span>
+                  <input
+                    type="checkbox"
+                    checked={includeLashes}
+                    onChange={(e) => setIncludeLashes(e.target.checked)}
+                    className="accent-[#d98a5c] h-3.5 w-3.5"
+                  />
+                </label>
+              )}
+              {supportsMtl && (
+                <label className="flex items-center justify-between px-3 py-2 text-xs text-[#eceef2] cursor-pointer">
+                  <span>Include companion .mtl material file</span>
+                  <input
+                    type="checkbox"
+                    checked={includeMtl}
+                    onChange={(e) => setIncludeMtl(e.target.checked)}
+                    className="accent-[#d98a5c] h-3.5 w-3.5"
+                  />
+                </label>
+              )}
             </div>
           </div>
 

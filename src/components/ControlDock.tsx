@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import {
   Bookmark,
   ChevronDown,
@@ -14,7 +14,6 @@ import {
   BodyCategory,
   BodyParams,
   CharacterParams,
-  CharacterPreset,
   ControlCategory,
   DEFAULT_BODY_PARAMS,
   DEFAULT_FACE_PARAMS,
@@ -29,24 +28,33 @@ import {
   MeshResolution,
   SKIN_TONES,
   SculptMode,
-  SliderDefinition,
   getGenderLabel,
 } from '../types/faceParams';
+import type {
+  ModelDetail,
+  ModelParameterValue,
+  ModelPresetDTO,
+  ParameterSchema,
+} from '../api/backendClient';
+import SchemaParameterControl, { isParameterVisible } from './SchemaParameterControl';
 import type { MeshStats } from './Viewport3D';
 
 interface ControlDockProps {
   open: boolean;
   onToggleOpen: () => void;
+  modelDetail: ModelDetail | null;
   sculptMode: SculptMode;
   onSelectMode: (mode: SculptMode) => void;
   activeCategory: ControlCategory;
   onSelectCategory: (cat: ControlCategory) => void;
   face: FaceParams;
   body: BodyParams;
+  extraValues: Record<string, ModelParameterValue>;
   onChangeFaceParam: (key: keyof FaceParams, value: number) => void;
   onChangeBodyParam: (key: keyof BodyParams, value: number) => void;
-  onCommitCharacter: (next: CharacterParams) => void;
-  onResetCategory: (cat: Exclude<ControlCategory, 'surface'>) => void;
+  onChangeExtraParam: (id: string, value: ModelParameterValue) => void;
+  onCommitCharacter: (next: CharacterParams, extra?: Record<string, ModelParameterValue>) => void;
+  onResetCategory: (cat: string) => void;
   onResetAll: () => void;
   onRandomize: () => void;
   onUndo: () => void;
@@ -55,13 +63,13 @@ interface ControlDockProps {
   onChangeAppearance: (patch: Partial<MaterialAppearance>) => void;
   resolution: MeshResolution;
   onChangeResolution: (res: MeshResolution) => void;
-  customPresets: CharacterPreset[];
+  customPresets: ModelPresetDTO[];
   onSavePreset: (name: string) => void;
   onDeletePreset: (id: string) => void;
   meshStats: MeshStats | null;
 }
 
-const FACE_CATEGORIES: { id: FaceCategory; label: string }[] = [
+const FALLBACK_FACE_CATEGORIES: { id: string; label: string; description?: string }[] = [
   { id: 'identity', label: 'Identity' },
   { id: 'cranium', label: 'Cranium' },
   { id: 'eyes', label: 'Eyes' },
@@ -72,93 +80,82 @@ const FACE_CATEGORIES: { id: FaceCategory; label: string }[] = [
   { id: 'neck', label: 'Neck' },
 ];
 
-const BODY_CATEGORIES: { id: BodyCategory; label: string }[] = [
+const FALLBACK_BODY_CATEGORIES: { id: string; label: string; description?: string }[] = [
   { id: 'build', label: 'Build' },
   { id: 'torso', label: 'Torso' },
   { id: 'arms', label: 'Arms' },
   { id: 'legs', label: 'Legs' },
 ];
 
-const MODES: { id: SculptMode; label: string }[] = [
+const FALLBACK_MODES: { id: SculptMode; label: string }[] = [
   { id: 'face', label: 'Face' },
   { id: 'body', label: 'Body' },
   { id: 'surface', label: 'Surface' },
 ];
 
-function formatValue(val: number, min: number): string {
-  if (min < 0) {
-    const n = Math.round(val * 100);
-    return n > 0 ? `+${n}` : `${n}`;
+function staticToSchema(): ParameterSchema[] {
+  const out: ParameterSchema[] = [];
+  for (const [cat, defs] of Object.entries(FACE_SLIDERS)) {
+    defs.forEach((d, idx) => {
+      out.push({
+        id: String(d.key),
+        type: 'float',
+        scope: 'component',
+        group: 'face',
+        component: 'head',
+        affectsComponents: ['head'],
+        category: cat,
+        order: idx,
+        label: d.label,
+        default: d.defaultValue,
+        min: d.min,
+        max: d.max,
+        step: d.step,
+        leftLabel: d.leftLabel,
+        rightLabel: d.rightLabel,
+      });
+    });
   }
-  return `${Math.round(val * 100)}%`;
+  for (const [cat, defs] of Object.entries(BODY_SLIDERS)) {
+    defs.forEach((d, idx) => {
+      out.push({
+        id: String(d.key),
+        type: 'float',
+        scope: 'component',
+        group: 'body',
+        component: 'body',
+        affectsComponents: ['body'],
+        category: cat,
+        order: idx,
+        label: d.label,
+        default: d.defaultValue,
+        min: d.min,
+        max: d.max,
+        step: d.step,
+        leftLabel: d.leftLabel,
+        rightLabel: d.rightLabel,
+      });
+    });
+  }
+  return out;
 }
 
-function StudioSlider<T>({
-  def,
-  value,
-  onChange,
-  onReset,
-}: {
-  def: SliderDefinition<T>;
-  value: number;
-  onChange: (v: number) => void;
-  onReset: () => void;
-}) {
-  const isModified = Math.abs(value - def.defaultValue) > 0.005;
-
-  return (
-    <div className="flex flex-col gap-0.5 min-w-0">
-      <div className="flex items-center justify-between gap-2">
-        <button
-          type="button"
-          onDoubleClick={onReset}
-          title="Double-click to reset"
-          className={`text-xs truncate text-left transition-colors ${
-            isModified ? 'text-[#eceef2]' : 'text-[#9ea4b0] hover:text-[#dce0e8]'
-          }`}
-        >
-          {def.label}
-        </button>
-        <span
-          className={`font-mono text-[11px] tabular-nums shrink-0 ${
-            isModified ? 'text-[#d98a5c]' : 'text-[#737985]'
-          }`}
-        >
-          {formatValue(value, def.min)}
-        </span>
-      </div>
-      <input
-        type="range"
-        min={def.min}
-        max={def.max}
-        step={def.step}
-        value={value}
-        onChange={(e) => onChange(parseFloat(e.target.value))}
-        onDoubleClick={onReset}
-        aria-label={def.label}
-        className="studio-slider"
-      />
-      {(def.leftLabel || def.rightLabel) && (
-        <div className="flex items-center justify-between text-[10px] text-[#6d7380] -mt-0.5">
-          <span>{def.leftLabel}</span>
-          <span>{def.rightLabel}</span>
-        </div>
-      )}
-    </div>
-  );
-}
+const STATIC_PARAM_SCHEMAS = staticToSchema();
 
 export default function ControlDock({
   open,
   onToggleOpen,
+  modelDetail,
   sculptMode,
   onSelectMode,
   activeCategory,
   onSelectCategory,
   face,
   body,
+  extraValues,
   onChangeFaceParam,
   onChangeBodyParam,
+  onChangeExtraParam,
   onCommitCharacter,
   onResetCategory,
   onResetAll,
@@ -177,14 +174,147 @@ export default function ControlDock({
   const [savingPreset, setSavingPreset] = useState(false);
   const [presetName, setPresetName] = useState('');
 
+  const modes = useMemo(() => {
+    if (modelDetail && modelDetail.modes.length > 0) {
+      return modelDetail.modes.filter(
+        (m) => m.id === 'face' || m.id === 'body' || m.id === 'surface'
+      ) as { id: SculptMode; label: string }[];
+    }
+    return FALLBACK_MODES;
+  }, [modelDetail]);
+
+  const categoriesByMode = useMemo(() => {
+    if (modelDetail && modelDetail.categories.length > 0) {
+      const sorted = [...modelDetail.categories].sort((a, b) => a.order - b.order);
+      return {
+        face: sorted.filter((c) => c.group === 'face'),
+        body: sorted.filter((c) => c.group === 'body'),
+      };
+    }
+    return {
+      face: FALLBACK_FACE_CATEGORIES,
+      body: FALLBACK_BODY_CATEGORIES,
+    };
+  }, [modelDetail]);
+
+  const allParamSchemas = useMemo(() => {
+    if (modelDetail && modelDetail.parameters.length > 0) {
+      return [...modelDetail.parameters].sort((a, b) => a.order - b.order);
+    }
+    return STATIC_PARAM_SCHEMAS;
+  }, [modelDetail]);
+
+  const allValues = useMemo<Record<string, ModelParameterValue>>(
+    () => ({ ...face, ...body, ...extraValues }),
+    [face, body, extraValues]
+  );
+
+  const visibleCategoryParams = useMemo(() => {
+    if (sculptMode === 'surface') return [];
+    return allParamSchemas.filter(
+      (p) =>
+        p.group === sculptMode &&
+        p.category === activeCategory &&
+        isParameterVisible(p, allValues)
+    );
+  }, [allParamSchemas, sculptMode, activeCategory, allValues]);
+
+  const materialFinishes =
+    modelDetail?.materials?.finishes && modelDetail.materials.finishes.length > 0
+      ? modelDetail.materials.finishes
+      : MATERIAL_OPTIONS;
+  const skinTones =
+    modelDetail?.materials?.skinTones && modelDetail.materials.skinTones.length > 0
+      ? modelDetail.materials.skinTones
+      : SKIN_TONES;
+  const irisColors =
+    modelDetail?.materials?.irisColors && modelDetail.materials.irisColors.length > 0
+      ? modelDetail.materials.irisColors
+      : IRIS_COLORS;
+  const hairColors =
+    modelDetail?.materials?.hairColors && modelDetail.materials.hairColors.length > 0
+      ? modelDetail.materials.hairColors
+      : HAIR_COLORS;
+  const lipColors =
+    modelDetail?.materials?.lipColors && modelDetail.materials.lipColors.length > 0
+      ? modelDetail.materials.lipColors
+      : LIP_COLORS;
+  const resolutions: MeshResolution[] =
+    modelDetail?.resolutions && modelDetail.resolutions.length > 0
+      ? modelDetail.resolutions
+      : ['low', 'medium', 'high'];
+
+  const headCaps = modelDetail?.components.find((c) => c.id === 'head')?.capabilities || {};
+  const supportsFullBody = modelDetail
+    ? modelDetail.componentIds.includes('body') && modelDetail.capabilities?.fullBody !== false
+    : true;
+  const supportsLipTint = modelDetail ? headCaps.lipTint !== false : true;
+
+  const builtInPresets: ModelPresetDTO[] =
+    modelDetail?.presets && modelDetail.presets.length > 0
+      ? modelDetail.presets
+      : BUILT_IN_PRESETS;
+  const allPresets = useMemo(
+    () => [...builtInPresets, ...customPresets.filter((p) => p.custom)],
+    [builtInPresets, customPresets]
+  );
+
   const activeGender = getGenderLabel(face.gender);
 
   const handleSetGender = (mode: 'feminine' | 'androgynous' | 'masculine') => {
     const targetVal = mode === 'feminine' ? -0.9 : mode === 'masculine' ? 0.9 : 0;
-    onCommitCharacter({
-      face: { ...face, gender: targetVal },
-      body: { ...body },
-    });
+    onCommitCharacter(
+      {
+        face: { ...face, gender: targetVal },
+        body: { ...body },
+      },
+      extraValues
+    );
+  };
+
+  const handleApplyPreset = (preset: ModelPresetDTO) => {
+    const nextExtra: Record<string, ModelParameterValue> = {};
+    if (modelDetail && preset.values) {
+      for (const pdef of modelDetail.parameters) {
+        if (!(pdef.id in DEFAULT_FACE_PARAMS) && !(pdef.id in DEFAULT_BODY_PARAMS)) {
+          nextExtra[pdef.id] =
+            pdef.id in preset.values ? preset.values[pdef.id] : pdef.default;
+        }
+      }
+    }
+    onCommitCharacter(
+      {
+        face: { ...DEFAULT_FACE_PARAMS, ...preset.face },
+        body: { ...DEFAULT_BODY_PARAMS, ...preset.body },
+      },
+      nextExtra
+    );
+  };
+
+  const handleParamChange = (def: ParameterSchema, value: ModelParameterValue) => {
+    if (def.id in DEFAULT_FACE_PARAMS && typeof value === 'number') {
+      onChangeFaceParam(def.id as keyof FaceParams, value);
+    } else if (def.id in DEFAULT_BODY_PARAMS && typeof value === 'number') {
+      onChangeBodyParam(def.id as keyof BodyParams, value);
+    } else {
+      onChangeExtraParam(def.id, value);
+    }
+  };
+
+  const handleParamReset = (def: ParameterSchema) => {
+    if (def.id in DEFAULT_FACE_PARAMS) {
+      onChangeFaceParam(
+        def.id as keyof FaceParams,
+        DEFAULT_FACE_PARAMS[def.id as keyof FaceParams]
+      );
+    } else if (def.id in DEFAULT_BODY_PARAMS) {
+      onChangeBodyParam(
+        def.id as keyof BodyParams,
+        DEFAULT_BODY_PARAMS[def.id as keyof BodyParams]
+      );
+    } else {
+      onChangeExtraParam(def.id, def.default);
+    }
   };
 
   const handleSubmitPreset = (e: React.FormEvent) => {
@@ -195,8 +325,6 @@ export default function ControlDock({
     setPresetName('');
     setSavingPreset(false);
   };
-
-  const allPresets = [...BUILT_IN_PRESETS, ...customPresets];
 
   const renderPresetsRow = () => (
     <div className="flex items-center gap-2 pt-2 border-t border-white/[0.06] overflow-x-auto studio-scroll">
@@ -210,12 +338,7 @@ export default function ControlDock({
         >
           <button
             type="button"
-            onClick={() =>
-              onCommitCharacter({
-                face: { ...preset.face },
-                body: { ...preset.body },
-              })
-            }
+            onClick={() => handleApplyPreset(preset)}
             title={preset.subtitle}
             className="px-2.5 py-1 text-[11px] text-[#dce0e8] whitespace-nowrap shrink-0 cursor-pointer"
           >
@@ -272,10 +395,21 @@ export default function ControlDock({
     </div>
   );
 
-  const isFaceCat = (cat: ControlCategory): cat is FaceCategory =>
-    cat in FACE_SLIDERS;
-  const isBodyCat = (cat: ControlCategory): cat is BodyCategory =>
-    cat in BODY_SLIDERS;
+  const surfaceToggles = useMemo(() => {
+    const items: { key: 'wireframe' | 'showBody' | 'showEyes' | 'showBrows' | 'showLashes' | 'showEars'; label: string; accent: boolean }[] = [
+      { key: 'wireframe', label: 'Wireframe', accent: true },
+    ];
+    if (supportsFullBody) items.push({ key: 'showBody', label: 'Full Body', accent: true });
+    if (!modelDetail || headCaps.eyes !== false) items.push({ key: 'showEyes', label: 'Eyes', accent: false });
+    if (!modelDetail || headCaps.brows !== false) items.push({ key: 'showBrows', label: 'Brows', accent: false });
+    if (!modelDetail || headCaps.lashes !== false) items.push({ key: 'showLashes', label: 'Lashes', accent: false });
+    if (!modelDetail || headCaps.ears !== false) items.push({ key: 'showEars', label: 'Ears', accent: false });
+    return items;
+  }, [modelDetail, supportsFullBody, headCaps]);
+
+  const showGenderPicker =
+    (sculptMode === 'face' && activeCategory === 'identity') ||
+    (sculptMode === 'body' && activeCategory === 'build');
 
   return (
     <div
@@ -318,7 +452,7 @@ export default function ControlDock({
               aria-label="Sculpt mode"
               className="flex items-center gap-0.5 rounded-lg bg-[#111216] p-0.5 border border-white/[0.07] shrink-0"
             >
-              {MODES.map((m) => {
+              {modes.map((m) => {
                 const active = sculptMode === m.id;
                 return (
                   <button
@@ -346,13 +480,14 @@ export default function ControlDock({
                   aria-label="Sculpting categories"
                   className="flex items-center gap-1 min-w-0"
                 >
-                  {(sculptMode === 'face' ? FACE_CATEGORIES : BODY_CATEGORIES).map((cat) => {
+                  {(sculptMode === 'face' ? categoriesByMode.face : categoriesByMode.body).map((cat) => {
                     const active = activeCategory === cat.id;
                     return (
                       <button
                         key={cat.id}
                         type="button"
-                        onClick={() => onSelectCategory(cat.id)}
+                        title={cat.description}
+                        onClick={() => onSelectCategory(cat.id as FaceCategory | BodyCategory)}
                         className={`px-2.5 py-1 rounded-md text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
                           active
                             ? 'bg-white/[0.12] text-[#eceef2]'
@@ -420,7 +555,7 @@ export default function ControlDock({
 
         {/* Dock Body */}
         <div className="px-5 py-3.5 max-h-[214px] overflow-y-auto studio-scroll">
-          {sculptMode === 'face' && activeCategory === 'identity' && (
+          {sculptMode !== 'surface' && showGenderPicker && (
             <div className="flex flex-col gap-3.5">
               <div className="grid grid-cols-1 md:grid-cols-[auto_1fr] gap-x-6 gap-y-3 items-end">
                 <div className="flex flex-col gap-1.5">
@@ -443,14 +578,18 @@ export default function ControlDock({
                   </div>
                 </div>
 
-                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-x-5 gap-y-2.5">
-                  {FACE_SLIDERS.identity.map((def) => (
-                    <StudioSlider
-                      key={String(def.key)}
+                <div
+                  className={`grid grid-cols-2 sm:grid-cols-3 ${
+                    sculptMode === 'face' ? 'lg:grid-cols-5 gap-x-5 gap-y-2.5' : 'gap-x-6 gap-y-2.5'
+                  }`}
+                >
+                  {visibleCategoryParams.map((def) => (
+                    <SchemaParameterControl
+                      key={def.id}
                       def={def}
-                      value={face[def.key]}
-                      onChange={(v) => onChangeFaceParam(def.key, v)}
-                      onReset={() => onChangeFaceParam(def.key, DEFAULT_FACE_PARAMS[def.key])}
+                      value={allValues[def.id] ?? def.default}
+                      onChange={(v) => handleParamChange(def, v)}
+                      onReset={() => handleParamReset(def)}
                     />
                   ))}
                 </div>
@@ -462,162 +601,106 @@ export default function ControlDock({
           {sculptMode === 'face' && activeCategory === 'mouth' && (
             <div className="flex flex-col gap-3">
               <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-x-5 gap-y-2.5">
-                {FACE_SLIDERS.mouth.map((def) => (
-                  <StudioSlider
-                    key={String(def.key)}
+                {visibleCategoryParams.map((def) => (
+                  <SchemaParameterControl
+                    key={def.id}
                     def={def}
-                    value={face[def.key]}
-                    onChange={(v) => onChangeFaceParam(def.key, v)}
-                    onReset={() => onChangeFaceParam(def.key, DEFAULT_FACE_PARAMS[def.key])}
+                    value={allValues[def.id] ?? def.default}
+                    onChange={(v) => handleParamChange(def, v)}
+                    onReset={() => handleParamReset(def)}
                   />
                 ))}
               </div>
-              <div className="flex flex-wrap items-center gap-x-6 gap-y-2 pt-2.5 border-t border-white/[0.06]">
-                <div className="flex items-center gap-2.5">
-                  <span className="text-[11px] text-[#89909e] whitespace-nowrap">
-                    Lip color
-                  </span>
-                  <div className="flex items-center gap-1.5 flex-wrap">
-                    {LIP_COLORS.map((lip) => {
-                      const active =
-                        appearance.finish === 'skin' &&
-                        appearance.lipColor.toLowerCase() === lip.hex.toLowerCase();
-                      return (
-                        <button
-                          key={lip.id}
-                          type="button"
-                          title={lip.label}
-                          onClick={() =>
-                            onChangeAppearance({ finish: 'skin', lipColor: lip.hex })
-                          }
-                          className={`h-5 w-5 rounded-full border transition-transform cursor-pointer hover:scale-110 ${
-                            active
-                              ? 'border-[#d98a5c] scale-110 ring-2 ring-[#d98a5c]/30'
-                              : 'border-white/20'
-                          }`}
-                          style={{ backgroundColor: lip.hex }}
-                        />
-                      );
-                    })}
-                    <label
-                      title="Custom lip color"
-                      className="relative h-5 w-5 rounded-full border border-dashed border-white/35 overflow-hidden cursor-pointer hover:scale-110 transition-transform"
-                      style={{
-                        background:
-                          'conic-gradient(from 0deg, #d64550, #d98a5c, #b56576, #6d3b47, #d64550)',
-                      }}
-                    >
-                      <input
-                        type="color"
-                        aria-label="Custom lip color"
-                        value={appearance.lipColor}
-                        onChange={(e) =>
-                          onChangeAppearance({ finish: 'skin', lipColor: e.target.value })
-                        }
-                        className="absolute inset-0 opacity-0 cursor-pointer"
-                      />
-                    </label>
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-3 min-w-[180px] flex-1 max-w-[260px]">
-                  <span className="text-[11px] text-[#89909e] whitespace-nowrap shrink-0">
-                    Lip tint
-                  </span>
-                  <input
-                    type="range"
-                    min={0}
-                    max={1}
-                    step={0.01}
-                    value={appearance.lipIntensity}
-                    onChange={(e) =>
-                      onChangeAppearance({
-                        finish: 'skin',
-                        lipIntensity: parseFloat(e.target.value),
-                      })
-                    }
-                    aria-label="Lip tint intensity"
-                    className="studio-slider"
-                  />
-                  <span className="font-mono text-[11px] tabular-nums text-[#d98a5c] shrink-0 w-8 text-right">
-                    {Math.round(appearance.lipIntensity * 100)}%
-                  </span>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {sculptMode === 'face' &&
-            activeCategory !== 'identity' &&
-            activeCategory !== 'mouth' &&
-            isFaceCat(activeCategory) && (
-              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-x-6 gap-y-3">
-                {FACE_SLIDERS[activeCategory].map((def) => (
-                  <StudioSlider
-                    key={String(def.key)}
-                    def={def}
-                    value={face[def.key]}
-                    onChange={(v) => onChangeFaceParam(def.key, v)}
-                    onReset={() => onChangeFaceParam(def.key, DEFAULT_FACE_PARAMS[def.key])}
-                  />
-                ))}
-              </div>
-            )}
-
-          {sculptMode === 'body' && activeCategory === 'build' && (
-            <div className="flex flex-col gap-3.5">
-              <div className="grid grid-cols-1 md:grid-cols-[auto_1fr] gap-x-6 gap-y-3 items-end">
-                <div className="flex flex-col gap-1.5">
-                  <span className="text-[11px] text-[#9ea4b0]">Gender</span>
-                  <div className="flex items-center gap-1 rounded-lg bg-[#111216] p-1 border border-white/[0.06]">
-                    {(['feminine', 'androgynous', 'masculine'] as const).map((mode) => (
-                      <button
-                        key={mode}
-                        type="button"
-                        onClick={() => handleSetGender(mode)}
-                        className={`px-3 py-1 rounded text-xs font-medium capitalize transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                          activeGender === mode
-                            ? 'bg-white/[0.12] text-[#eceef2]'
-                            : 'text-[#89909e] hover:text-[#dce0e8]'
-                        }`}
+              {supportsLipTint && (
+                <div className="flex flex-wrap items-center gap-x-6 gap-y-2 pt-2.5 border-t border-white/[0.06]">
+                  <div className="flex items-center gap-2.5">
+                    <span className="text-[11px] text-[#89909e] whitespace-nowrap">
+                      Lip color
+                    </span>
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      {lipColors.map((lip) => {
+                        const active =
+                          appearance.finish === 'skin' &&
+                          appearance.lipColor.toLowerCase() === lip.hex.toLowerCase();
+                        return (
+                          <button
+                            key={lip.id}
+                            type="button"
+                            title={lip.label}
+                            onClick={() =>
+                              onChangeAppearance({ finish: 'skin', lipColor: lip.hex })
+                            }
+                            className={`h-5 w-5 rounded-full border transition-transform cursor-pointer hover:scale-110 ${
+                              active
+                                ? 'border-[#d98a5c] scale-110 ring-2 ring-[#d98a5c]/30'
+                                : 'border-white/20'
+                            }`}
+                            style={{ backgroundColor: lip.hex }}
+                          />
+                        );
+                      })}
+                      <label
+                        title="Custom lip color"
+                        className="relative h-5 w-5 rounded-full border border-dashed border-white/35 overflow-hidden cursor-pointer hover:scale-110 transition-transform"
+                        style={{
+                          background:
+                            'conic-gradient(from 0deg, #d64550, #d98a5c, #b56576, #6d3b47, #d64550)',
+                        }}
                       >
-                        {mode}
-                      </button>
-                    ))}
+                        <input
+                          type="color"
+                          aria-label="Custom lip color"
+                          value={appearance.lipColor}
+                          onChange={(e) =>
+                            onChangeAppearance({ finish: 'skin', lipColor: e.target.value })
+                          }
+                          className="absolute inset-0 opacity-0 cursor-pointer"
+                        />
+                      </label>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-3 min-w-[180px] flex-1 max-w-[260px]">
+                    <span className="text-[11px] text-[#89909e] whitespace-nowrap shrink-0">
+                      Lip tint
+                    </span>
+                    <input
+                      type="range"
+                      min={0}
+                      max={1}
+                      step={0.01}
+                      value={appearance.lipIntensity}
+                      onChange={(e) =>
+                        onChangeAppearance({
+                          finish: 'skin',
+                          lipIntensity: parseFloat(e.target.value),
+                        })
+                      }
+                      aria-label="Lip tint intensity"
+                      className="studio-slider"
+                    />
+                    <span className="font-mono text-[11px] tabular-nums text-[#d98a5c] shrink-0 w-8 text-right">
+                      {Math.round(appearance.lipIntensity * 100)}%
+                    </span>
                   </div>
                 </div>
-
-                <div className="grid grid-cols-2 sm:grid-cols-3 gap-x-6 gap-y-2.5">
-                  {BODY_SLIDERS.build.map((def) => (
-                    <StudioSlider
-                      key={String(def.key)}
-                      def={def}
-                      value={body[def.key]}
-                      onChange={(v) => onChangeBodyParam(def.key, v)}
-                      onReset={() => onChangeBodyParam(def.key, DEFAULT_BODY_PARAMS[def.key])}
-                    />
-                  ))}
-                </div>
-              </div>
-              {renderPresetsRow()}
+              )}
             </div>
           )}
 
-          {sculptMode === 'body' &&
-            activeCategory !== 'build' &&
-            isBodyCat(activeCategory) && (
-              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-x-6 gap-y-3">
-                {BODY_SLIDERS[activeCategory].map((def) => (
-                  <StudioSlider
-                    key={String(def.key)}
-                    def={def}
-                    value={body[def.key]}
-                    onChange={(v) => onChangeBodyParam(def.key, v)}
-                    onReset={() => onChangeBodyParam(def.key, DEFAULT_BODY_PARAMS[def.key])}
-                  />
-                ))}
-              </div>
-            )}
+          {sculptMode !== 'surface' && !showGenderPicker && !(sculptMode === 'face' && activeCategory === 'mouth') && (
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-x-6 gap-y-3">
+              {visibleCategoryParams.map((def) => (
+                <SchemaParameterControl
+                  key={def.id}
+                  def={def}
+                  value={allValues[def.id] ?? def.default}
+                  onChange={(v) => handleParamChange(def, v)}
+                  onReset={() => handleParamReset(def)}
+                />
+              ))}
+            </div>
+          )}
 
           {sculptMode === 'surface' && (
             <div className="flex flex-col gap-3.5">
@@ -625,7 +708,7 @@ export default function ControlDock({
                 <div className="flex flex-col gap-1.5">
                   <span className="text-[11px] text-[#9ea4b0]">Studio Finish</span>
                   <div className="flex items-center gap-1.5 flex-wrap">
-                    {MATERIAL_OPTIONS.map((opt) => {
+                    {materialFinishes.map((opt) => {
                       const active = appearance.finish === opt.id;
                       return (
                         <button
@@ -653,7 +736,7 @@ export default function ControlDock({
                   <div className="flex flex-col gap-1.5">
                     <span className="text-[11px] text-[#9ea4b0]">Preview Density</span>
                     <div className="flex items-center gap-1 rounded-lg bg-[#111216] p-1 border border-white/[0.06]">
-                      {(['low', 'medium', 'high'] as MeshResolution[]).map((res) => (
+                      {resolutions.map((res) => (
                         <button
                           key={res}
                           type="button"
@@ -671,16 +754,7 @@ export default function ControlDock({
                   </div>
 
                   <div className="flex items-center gap-1.5 flex-wrap">
-                    {(
-                      [
-                        { key: 'wireframe', label: 'Wireframe', accent: true },
-                        { key: 'showBody', label: 'Full Body', accent: true },
-                        { key: 'showEyes', label: 'Eyes', accent: false },
-                        { key: 'showBrows', label: 'Brows', accent: false },
-                        { key: 'showLashes', label: 'Lashes', accent: false },
-                        { key: 'showEars', label: 'Ears', accent: false },
-                      ] as const
-                    ).map((item) => {
+                    {surfaceToggles.map((item) => {
                       const on = appearance[item.key];
                       return (
                         <button
@@ -709,7 +783,7 @@ export default function ControlDock({
                     Skin tone
                   </span>
                   <div className="flex items-center gap-1.5">
-                    {SKIN_TONES.map((tone) => (
+                    {skinTones.map((tone) => (
                       <button
                         key={tone.id}
                         type="button"
@@ -733,7 +807,7 @@ export default function ControlDock({
                     Iris color
                   </span>
                   <div className="flex items-center gap-1.5">
-                    {IRIS_COLORS.map((iris) => (
+                    {irisColors.map((iris) => (
                       <button
                         key={iris.id}
                         type="button"
@@ -757,7 +831,7 @@ export default function ControlDock({
                     Brow / lash
                   </span>
                   <div className="flex items-center gap-1.5">
-                    {HAIR_COLORS.map((hc) => (
+                    {hairColors.map((hc) => (
                       <button
                         key={hc.id}
                         type="button"
@@ -774,52 +848,54 @@ export default function ControlDock({
                   </div>
                 </div>
 
-                <div className="flex items-center gap-2.5">
-                  <span className="text-[11px] text-[#89909e] whitespace-nowrap">
-                    Lip color
-                  </span>
-                  <div className="flex items-center gap-1.5">
-                    {LIP_COLORS.map((lip) => {
-                      const active =
-                        appearance.finish === 'skin' &&
-                        appearance.lipColor.toLowerCase() === lip.hex.toLowerCase();
-                      return (
-                        <button
-                          key={lip.id}
-                          type="button"
-                          title={lip.label}
-                          onClick={() =>
-                            onChangeAppearance({ finish: 'skin', lipColor: lip.hex })
+                {supportsLipTint && (
+                  <div className="flex items-center gap-2.5">
+                    <span className="text-[11px] text-[#89909e] whitespace-nowrap">
+                      Lip color
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      {lipColors.map((lip) => {
+                        const active =
+                          appearance.finish === 'skin' &&
+                          appearance.lipColor.toLowerCase() === lip.hex.toLowerCase();
+                        return (
+                          <button
+                            key={lip.id}
+                            type="button"
+                            title={lip.label}
+                            onClick={() =>
+                              onChangeAppearance({ finish: 'skin', lipColor: lip.hex })
+                            }
+                            className={`h-5 w-5 rounded-full border transition-transform cursor-pointer hover:scale-110 ${
+                              active
+                                ? 'border-[#d98a5c] scale-110 ring-2 ring-[#d98a5c]/30'
+                                : 'border-white/20'
+                            }`}
+                            style={{ backgroundColor: lip.hex }}
+                          />
+                        );
+                      })}
+                      <label
+                        title="Custom lip color"
+                        className="relative h-5 w-5 rounded-full border border-dashed border-white/35 overflow-hidden cursor-pointer hover:scale-110 transition-transform"
+                        style={{
+                          background:
+                            'conic-gradient(from 0deg, #d64550, #d98a5c, #b56576, #6d3b47, #d64550)',
+                        }}
+                      >
+                        <input
+                          type="color"
+                          aria-label="Custom lip color"
+                          value={appearance.lipColor}
+                          onChange={(e) =>
+                            onChangeAppearance({ finish: 'skin', lipColor: e.target.value })
                           }
-                          className={`h-5 w-5 rounded-full border transition-transform cursor-pointer hover:scale-110 ${
-                            active
-                              ? 'border-[#d98a5c] scale-110 ring-2 ring-[#d98a5c]/30'
-                              : 'border-white/20'
-                          }`}
-                          style={{ backgroundColor: lip.hex }}
+                          className="absolute inset-0 opacity-0 cursor-pointer"
                         />
-                      );
-                    })}
-                    <label
-                      title="Custom lip color"
-                      className="relative h-5 w-5 rounded-full border border-dashed border-white/35 overflow-hidden cursor-pointer hover:scale-110 transition-transform"
-                      style={{
-                        background:
-                          'conic-gradient(from 0deg, #d64550, #d98a5c, #b56576, #6d3b47, #d64550)',
-                      }}
-                    >
-                      <input
-                        type="color"
-                        aria-label="Custom lip color"
-                        value={appearance.lipColor}
-                        onChange={(e) =>
-                          onChangeAppearance({ finish: 'skin', lipColor: e.target.value })
-                        }
-                        className="absolute inset-0 opacity-0 cursor-pointer"
-                      />
-                    </label>
+                      </label>
+                    </div>
                   </div>
-                </div>
+                )}
               </div>
             </div>
           )}

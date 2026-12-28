@@ -1,0 +1,42 @@
+id: sylvan
+model_id: human
+model_version: "1.0.0"
+name: Pointed
+subtitle: Stylized fantasy profile
+values:
+  gender: -0.55
+  age: 0.05
+  headScaleX: -0.1
+  headScaleY: 0.12
+  cheekboneHeight: 0.45
+  cheekFullness: -0.24
+  jawWidth: -0.28
+  chinWidth: -0.32
+  eyeSize: 0.34
+  eyeSpacing: 0.14
+  eyeTilt: 0.42
+  lashLength: 0.78
+  lashDensity: 0.7
+  lashCurl: 0.72
+  browHeight: 0.28
+  browArch: 0.42
+  browThickness: 0.32
+  noseWidth: -0.28
+  noseBridge: 0.2
+  noseTipAngle: 0.2
+  lipFullness: 0.2
+  earSize: 0.36
+  earAngle: 0.3
+  earPoint: 0.96
+  neckLength: 0.24
+  neckWidth: -0.16
+  height: 0.32
+  muscleTone: 0.32
+  bodyWeight: -0.36
+  bustSize: 0.42
+  waistWidth: -0.38
+  hipWidth: 0.18
+  armLength: 0.16
+  armThickness: -0.32
+  legLength: 0.28
+  thighThickness: -0.18

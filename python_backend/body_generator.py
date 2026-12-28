@@ -5,9 +5,9 @@ from __future__ import annotations
 import math
 from array import array
 from dataclasses import dataclass
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple
 
-from .face_generator import NeckJointInfo
+from .models.attachments import AttachmentPoint
 from .mesh_utils import (
     MeshData,
     catmull_rom,
@@ -203,13 +203,38 @@ def _build_digit_geometry(
     return _loft_tube_geometry(stations, radial_segs, 10, True)
 
 
+class NeckJointLike(Protocol):
+    y: float
+    rx: float
+    rzFront: float
+    rzBack: float
+    zCenter: float
+
+
+def _normalize_neck_joint(neck_joint: NeckJointLike | AttachmentPoint) -> Any:
+    if isinstance(neck_joint, AttachmentPoint):
+        return type(
+            "_NeckView",
+            (),
+            {
+                "y": neck_joint.position[1],
+                "zCenter": neck_joint.position[2],
+                "rx": float(neck_joint.dimensions["rx"]),
+                "rzFront": float(neck_joint.dimensions["rzFront"]),
+                "rzBack": float(neck_joint.dimensions["rzBack"]),
+            },
+        )()
+    return neck_joint
+
+
 def _build_torso(
     face: Dict[str, float],
     body: Dict[str, float],
-    neck_joint: NeckJointInfo,
+    neck_joint: NeckJointLike | AttachmentPoint,
     radial_segs: int,
     vertical_segs: int,
 ) -> Tuple[MeshData, float, float, float, float, float]:
+    neck_joint = _normalize_neck_joint(neck_joint)
     g = face["gender"]
     weight = body["bodyWeight"]
     muscle = body["muscleTone"]
@@ -725,9 +750,10 @@ def _build_leg(
 def build_character_body(
     face: Dict[str, float],
     body: Dict[str, float],
-    neck_joint: NeckJointInfo,
+    neck_joint: NeckJointLike | AttachmentPoint,
     resolution: str = "medium",
 ) -> GeneratedBodyData:
+    neck_joint = _normalize_neck_joint(neck_joint)
     segs = get_resolution_segments(resolution)
     torso, shoulder_x, shoulder_y, hip_y, pelvis_bottom_y, hip_w = _build_torso(
         face, body, neck_joint, segs["bodyRadial"], segs["bodyVertical"]

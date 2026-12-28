@@ -10,7 +10,7 @@ import {
   MaterialAppearance,
   MeshResolution,
 } from '../types/faceParams';
-import { generateCharacterMesh } from '../api/backendClient';
+import { ModelParameterValue, generateCharacterMesh } from '../api/backendClient';
 import {
   ProceduralTextureSet,
   createEyeMaterial,
@@ -26,8 +26,10 @@ export interface MeshStats {
 }
 
 interface Viewport3DProps {
+  modelId?: string;
   face: FaceParams;
   body: BodyParams;
+  extraValues?: Record<string, ModelParameterValue>;
   appearance: MaterialAppearance;
   resolution: MeshResolution;
   cameraView: CameraViewId;
@@ -79,8 +81,10 @@ function detectSoftwareGL(): boolean {
 }
 
 export default function Viewport3D({
+  modelId = 'human',
   face,
   body,
+  extraValues,
   appearance,
   resolution,
   cameraView,
@@ -98,7 +102,8 @@ export default function Viewport3D({
       b: BodyParams,
       res: MeshResolution,
       app: MaterialAppearance,
-      immediate?: boolean
+      immediate?: boolean,
+      extra?: Record<string, ModelParameterValue>
     ) => void;
     updateAppearance: (app: MaterialAppearance) => void;
     setCameraPreset: (view: CameraViewId, isDockOpen: boolean, isBody: boolean) => void;
@@ -108,8 +113,8 @@ export default function Viewport3D({
   const onStatsRef = useRef(onStatsChange);
   onStatsRef.current = onStatsChange;
 
-  const latestPropsRef = useRef({ face, body, appearance, resolution, dockOpen, cameraView });
-  latestPropsRef.current = { face, body, appearance, resolution, dockOpen, cameraView };
+  const latestPropsRef = useRef({ modelId, face, body, extraValues, appearance, resolution, dockOpen, cameraView });
+  latestPropsRef.current = { modelId, face, body, extraValues, appearance, resolution, dockOpen, cameraView };
 
   useEffect(() => {
     const container = mountRef.current;
@@ -527,7 +532,8 @@ export default function Viewport3D({
       b: BodyParams,
       res: MeshResolution,
       app: MaterialAppearance,
-      immediate = false
+      immediate = false,
+      extra?: Record<string, ModelParameterValue>
     ) => {
       if (rebuildTimer !== null) {
         window.clearTimeout(rebuildTimer);
@@ -545,8 +551,10 @@ export default function Viewport3D({
         try {
           const decoded = await generateCharacterMesh(
             {
+              modelId: latestPropsRef.current.modelId,
               face: f,
               body: b,
+              values: extra && Object.keys(extra).length > 0 ? { ...f, ...b, ...extra } : undefined,
               resolution: res,
               includeBody: app.showBody,
               lipColor: app.lipColor,
@@ -811,10 +819,12 @@ export default function Viewport3D({
 
   // Reactive geometry rebuilds
   useEffect(() => {
-    apiRef.current?.rebuildGeometry(face, body, resolution, appearance);
+    apiRef.current?.rebuildGeometry(face, body, resolution, appearance, false, extraValues);
   }, [
+    modelId,
     face,
     body,
+    extraValues,
     resolution,
     appearance.showBody,
     appearance.lipColor,

@@ -1,11 +1,16 @@
-import { useState } from 'react';
-import { CopyPlus } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { AlertTriangle, CopyPlus } from 'lucide-react';
 import ModelSelector from '../../components/ModelSelector';
 import type {
+  CreateDraftParameterRequest,
+  CreateDraftParameterResponse,
   CreateDraftResponse,
   ModelCatalogError,
   ModelDetail,
   ModelSummary,
+  UpdateDraftMetadataRequest,
+  UpdateDraftParameterRequest,
+  UpdateDraftParameterResponse,
 } from '../../api/backendClient';
 import ComponentSelectorPanel from './ComponentSelectorPanel';
 import CreateDraftModal from './CreateDraftModal';
@@ -16,6 +21,8 @@ import {
   getVisualizationModeLabel,
   type DeveloperVisualizationMode,
 } from './developerTopology';
+import DraftMetadataEditor from './DraftMetadataEditor';
+import DraftParameterEditor from './DraftParameterEditor';
 import ModelInspector from './ModelInspector';
 import type { DeveloperWorkspaceState } from './DeveloperWorkspaceState';
 
@@ -30,6 +37,21 @@ interface DeveloperWorkspaceProps {
   selectedModelError?: string | null;
   onSelectModel?: (modelId: string) => void;
   onCreateDraft?: (sourceModelId: string, name: string) => Promise<CreateDraftResponse>;
+  onSaveDraftMetadata?: (
+    modelId: string,
+    payload: UpdateDraftMetadataRequest
+  ) => Promise<ModelSummary>;
+  onSaveDraftParameter?: (
+    modelId: string,
+    parameterId: string,
+    payload: UpdateDraftParameterRequest
+  ) => Promise<UpdateDraftParameterResponse>;
+  onCreateDraftParameter?: (
+    modelId: string,
+    payload: CreateDraftParameterRequest
+  ) => Promise<CreateDraftParameterResponse>;
+  onReloadDraftMetadata?: (modelId: string) => Promise<ModelDetail | null>;
+  onMetadataDirtyChange?: (isDirty: boolean) => void;
   onToggleComponentVisibility?: (componentId: string) => void;
   onShowAllComponents?: () => void;
   onHideAllComponents?: () => void;
@@ -96,6 +118,11 @@ export default function DeveloperWorkspace({
   selectedModelError = null,
   onSelectModel,
   onCreateDraft,
+  onSaveDraftMetadata,
+  onSaveDraftParameter,
+  onCreateDraftParameter,
+  onReloadDraftMetadata,
+  onMetadataDirtyChange,
   onToggleComponentVisibility,
   onShowAllComponents,
   onHideAllComponents,
@@ -106,6 +133,60 @@ export default function DeveloperWorkspace({
   onToggleShowVertices,
 }: DeveloperWorkspaceProps) {
   const [createDraftOpen, setCreateDraftOpen] = useState(false);
+  const [pendingModelSwitchId, setPendingModelSwitchId] = useState<string | undefined>(
+    undefined
+  );
+  const metadataDirtyRef = useRef(false);
+  const parameterDirtyRef = useRef(false);
+
+  useEffect(() => {
+    if (!state.isDirty) {
+      setPendingModelSwitchId(undefined);
+    }
+  }, [state.isDirty, state.selectedModelId]);
+
+  const handleRequestSelectModel = useCallback(
+    (nextModelId: string) => {
+      const currentId = state.selectedModelId ?? '';
+      if (nextModelId === currentId) {
+        setPendingModelSwitchId(undefined);
+        return;
+      }
+      if (state.isDirty) {
+        setPendingModelSwitchId(nextModelId);
+        return;
+      }
+      onSelectModel?.(nextModelId);
+    },
+    [onSelectModel, state.isDirty, state.selectedModelId]
+  );
+
+  const handleConfirmModelSwitch = useCallback(() => {
+    if (pendingModelSwitchId === undefined) return;
+    const target = pendingModelSwitchId;
+    setPendingModelSwitchId(undefined);
+    onSelectModel?.(target);
+  }, [onSelectModel, pendingModelSwitchId]);
+
+  const handleCancelModelSwitch = useCallback(() => {
+    setPendingModelSwitchId(undefined);
+  }, []);
+
+  const handleMetadataDirty = useCallback(
+    (dirty: boolean) => {
+      metadataDirtyRef.current = dirty;
+      onMetadataDirtyChange?.(metadataDirtyRef.current || parameterDirtyRef.current);
+    },
+    [onMetadataDirtyChange]
+  );
+
+  const handleParameterDirty = useCallback(
+    (dirty: boolean) => {
+      parameterDirtyRef.current = dirty;
+      onMetadataDirtyChange?.(metadataDirtyRef.current || parameterDirtyRef.current);
+    },
+    [onMetadataDirtyChange]
+  );
 
   const selectedSummary = state.selectedModelId
     ? catalogModels.find((m) => m.modelId === state.selectedModelId) ?? null
@@ -188,12 +269,49 @@ export default function DeveloperWorkspace({
               models={catalogModels}
               catalogErrors={catalogErrors}
               selectedModelId={state.selectedModelId}
-              onSelectModel={(modelId) => onSelectModel?.(modelId)}
+              onSelectModel={handleRequestSelectModel}
               loading={catalogLoading}
               error={catalogError}
               selectionError={state.selectionError}
               allowEmptySelection
             />
+
+            {pendingModelSwitchId !== undefined && (
+              <div
+                role="alert"
+                aria-label="Unsaved draft changes warning"
+                className="mt-2.5 rounded-lg border border-amber-400/35 bg-amber-500/10 p-2.5 text-[11px] leading-relaxed text-amber-100"
+              >
+                <div className="flex items-start gap-2">
+                  <AlertTriangle
+                    className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-300"
+                    aria-hidden="true"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <p className="font-semibold text-amber-200">Unsaved draft changes</p>
+                    <p className="mt-0.5 text-amber-100/90">
+                      Switching models will discard unsaved parameter or metadata edits.
+                    </p>
+                  </div>
+                </div>
+                <div className="mt-2 flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleCancelModelSwitch}
+                    className="flex-1 rounded-md border border-white/15 bg-white/[0.04] px-2 py-1 text-[11px] font-medium text-[#eceef2] hover:bg-white/[0.1] transition-colors cursor-pointer"
+                  >
+                    Keep editing
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleConfirmModelSwitch}
+                    className="flex-1 rounded-md bg-amber-400/90 px-2 py-1 text-[11px] font-semibold text-[#141518] hover:bg-amber-300 transition-colors cursor-pointer"
+                  >
+                    Discard &amp; switch
+                  </button>
+                </div>
+              </div>
+            )}
 
             <div className="mt-3 flex items-center justify-between gap-2">
               <button
@@ -233,6 +351,31 @@ export default function DeveloperWorkspace({
             onSoloComponent={onSoloComponent}
             onSelectActiveComponent={onSelectActiveComponent}
             onReframePreview={onReframePreview}
+          />
+
+          <DraftMetadataEditor
+            selectedModelId={state.selectedModelId}
+            summary={selectedSummary}
+            detail={selectedModelDetail}
+            catalogError={selectedCatalogError}
+            selectionError={state.selectionError}
+            loading={selectedModelLoading}
+            onSaveMetadata={onSaveDraftMetadata}
+            onReloadDraft={onReloadDraftMetadata}
+            onDirtyChange={handleMetadataDirty}
+          />
+
+          <DraftParameterEditor
+            selectedModelId={state.selectedModelId}
+            summary={selectedSummary}
+            detail={selectedModelDetail}
+            catalogError={selectedCatalogError}
+            selectionError={state.selectionError}
+            loading={selectedModelLoading}
+            onSaveParameter={onSaveDraftParameter}
+            onCreateParameter={onCreateDraftParameter}
+            onReloadDraft={onReloadDraftMetadata}
+            onDirtyChange={handleParameterDirty}
           />
 
           <ModelInspector

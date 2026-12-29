@@ -51,8 +51,12 @@ Issues are grouped into **verified defects**, **architectural coupling & weaknes
 ### TD-11 — `human` component plugin file sizes & `metrics.py` mapping
 - `python_backend/plugins/human/head.py` is 1,153 lines and `plugins/human/body.py` is 668 lines; `plugins/human/metrics.py` manually maps 60 `snake_case` YAML metric keys to legacy `camelCase` dict keys.
 
-### TD-12 — Cache fingerprint boundary for `materials.yaml` *(Design Note)*
-- `ModelLoader._dir_signature()` watches all `*.yaml` files (mtime + size) so edits to `materials.yaml` reload cleanly, and `CompositionEngine._data_fingerprint()` hashes `anatomy`, `profiles`, and `resolutions` (not `materials`, which is correct for geometry caching—noted here so future developers don't store geometry-affecting constants inside `materials.yaml`).
+### TD-12 — Cache fingerprint boundary for `materials.yaml` *(Updated — ANAT-224A)*
+- `ModelLoader._dir_signature()` watches all `*.yaml` files (mtime + size) and exposes `ModelLoader.invalidate_model()`, while `CompositionEngine._data_fingerprint()` hashes `anatomy`, `profiles`, `resolutions`, and `model.model_revision` (when present) and exposes `CompositionEngine.invalidate_model()` alongside `plugins/human/metrics.invalidate_model_graphs()`. Edits to `materials.yaml` via `update_draft_files()` advance `modelRevision` and surgically invalidate only the modified model's caches; future contributors should still keep geometry-affecting constants in `anatomy.yaml`/`profiles.yaml`.
+
+### TD-14 — Cross-platform locking & snapshot cleanup nuances *(Design Note — ANAT-224A)*
+- **Windows vs POSIX locking:** `DraftStorage.draft_lock()` uses `fcntl.flock` on POSIX and falls back to `msvcrt.locking` on Windows (byte-range lock on a single byte of the lock file, which has not been runtime-verified on native Windows in this Linux environment).
+- **Directory `fsync` & deferred cleanup on Windows:** `os.fsync()` on directory file descriptors is supported on POSIX/Linux only (`_fsync_directory_best_effort()` is a best-effort no-op where unsupported). On Windows, if a concurrent reader holds an open file handle inside a superseded `revisions/<old_snap>/` directory during post-commit cleanup, `shutil.rmtree(..., ignore_errors=True)` defers deletion until a subsequent commit or `DraftStorage.recover_draft()` call.
 
 ## 3. Performance Concerns
 

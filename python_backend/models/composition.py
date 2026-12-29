@@ -85,8 +85,21 @@ class CompositionEngine:
     def __init__(self, registry: PluginRegistry, max_cache_entries: int = 32) -> None:
         self._registry = registry
         self._max_cache_entries = max_cache_entries
-        self._cache: "OrderedDict[str, ComponentOutput]" = OrderedDict()
+        self._cache: "OrderedDict[str, Tuple[str, ComponentOutput]]" = OrderedDict()
         self._lock = threading.Lock()
+
+    def invalidate_model(self, model_id: str) -> int:
+        """Evict cached component outputs for a single model while preserving other models."""
+        with self._lock:
+            keys = [k for k, (mid, _) in self._cache.items() if mid == model_id]
+            for k in keys:
+                del self._cache[k]
+            return len(keys)
+
+    def cache_size_for_model(self, model_id: str) -> int:
+        """Return the number of cached component entries currently held for `model_id`."""
+        with self._lock:
+            return sum(1 for _, (mid, _) in self._cache.items() if mid == model_id)
 
     def clear_cache(self) -> None:
         with self._lock:
@@ -98,9 +111,11 @@ class CompositionEngine:
         component_id: str,
         canonical_params: Dict[str, Any],
     ) -> Dict[str, Any]:
-        """Collect all parameters that affect `component_id` (own + shared global/family)."""
+        """Collect all bound parameters that affect `component_id` (own + shared global/family)."""
         subset: Dict[str, Any] = {}
         for pid, pdef in model.parameters.items():
+            if pdef.binding_status == "unbound":
+                continue
             if (
                 pdef.component == component_id
                 or component_id in pdef.affects_components
@@ -110,14 +125,17 @@ class CompositionEngine:
         return subset
 
     def _data_fingerprint(self, model: ModelDefinition) -> str:
+        payload: Dict[str, Any] = {
+            "id": model.model_id,
+            "ver": model.model_version,
+            "anatomy": model.anatomy,
+            "profiles": model.profiles,
+            "res": model.resolutions,
+        }
+        if model.model_revision is not None:
+            payload["rev"] = model.model_revision
         raw = json.dumps(
-            {
-                "id": model.model_id,
-                "ver": model.model_version,
-                "anatomy": model.anatomy,
-                "profiles": model.profiles,
-                "res": model.resolutions,
-            },
+            payload,
             sort_keys=True,
             separators=(",", ":"),
         )
@@ -193,6 +211,15 @@ class CompositionEngine:
         active_order = self._resolve_requested_components(model, options.enabled_components, topo_order)
         data_fp = self._data_fingerprint(model)
 
+        effective_params = {
+            pid: (
+                model.parameters[pid].default
+                if pid in model.parameters and model.parameters[pid].binding_status == "unbound"
+                else val
+            )
+            for pid, val in canonical_params.items()
+        }
+
         outputs: Dict[str, ComponentOutput] = {}
         attachments: Dict[str, AttachmentPoint] = {}
         cache_hits: List[str] = []
@@ -220,20 +247,20 @@ class CompositionEngine:
                 with self._lock:
                     if ckey in self._cache:
                         self._cache.move_to_end(ckey)
-                        cached_out = _clone_component_output(self._cache[ckey])
+                        cached_out = _clone_component_output(self._cache[ckey][1])
 
             if cached_out is not None:
                 comp_out = cached_out
                 cache_hits.append(cid)
             else:
                 plugin = self._registry.get_component(comp_spec.plugin)
-                comp_out = plugin.generate(model, canonical_params, options, required_atts)
+                comp_out = plugin.generate(model, effective_params, options, required_atts)
                 for mname, mesh in comp_out.meshes.items():
                     mesh.validate(f"{cid}.{mname}")
                 if use_cache:
                     cached_copy = _clone_component_output(comp_out)
                     with self._lock:
-                        self._cache[ckey] = cached_copy
+                        self._cache[ckey] = (model.model_id, cached_copy)
                         self._cache.move_to_end(ckey)
                         while len(self._cache) > self._max_cache_entries:
                             self._cache.popitem(last=False)

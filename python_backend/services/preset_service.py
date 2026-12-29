@@ -266,3 +266,65 @@ class PresetService:
             if migrated_count > 0:
                 self._write_raw_custom(out)
             return migrated_count
+
+    def list_presets_referencing_parameter(
+        self,
+        model: ModelDefinition,
+        parameter_id: str,
+    ) -> List[Dict[str, Any]]:
+        """Read-only inspection of user-saved presets referencing `parameter_id` for `model`.
+
+        Never mutates `presets.json`. Checks both explicit raw keys (including
+        legacy `face`/`body` records for `human`) and keys produced after
+        applying declared model migrations.
+        """
+        matches: List[Dict[str, Any]] = []
+        with self._lock:
+            raw_list = self._read_raw_custom()
+
+        for rec in raw_list:
+            if not isinstance(rec, dict):
+                continue
+            rec_model_id = str(rec.get("modelId", "human"))
+            if rec_model_id != model.model_id:
+                continue
+
+            rec_version = str(rec.get("modelVersion", "1.0.0"))
+            raw_values = rec.get("values")
+            explicit_values: Dict[str, Any] = {}
+            if isinstance(raw_values, dict):
+                explicit_values.update(raw_values)
+            elif rec_model_id == "human":
+                face_raw = rec.get("face")
+                body_raw = rec.get("body")
+                if isinstance(face_raw, dict):
+                    explicit_values.update(face_raw)
+                if isinstance(body_raw, dict):
+                    explicit_values.update(body_raw)
+
+            matched_via_migration = False
+            value: Any = None
+            if parameter_id in explicit_values:
+                value = explicit_values[parameter_id]
+            else:
+                migrated, _ = migrate_preset_values(model, explicit_values, rec_version)
+                if parameter_id in migrated:
+                    value = migrated[parameter_id]
+                    matched_via_migration = True
+                else:
+                    continue
+
+            matches.append(
+                {
+                    "presetId": str(rec.get("id", "")),
+                    "name": str(rec.get("name", "Custom Preset")),
+                    "source": "user",
+                    "modelVersion": rec_version,
+                    "value": value,
+                    "matchedViaMigration": matched_via_migration,
+                }
+            )
+
+        matches.sort(key=lambda item: (item["presetId"], item["name"]))
+        return matches
+

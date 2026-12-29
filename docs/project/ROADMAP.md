@@ -4,13 +4,11 @@
 
 ## Phase 2.2 — Model Draft Management (Remaining Tickets)
 
-> **ANAT-221 (Draft model storage and lifecycle)** is implemented; see [DRAFT_MODELS.md](../architecture/DRAFT_MODELS.md).
+> **Implemented & verified:** `ANAT-221` (draft storage & lifecycle), `ANAT-222A` (Developer component selection & preview + topology visualization), `ANAT-222B` (create draft from existing model), `ANAT-223` (draft metadata editing + optimistic concurrency), `ANAT-224A` (model-wide revision tracking & transactional multi-file updates), `ANAT-224B` (edit existing parameter definitions), and `ANAT-224C` (`ANAT-224C.1`, `ANAT-224C.3`, `ANAT-224C.4` — unbound parameter creation API, Developer UI & integration validation). See [DRAFT_MODELS.md](../architecture/DRAFT_MODELS.md) and [ANAT_224C_VALIDATION.md](ANAT_224C_VALIDATION.md).
 
-1. **ANAT-222 — Create a draft from an existing model:** Clone packaged or existing models into `ANATOMIA_DATA_DIR/models/drafts/<draft_id>/` via `DraftStorage.stage_draft_directory()` without modifying packaged `data/models/`.
-2. **ANAT-223 — Developer Mode model metadata editor:** Read/edit draft display name, description, version, and capabilities safely in Developer Mode.
-3. **ANAT-224 — Draft configuration and parameter editor:** Edit draft parameters, defaults, ranges, and categories in Developer Mode.
-4. **ANAT-225 — Draft validation, saving, and reopening:** Pre-save schema validation, atomic persistence (`write_text_atomic()`), dirty-state handling, and safe reopening.
-5. **ANAT-226 — Integration testing and documentation:** End-to-end Phase 2.2 draft authoring verification and consolidated documentation.
+1. **ANAT-224D — Parameter lifecycle management & additional definition editing:** Safe parameter deletion (respecting `bindingStatus` / bound procedural parameter protection), lifecycle rules, and subsequent domain-specific editors built on `DraftService.update_draft_files()` and `modelRevision`.
+2. **ANAT-225 — Draft validation, saving, and reopening:** Comprehensive draft validation diagnostics, multi-file conflict recovery UI, and safe reopening workflows using `DraftStorage.recover_draft()`.
+3. **ANAT-226 — Phase 2.2 integration testing and documentation:** End-to-end Phase 2.2 draft authoring verification and consolidated documentation before Phase 3 (semantic regions, geometry bindings, deformation operators, and publishing).
 
 ## Near-Term (High Value, Low Risk)
 

@@ -9,6 +9,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 VALID_PARAM_TYPES = {"float", "integer", "boolean", "enum", "color", "vector", "string"}
 VALID_PARAM_SCOPES = {"global", "family", "component"}
+VALID_BINDING_STATUSES = {"bound", "unbound"}
+DEFAULT_BINDING_STATUS = "bound"
 
 _HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 
@@ -42,6 +44,7 @@ class ParameterDefinition:
     visible_when: Optional[Dict[str, Any]] = None
     dependencies: Tuple[str, ...] = ()
     randomize: Optional[Dict[str, Any]] = None
+    binding_status: str = DEFAULT_BINDING_STATUS
 
     def sanitize(self, value: Any) -> Any:
         if self.type == "float":
@@ -189,6 +192,7 @@ class ParameterDefinition:
             "order": self.order,
             "advanced": self.advanced,
             "affectsComponents": list(self.affects_components),
+            "bindingStatus": self.binding_status,
         }
         if self.component is not None:
             payload["component"] = self.component
@@ -313,9 +317,23 @@ def parse_parameter_definitions(raw: Any, source: str) -> Tuple[List[CategoryDef
 
         if ptype in ("float", "integer"):
             if "min" in spec and spec["min"] is not None:
-                min_val = float(spec["min"])
+                raw_min = spec["min"]
+                if not isinstance(raw_min, (int, float)) or isinstance(raw_min, bool):
+                    raise SchemaValidationError(f"{source}: parameter '{pid}' min must be numeric.")
+                min_val = float(raw_min)
+                if not math.isfinite(min_val):
+                    raise SchemaValidationError(f"{source}: parameter '{pid}' min must be finite.")
+                if ptype == "integer" and not min_val.is_integer():
+                    raise SchemaValidationError(f"{source}: integer parameter '{pid}' min must be an integer.")
             if "max" in spec and spec["max"] is not None:
-                max_val = float(spec["max"])
+                raw_max = spec["max"]
+                if not isinstance(raw_max, (int, float)) or isinstance(raw_max, bool):
+                    raise SchemaValidationError(f"{source}: parameter '{pid}' max must be numeric.")
+                max_val = float(raw_max)
+                if not math.isfinite(max_val):
+                    raise SchemaValidationError(f"{source}: parameter '{pid}' max must be finite.")
+                if ptype == "integer" and not max_val.is_integer():
+                    raise SchemaValidationError(f"{source}: integer parameter '{pid}' max must be an integer.")
             if min_val is not None and max_val is not None and min_val > max_val:
                 raise SchemaValidationError(f"{source}: parameter '{pid}' has min ({min_val}) > max ({max_val}).")
             if not isinstance(default_val, (int, float)) or isinstance(default_val, bool):
@@ -323,15 +341,22 @@ def parse_parameter_definitions(raw: Any, source: str) -> Tuple[List[CategoryDef
             fdef = float(default_val)
             if not math.isfinite(fdef):
                 raise SchemaValidationError(f"{source}: parameter '{pid}' default must be finite.")
+            if ptype == "integer" and not fdef.is_integer():
+                raise SchemaValidationError(f"{source}: integer parameter '{pid}' default must be an integer.")
             if (min_val is not None and fdef < min_val) or (max_val is not None and fdef > max_val):
                 raise SchemaValidationError(
                     f"{source}: parameter '{pid}' default ({fdef}) outside bounds [{min_val}, {max_val}]."
                 )
             default_val = int(fdef) if ptype == "integer" else fdef
             if "step" in spec and spec["step"] is not None:
-                step_val = float(spec["step"])
-                if step_val <= 0:
-                    raise SchemaValidationError(f"{source}: parameter '{pid}' step must be > 0.")
+                raw_step = spec["step"]
+                if not isinstance(raw_step, (int, float)) or isinstance(raw_step, bool):
+                    raise SchemaValidationError(f"{source}: parameter '{pid}' step must be numeric.")
+                step_val = float(raw_step)
+                if not math.isfinite(step_val) or step_val <= 0:
+                    raise SchemaValidationError(f"{source}: parameter '{pid}' step must be finite and > 0.")
+                if ptype == "integer" and not step_val.is_integer():
+                    raise SchemaValidationError(f"{source}: integer parameter '{pid}' step must be a positive integer.")
 
         elif ptype == "boolean":
             if not isinstance(default_val, bool):
@@ -372,24 +397,43 @@ def parse_parameter_definitions(raw: Any, source: str) -> Tuple[List[CategoryDef
             default_val = default_val.strip()
 
         elif ptype == "vector":
-            if not isinstance(default_val, list) or not all(
-                isinstance(v, (int, float)) and not isinstance(v, bool) for v in default_val
+            if not isinstance(default_val, list) or not default_val or not all(
+                isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
+                for v in default_val
             ):
-                raise SchemaValidationError(f"{source}: vector '{pid}' default must be a numeric list.")
+                raise SchemaValidationError(f"{source}: vector '{pid}' default must be a finite numeric list.")
             vec_size = int(spec.get("vectorSize", len(default_val)))
             if vec_size != len(default_val):
                 raise SchemaValidationError(f"{source}: vector '{pid}' default length does not match vectorSize.")
             if "min" in spec and spec["min"] is not None:
-                min_val = float(spec["min"])
+                raw_min = spec["min"]
+                if not isinstance(raw_min, (int, float)) or isinstance(raw_min, bool) or not math.isfinite(float(raw_min)):
+                    raise SchemaValidationError(f"{source}: vector '{pid}' min must be a finite number.")
+                min_val = float(raw_min)
             if "max" in spec and spec["max"] is not None:
-                max_val = float(spec["max"])
+                raw_max = spec["max"]
+                if not isinstance(raw_max, (int, float)) or isinstance(raw_max, bool) or not math.isfinite(float(raw_max)):
+                    raise SchemaValidationError(f"{source}: vector '{pid}' max must be a finite number.")
+                max_val = float(raw_max)
+            if min_val is not None and max_val is not None and min_val > max_val:
+                raise SchemaValidationError(f"{source}: vector '{pid}' has min ({min_val}) > max ({max_val}).")
             if "step" in spec and spec["step"] is not None:
-                step_val = float(spec["step"])
+                raw_step = spec["step"]
+                if not isinstance(raw_step, (int, float)) or isinstance(raw_step, bool) or not math.isfinite(float(raw_step)) or float(raw_step) <= 0:
+                    raise SchemaValidationError(f"{source}: vector '{pid}' step must be finite and > 0.")
+                step_val = float(raw_step)
             default_val = [float(v) for v in default_val]
+            for idx, item in enumerate(default_val):
+                if (min_val is not None and item < min_val) or (max_val is not None and item > max_val):
+                    raise SchemaValidationError(
+                        f"{source}: vector '{pid}[{idx}]' default ({item}) outside bounds [{min_val}, {max_val}]."
+                    )
 
         elif ptype == "string":
             if not isinstance(default_val, str):
                 raise SchemaValidationError(f"{source}: string '{pid}' default must be a string.")
+            if len(default_val) > 128:
+                raise SchemaValidationError(f"{source}: string '{pid}' default exceeds maximum length of 128 characters.")
 
         affects_raw = spec.get("affectsComponents", [])
         if not isinstance(affects_raw, list) or not all(isinstance(x, str) for x in affects_raw):
@@ -398,6 +442,18 @@ def parse_parameter_definitions(raw: Any, source: str) -> Tuple[List[CategoryDef
         deps_raw = spec.get("dependencies", [])
         if not isinstance(deps_raw, list) or not all(isinstance(x, str) for x in deps_raw):
             raise SchemaValidationError(f"{source}: parameter '{pid}' dependencies must be a list of strings.")
+
+        raw_order = spec.get("order", order_idx)
+        if isinstance(raw_order, bool) or not isinstance(raw_order, (int, float)) or not math.isfinite(float(raw_order)) or not float(raw_order).is_integer() or int(raw_order) < 0:
+            raise SchemaValidationError(f"{source}: parameter '{pid}' order must be a non-negative integer.")
+        parsed_order = int(raw_order)
+
+        raw_binding_status = spec.get("bindingStatus", DEFAULT_BINDING_STATUS)
+        if not isinstance(raw_binding_status, str) or raw_binding_status not in VALID_BINDING_STATUSES:
+            raise SchemaValidationError(
+                f"{source}: parameter '{pid}' has invalid bindingStatus {raw_binding_status!r}. "
+                f"Allowed: {sorted(VALID_BINDING_STATUSES)}."
+            )
 
         params[pid] = ParameterDefinition(
             id=pid,
@@ -414,7 +470,7 @@ def parse_parameter_definitions(raw: Any, source: str) -> Tuple[List[CategoryDef
             max_value=max_val,
             step=step_val,
             unit=spec.get("unit"),
-            order=int(spec.get("order", order_idx)),
+            order=parsed_order,
             advanced=bool(spec.get("advanced", False)),
             left_label=spec.get("leftLabel"),
             right_label=spec.get("rightLabel"),
@@ -423,6 +479,7 @@ def parse_parameter_definitions(raw: Any, source: str) -> Tuple[List[CategoryDef
             visible_when=spec.get("visibleWhen") if isinstance(spec.get("visibleWhen"), dict) else None,
             dependencies=tuple(deps_raw),
             randomize=spec.get("randomize") if isinstance(spec.get("randomize"), dict) else None,
+            binding_status=raw_binding_status,
         )
 
     # Validate parameter dependency references

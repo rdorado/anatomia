@@ -16,6 +16,7 @@ import SculptWorkspace from './workspaces/sculpt/SculptWorkspace';
 import DeveloperWorkspace from './workspaces/developer/DeveloperWorkspace';
 import {
   createInitialDeveloperState,
+  setDeveloperDirty,
   setDeveloperVisualizationMode,
   toggleDeveloperShowVertices,
   type DeveloperWorkspaceState,
@@ -73,17 +74,26 @@ import {
   SculptMode,
 } from './types/faceParams';
 import {
+  CreateDraftParameterRequest,
+  CreateDraftParameterResponse,
   CreateDraftResponse,
   ModelDetail,
   ModelParameterValue,
+  ModelSummary,
   ParameterSchema,
+  UpdateDraftMetadataRequest,
+  UpdateDraftParameterRequest,
+  UpdateDraftParameterResponse,
   createCustomPreset,
+  createDraftParameter,
   createModelDraft,
   fetchCustomPresets,
   fetchModelCatalog,
   fetchModelDetail,
   randomizeOnBackend,
   removeCustomPreset,
+  updateDraftMetadata,
+  updateDraftParameter,
 } from './api/backendClient';
 
 const CAMERA_NAV_ITEMS: { id: CameraViewId; label: string; key: string }[] = [
@@ -506,6 +516,149 @@ export default function App() {
       return created;
     },
     [developerModelId, refreshModelCatalog]
+  );
+
+  const handleDeveloperDirtyChange = useCallback((isDirty: boolean) => {
+    setDeveloperState((prev) => setDeveloperDirty(prev, isDirty));
+  }, []);
+
+  // Save editable metadata for a user-defined draft, refresh catalog and detail metadata
+  // in place without triggering 3D regeneration, moving the camera, or touching Sculpt Mode.
+  const handleSaveDraftMetadata = useCallback(
+    async (
+      modelId: string,
+      payload: UpdateDraftMetadataRequest
+    ): Promise<ModelSummary> => {
+      const updated = await updateDraftMetadata(modelId, payload);
+      setDeveloperDetailsById((prev) => {
+        const existing = prev[modelId];
+        if (!existing) return prev;
+        return {
+          ...prev,
+          [modelId]: {
+            ...existing,
+            name: updated.name ?? updated.label,
+            label: updated.label,
+            description: updated.description,
+            tags: updated.tags ?? [],
+            updatedAt: updated.updatedAt ?? existing.updatedAt,
+            revision: updated.revision ?? existing.revision,
+            manifestRevision: updated.manifestRevision ?? existing.manifestRevision,
+            modelRevision: updated.modelRevision ?? existing.modelRevision,
+          },
+        };
+      });
+      setCatalogState((prev) => ({
+        ...prev,
+        models: prev.models.map((item) =>
+          item.modelId === modelId
+            ? {
+                ...item,
+                name: updated.name ?? updated.label,
+                label: updated.label,
+                description: updated.description,
+                tags: updated.tags ?? [],
+                updatedAt: updated.updatedAt ?? item.updatedAt,
+                revision: updated.revision ?? item.revision,
+                manifestRevision: updated.manifestRevision ?? item.manifestRevision,
+                modelRevision: updated.modelRevision ?? item.modelRevision,
+              }
+            : item
+        ),
+      }));
+      await refreshModelCatalog();
+      setDeveloperState((prev) =>
+        prev.selectedModelId === modelId ? setDeveloperDirty(prev, false) : prev
+      );
+      return updated;
+    },
+    [refreshModelCatalog]
+  );
+
+  // Reload the latest draft metadata/schema and revision token from the backend after a conflict
+  // without altering Sculpt Mode or unnecessarily rebuilding 3D preview geometry.
+  const handleReloadDraftMetadata = useCallback(
+    async (modelId: string): Promise<ModelDetail | null> => {
+      const [freshDetail] = await Promise.all([
+        fetchModelDetail(modelId),
+        refreshModelCatalog(),
+      ]);
+      setDeveloperDetailsById((prev) => ({
+        ...prev,
+        [modelId]: freshDetail,
+      }));
+      return freshDetail;
+    },
+    [refreshModelCatalog]
+  );
+
+  // Save an edited parameter definition for a user-defined draft transactionally.
+  // Refreshes the Developer Mode schema and catalog revision tokens in place while
+  // preserving Developer selection, component visibility, camera, visualization mode,
+  // and keeping Sculpt Mode completely isolated.
+  const handleSaveDraftParameter = useCallback(
+    async (
+      modelId: string,
+      parameterId: string,
+      payload: UpdateDraftParameterRequest
+    ): Promise<UpdateDraftParameterResponse> => {
+      const updated = await updateDraftParameter(modelId, parameterId, payload);
+      setDeveloperDetailsById((prev) => ({
+        ...prev,
+        [modelId]: updated.model,
+      }));
+      setCatalogState((prev) => ({
+        ...prev,
+        models: prev.models.map((item) =>
+          item.modelId === modelId
+            ? {
+                ...item,
+                updatedAt: updated.updatedAt ?? item.updatedAt,
+                revision: updated.revision ?? item.revision,
+                manifestRevision: updated.manifestRevision ?? item.manifestRevision,
+                modelRevision: updated.modelRevision ?? item.modelRevision,
+              }
+            : item
+        ),
+      }));
+      await refreshModelCatalog();
+      return updated;
+    },
+    [refreshModelCatalog]
+  );
+
+  // Create a new unbound parameter definition for a user-defined draft transactionally.
+  // Refreshes the Developer Mode schema and catalog revision tokens in place while
+  // preserving Developer selection, component visibility, camera, visualization mode,
+  // avoiding unnecessary 3D preview regeneration, and keeping Sculpt Mode isolated.
+  const handleCreateDraftParameter = useCallback(
+    async (
+      modelId: string,
+      payload: CreateDraftParameterRequest
+    ): Promise<CreateDraftParameterResponse> => {
+      const created = await createDraftParameter(modelId, payload);
+      setDeveloperDetailsById((prev) => ({
+        ...prev,
+        [modelId]: created.model,
+      }));
+      setCatalogState((prev) => ({
+        ...prev,
+        models: prev.models.map((item) =>
+          item.modelId === modelId
+            ? {
+                ...item,
+                updatedAt: created.updatedAt ?? item.updatedAt,
+                revision: created.revision ?? item.revision,
+                manifestRevision: created.manifestRevision ?? item.manifestRevision,
+                modelRevision: created.modelRevision ?? item.modelRevision,
+              }
+            : item
+        ),
+      }));
+      await refreshModelCatalog();
+      return created;
+    },
+    [refreshModelCatalog]
   );
 
   const handleChangeParam = useCallback(
@@ -1114,6 +1267,11 @@ export default function App() {
             selectedModelError={developerDetailError}
             onSelectModel={handleSelectDeveloperModel}
             onCreateDraft={handleCreateDraft}
+            onSaveDraftMetadata={handleSaveDraftMetadata}
+            onSaveDraftParameter={handleSaveDraftParameter}
+            onCreateDraftParameter={handleCreateDraftParameter}
+            onReloadDraftMetadata={handleReloadDraftMetadata}
+            onMetadataDirtyChange={handleDeveloperDirtyChange}
             onToggleComponentVisibility={handleToggleDeveloperComponentVisibility}
             onShowAllComponents={handleShowAllDeveloperComponents}
             onHideAllComponents={handleHideAllDeveloperComponents}

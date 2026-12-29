@@ -114,6 +114,8 @@ class ModelPreset:
         face: Dict[str, float] = {}
         body: Dict[str, float] = {}
         for pid, pdef in parameters.items():
+            if pdef.type not in ("float", "integer"):
+                continue
             if pdef.group == "face":
                 face[pid] = float(expanded[pid])
             elif pdef.group == "body":
@@ -167,6 +169,10 @@ class ModelDefinition:
     source_model_version: Optional[str] = None
     source_origin: Optional[str] = None
     source_draft_id: Optional[str] = None
+    tags: Tuple[str, ...] = ()
+    revision: Optional[str] = None
+    manifest_revision: Optional[str] = None
+    model_revision: Optional[str] = None
 
     def default_values(self) -> Dict[str, Any]:
         return {pid: pdef.default for pid, pdef in self.parameters.items()}
@@ -198,6 +204,7 @@ class ModelDefinition:
             "name": self.label,
             "label": self.label,
             "description": self.description,
+            "tags": list(self.tags),
             "status": self.status,
             "origin": self.origin,
             "plugin": self.plugin,
@@ -214,6 +221,12 @@ class ModelDefinition:
             summary["createdAt"] = self.created_at
         if self.updated_at is not None:
             summary["updatedAt"] = self.updated_at
+        effective_manifest_revision = self.manifest_revision or self.revision
+        if effective_manifest_revision is not None:
+            summary["revision"] = effective_manifest_revision
+            summary["manifestRevision"] = effective_manifest_revision
+        if self.model_revision is not None:
+            summary["modelRevision"] = self.model_revision
         if self.source_model_id is not None:
             summary["sourceModelId"] = self.source_model_id
             derived_from: Dict[str, Any] = {"modelId": self.source_model_id}

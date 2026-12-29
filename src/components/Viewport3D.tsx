@@ -56,6 +56,7 @@ import {
   shouldPreserveDeveloperCamera,
   validateVisibleComponentsPresent,
 } from '../workspaces/developer/developerPreview';
+import { doesParameterSchemaChangeAffectPreview } from '../workspaces/developer/draftParameters';
 import {
   DEFAULT_DEVELOPER_VISUALIZATION_MODE,
   buildTopologyEdgeGeometry,
@@ -1086,6 +1087,7 @@ export default function Viewport3D({
     let activeDevModelIdInScene: string | null = latestPropsRef.current.previewModelId ?? null;
     let lastDevRequestKey: string | null = null;
     let lastDevVisibleKey: string | null = null;
+    let lastDevDetail: ModelDetail | null = null;
     let pendingDevRequestKey: string | null = null;
     let currentDevDecoded: DecodedModelMesh | null = null;
     let lastDevFramedBounds: ModelBoundsSummary | null = null;
@@ -1329,6 +1331,7 @@ export default function Viewport3D({
         currentDevDecoded = null;
         lastDevRequestKey = null;
         lastDevVisibleKey = null;
+        lastDevDetail = null;
         pendingDevRequestKey = null;
         setDeveloperPreviewError(null);
         requestRender();
@@ -1414,6 +1417,7 @@ export default function Viewport3D({
 
       const requestKey = buildDeveloperPreviewCacheKey(request);
       if (requestKey === lastDevRequestKey && currentDevDecoded) {
+        lastDevDetail = matchingDetail;
         const presence = validateVisibleComponentsPresent(
           currentDevDecoded,
           visibleIds,
@@ -1432,8 +1436,39 @@ export default function Viewport3D({
         }
         return;
       }
+
+      // Skip Developer 3D mesh regeneration when an edited draft parameter definition
+      // did not change any output-affecting default value for the generated components.
+      if (
+        !devModelSwitched &&
+        currentDevDecoded &&
+        visibleKey === lastDevVisibleKey &&
+        lastDevDetail &&
+        lastDevDetail.modelId === targetModelId &&
+        !doesParameterSchemaChangeAffectPreview(
+          lastDevDetail,
+          matchingDetail,
+          request.components ?? []
+        )
+      ) {
+        lastDevDetail = matchingDetail;
+        lastDevRequestKey = requestKey;
+        return;
+      }
+
       if (requestKey === pendingDevRequestKey) {
         return;
+      }
+
+      // Preserve the Developer camera pose when regenerating the same model with the
+      // same visible components after an output-affecting parameter default edit.
+      if (
+        !devModelSwitched &&
+        currentDevDecoded &&
+        visibleKey === lastDevVisibleKey &&
+        lastDevFramedBounds?.valid
+      ) {
+        pendingPreserveCameraModelId = targetModelId;
       }
 
       const executeDevPreview = async () => {
@@ -1479,6 +1514,7 @@ export default function Viewport3D({
 
           lastDevRequestKey = requestKey;
           lastDevVisibleKey = latestVisibleIds.join('|');
+          lastDevDetail = latestMatchingDetail ?? matchingDetail;
           setDeveloperPreviewError(null);
 
           const nextBounds = computeVisibleDeveloperBounds(decoded, latestVisibleIds);

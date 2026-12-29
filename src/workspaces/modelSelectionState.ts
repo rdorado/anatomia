@@ -442,6 +442,7 @@ export function selectDeveloperModel(
     if (
       state.selectedModelId === null &&
       state.selectionError === null &&
+      !state.isDirty &&
       state.visibleComponentIds.length === 0 &&
       state.activeComponentId === null &&
       state.componentError === null
@@ -452,6 +453,7 @@ export function selectDeveloperModel(
       ...state,
       selectedModelId: null,
       selectionError: null,
+      isDirty: false,
       visibleComponentIds: [],
       activeComponentId: null,
       componentError: null,
@@ -491,6 +493,7 @@ export function selectDeveloperModel(
     ...state,
     selectedModelId: modelId,
     selectionError: null,
+    isDirty: false,
     visibleComponentIds: savedComponents ? [...savedComponents.visibleComponentIds] : [],
     activeComponentId: savedComponents ? savedComponents.activeComponentId : null,
     componentError: savedComponents ? savedComponents.componentError : null,

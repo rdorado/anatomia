@@ -148,6 +148,11 @@ export default function ModelInspector({
     null;
   const sourceDraftId =
     derivedFrom?.draftId ?? detail?.sourceDraftId ?? summary?.sourceDraftId ?? null;
+  const tags: string[] = Array.isArray(detail?.tags)
+    ? detail.tags
+    : Array.isArray(summary?.tags)
+      ? summary.tags
+      : [];
 
   const components: ComponentDescriptorSchema[] =
     detail?.components && detail.components.length > 0
@@ -270,6 +275,12 @@ export default function ModelInspector({
                   {sourceModelVersion ? `${sourceModelId} · v${sourceModelVersion}` : sourceModelId}
                   {sourceDraftId ? ` (${sourceDraftId})` : ''}
                 </dd>
+              </div>
+            )}
+            {tags.length > 0 && (
+              <div className="flex items-baseline justify-between gap-3">
+                <dt className="text-[#8c93a0] shrink-0">Tags</dt>
+                <dd className="text-[#cfd4de] text-right">{tags.join(' · ')}</dd>
               </div>
             )}
           </dl>

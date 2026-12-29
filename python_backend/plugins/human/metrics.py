@@ -27,6 +27,23 @@ def clear_graph_cache() -> None:
         _GRAPH_CACHE.clear()
 
 
+def invalidate_model_graphs(model_id: str) -> int:
+    """Evict cached compiled metric graphs belonging only to `model_id`."""
+    prefix = f"{model_id}:"
+    with _GRAPH_LOCK:
+        keys = [k for k in _GRAPH_CACHE.keys() if k[0].startswith(prefix)]
+        for k in keys:
+            del _GRAPH_CACHE[k]
+        return len(keys)
+
+
+def graph_cache_size_for_model(model_id: str) -> int:
+    """Return the number of compiled metric graphs currently cached for `model_id`."""
+    prefix = f"{model_id}:"
+    with _GRAPH_LOCK:
+        return sum(1 for k in _GRAPH_CACHE.keys() if k[0].startswith(prefix))
+
+
 def _get_compiled_graph(
     expressions: Dict[str, Any],
     allowed_inputs: Set[str],
@@ -53,7 +70,7 @@ def compute_head_metrics(model: ModelDefinition, params: Dict[str, Any]) -> Dict
     numeric_inputs = {
         pid: float(params[pid])
         for pid, pdef in model.parameters.items()
-        if pdef.type in ("float", "integer")
+        if pdef.type in ("float", "integer") and pdef.binding_status != "unbound"
     }
     exprs = model.anatomy.get("derivedHeadMetrics", {})
     graph = _get_compiled_graph(exprs, set(numeric_inputs.keys()), f"{model.model_id}:head")
@@ -134,7 +151,7 @@ def compute_body_metrics(model: ModelDefinition, params: Dict[str, Any]) -> Dict
     numeric_inputs = {
         pid: float(params[pid])
         for pid, pdef in model.parameters.items()
-        if pdef.type in ("float", "integer")
+        if pdef.type in ("float", "integer") and pdef.binding_status != "unbound"
     }
     exprs = model.anatomy.get("derivedBodyMetrics", {})
     graph = _get_compiled_graph(exprs, set(numeric_inputs.keys()), f"{model.model_id}:body")

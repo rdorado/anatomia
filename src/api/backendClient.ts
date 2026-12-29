@@ -46,6 +46,8 @@ export interface ParameterSchema {
   vectorSize?: number;
   visibleWhen?: Record<string, unknown>;
   uiHint?: string;
+  advanced?: boolean;
+  bindingStatus?: 'bound' | 'unbound';
 }
 
 export interface AttachmentDeclSchema {
@@ -143,12 +145,16 @@ export interface ModelSummary {
   name?: string;
   label: string;
   description: string;
+  tags?: string[];
   status?: ModelStatus;
   available?: boolean;
   origin?: 'packaged' | 'user-defined' | string;
   draftId?: string | null;
   createdAt?: string | null;
   updatedAt?: string | null;
+  revision?: string | null;
+  manifestRevision?: string | null;
+  modelRevision?: string | null;
   derivedFrom?: DerivedFromProvenance | null;
   sourceModelId?: string | null;
   sourceModelVersion?: string | null;
@@ -189,15 +195,165 @@ export interface CreateDraftResponse {
   schemaVersion?: string;
   name?: string;
   label?: string;
+  description?: string;
+  tags?: string[];
   status: 'draft';
   origin: 'user-defined';
   createdAt?: string;
   updatedAt?: string;
+  revision?: string | null;
+  manifestRevision?: string | null;
+  modelRevision?: string | null;
   derivedFrom?: DerivedFromProvenance;
   sourceModelId?: string;
   sourceModelVersion?: string;
   sourceOrigin?: 'packaged' | 'user-defined' | string;
   sourceDraftId?: string;
+}
+
+export interface UpdateDraftMetadataRequest {
+  name: string;
+  description: string;
+  tags: string[];
+  expectedRevision: string;
+}
+
+export interface DraftMetadataApiErrorOptions {
+  fieldErrors?: Record<string, string>;
+  code?: string;
+  currentRevision?: string;
+  currentManifestRevision?: string;
+  currentModelRevision?: string;
+  currentMetadata?: ModelSummary;
+}
+
+export class DraftMetadataApiError extends Error {
+  status: number;
+  fieldErrors?: Record<string, string>;
+  code?: string;
+  currentRevision?: string;
+  currentManifestRevision?: string;
+  currentModelRevision?: string;
+  currentMetadata?: ModelSummary;
+
+  constructor(
+    message: string,
+    status: number,
+    fieldErrorsOrOptions?: Record<string, string> | DraftMetadataApiErrorOptions
+  ) {
+    super(message);
+    this.name = 'DraftMetadataApiError';
+    this.status = status;
+    if (
+      fieldErrorsOrOptions &&
+      ('fieldErrors' in fieldErrorsOrOptions ||
+        'code' in fieldErrorsOrOptions ||
+        'currentRevision' in fieldErrorsOrOptions ||
+        'currentManifestRevision' in fieldErrorsOrOptions ||
+        'currentModelRevision' in fieldErrorsOrOptions ||
+        'currentMetadata' in fieldErrorsOrOptions)
+    ) {
+      const opts = fieldErrorsOrOptions as DraftMetadataApiErrorOptions;
+      this.fieldErrors = opts.fieldErrors;
+      this.code = opts.code;
+      this.currentRevision = opts.currentRevision;
+      this.currentManifestRevision = opts.currentManifestRevision;
+      this.currentModelRevision = opts.currentModelRevision;
+      this.currentMetadata = opts.currentMetadata;
+    } else {
+      this.fieldErrors = fieldErrorsOrOptions as Record<string, string> | undefined;
+    }
+  }
+}
+
+export interface UpdateDraftParameterChanges {
+  label?: string;
+  description?: string;
+  category?: string;
+  order?: number;
+  min?: number | null;
+  max?: number | null;
+  step?: number | null;
+  default?: ModelParameterValue;
+}
+
+export interface UpdateDraftParameterRequest {
+  expectedModelRevision: string;
+  changes: UpdateDraftParameterChanges;
+}
+
+export interface UpdateDraftParameterResponse {
+  draftId?: string | null;
+  modelId: string;
+  modelVersion: string;
+  revision?: string | null;
+  manifestRevision?: string | null;
+  modelRevision: string;
+  updatedAt?: string | null;
+  parameter: ParameterSchema;
+  model: ModelDetail;
+}
+
+export interface CreateDraftParameterDefinition {
+  id: string;
+  type: ParameterSchema['type'];
+  label: string;
+  description?: string;
+  category: string;
+  scope?: ParameterSchema['scope'];
+  group?: string;
+  component?: string;
+  affectsComponents?: string[];
+  order?: number;
+  unit?: string;
+  advanced?: boolean;
+  leftLabel?: string;
+  rightLabel?: string;
+  default: ModelParameterValue;
+  min?: number;
+  max?: number;
+  step?: number;
+  options?: ParameterOption[];
+  vectorSize?: number;
+}
+
+export interface CreateDraftParameterRequest {
+  expectedModelRevision: string;
+  parameter: CreateDraftParameterDefinition;
+}
+
+export interface CreateDraftParameterResponse {
+  draftId?: string | null;
+  modelId: string;
+  modelVersion: string;
+  revision?: string | null;
+  manifestRevision?: string | null;
+  modelRevision: string;
+  updatedAt?: string | null;
+  bindingStatus: 'unbound';
+  parameter: ParameterSchema;
+  model: ModelDetail;
+}
+
+export interface DraftParameterApiErrorOptions extends DraftMetadataApiErrorOptions {
+  currentParameter?: ParameterSchema;
+  parameterId?: string;
+}
+
+export class DraftParameterApiError extends DraftMetadataApiError {
+  currentParameter?: ParameterSchema;
+  parameterId?: string;
+
+  constructor(
+    message: string,
+    status: number,
+    options?: DraftParameterApiErrorOptions
+  ) {
+    super(message, status, options);
+    this.name = 'DraftParameterApiError';
+    this.currentParameter = options?.currentParameter;
+    this.parameterId = options?.parameterId;
+  }
 }
 
 let cachedBaseUrl: string | null = null;
@@ -323,6 +479,211 @@ export async function createModelDraft(
       body: JSON.stringify({ name }),
     }
   );
+}
+
+export async function updateDraftMetadata(
+  modelId: string,
+  payload: UpdateDraftMetadataRequest
+): Promise<ModelSummary> {
+  const baseUrl = await getBackendBaseUrl();
+  const res = await fetch(
+    `${baseUrl}/api/models/${encodeURIComponent(modelId)}/metadata`,
+    {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+    }
+  );
+
+  if (!res.ok) {
+    let message = `Failed to save draft metadata (${res.status})`;
+    let fieldErrors: Record<string, string> | undefined;
+    let code: string | undefined;
+    let currentRevision: string | undefined;
+    let currentManifestRevision: string | undefined;
+    let currentModelRevision: string | undefined;
+    let currentMetadata: ModelSummary | undefined;
+    try {
+      const data = await res.json();
+      if (data && typeof data.error === 'string') {
+        message = data.error;
+      }
+      if (data && data.fieldErrors && typeof data.fieldErrors === 'object') {
+        fieldErrors = data.fieldErrors as Record<string, string>;
+      }
+      if (data && typeof data.code === 'string') {
+        code = data.code;
+      }
+      if (data && typeof data.currentRevision === 'string') {
+        currentRevision = data.currentRevision;
+      }
+      if (data && typeof data.currentManifestRevision === 'string') {
+        currentManifestRevision = data.currentManifestRevision;
+      }
+      if (data && typeof data.currentModelRevision === 'string') {
+        currentModelRevision = data.currentModelRevision;
+      }
+      if (data && data.currentMetadata && typeof data.currentMetadata === 'object') {
+        currentMetadata = data.currentMetadata as ModelSummary;
+      }
+    } catch {
+      // ignore non-json error body
+    }
+    throw new DraftMetadataApiError(message, res.status, {
+      fieldErrors,
+      code,
+      currentRevision,
+      currentManifestRevision,
+      currentModelRevision,
+      currentMetadata,
+    });
+  }
+
+  return (await res.json()) as ModelSummary;
+}
+
+export async function updateDraftParameter(
+  modelId: string,
+  parameterId: string,
+  payload: UpdateDraftParameterRequest
+): Promise<UpdateDraftParameterResponse> {
+  const baseUrl = await getBackendBaseUrl();
+  const res = await fetch(
+    `${baseUrl}/api/models/${encodeURIComponent(modelId)}/parameters/${encodeURIComponent(parameterId)}`,
+    {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+    }
+  );
+
+  if (!res.ok) {
+    let message = `Failed to save parameter definition (${res.status})`;
+    let fieldErrors: Record<string, string> | undefined;
+    let code: string | undefined;
+    let currentRevision: string | undefined;
+    let currentManifestRevision: string | undefined;
+    let currentModelRevision: string | undefined;
+    let currentMetadata: ModelSummary | undefined;
+    let currentParameter: ParameterSchema | undefined;
+    try {
+      const data = await res.json();
+      if (data && typeof data.error === 'string') {
+        message = data.error;
+      }
+      if (data && data.fieldErrors && typeof data.fieldErrors === 'object') {
+        fieldErrors = data.fieldErrors as Record<string, string>;
+      }
+      if (data && typeof data.code === 'string') {
+        code = data.code;
+      }
+      if (data && typeof data.currentRevision === 'string') {
+        currentRevision = data.currentRevision;
+      }
+      if (data && typeof data.currentManifestRevision === 'string') {
+        currentManifestRevision = data.currentManifestRevision;
+      }
+      if (data && typeof data.currentModelRevision === 'string') {
+        currentModelRevision = data.currentModelRevision;
+      }
+      if (data && data.currentMetadata && typeof data.currentMetadata === 'object') {
+        currentMetadata = data.currentMetadata as ModelSummary;
+      }
+      if (data && data.currentParameter && typeof data.currentParameter === 'object') {
+        currentParameter = data.currentParameter as ParameterSchema;
+      }
+    } catch {
+      // ignore non-json error body
+    }
+    throw new DraftParameterApiError(message, res.status, {
+      fieldErrors,
+      code,
+      currentRevision,
+      currentManifestRevision,
+      currentModelRevision,
+      currentMetadata,
+      currentParameter,
+    });
+  }
+
+  return (await res.json()) as UpdateDraftParameterResponse;
+}
+
+export async function createDraftParameter(
+  modelId: string,
+  payload: CreateDraftParameterRequest
+): Promise<CreateDraftParameterResponse> {
+  const baseUrl = await getBackendBaseUrl();
+  const res = await fetch(
+    `${baseUrl}/api/models/${encodeURIComponent(modelId)}/parameters`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+    }
+  );
+
+  if (!res.ok) {
+    let message = `Failed to create parameter definition (${res.status})`;
+    let fieldErrors: Record<string, string> | undefined;
+    let code: string | undefined;
+    let parameterId: string | undefined;
+    let currentRevision: string | undefined;
+    let currentManifestRevision: string | undefined;
+    let currentModelRevision: string | undefined;
+    let currentMetadata: ModelSummary | undefined;
+    let currentParameter: ParameterSchema | undefined;
+    try {
+      const data = await res.json();
+      if (data && typeof data.error === 'string') {
+        message = data.error;
+      }
+      if (data && data.fieldErrors && typeof data.fieldErrors === 'object') {
+        fieldErrors = data.fieldErrors as Record<string, string>;
+      }
+      if (data && typeof data.code === 'string') {
+        code = data.code;
+      }
+      if (data && typeof data.parameterId === 'string') {
+        parameterId = data.parameterId;
+      }
+      if (data && typeof data.currentRevision === 'string') {
+        currentRevision = data.currentRevision;
+      }
+      if (data && typeof data.currentManifestRevision === 'string') {
+        currentManifestRevision = data.currentManifestRevision;
+      }
+      if (data && typeof data.currentModelRevision === 'string') {
+        currentModelRevision = data.currentModelRevision;
+      }
+      if (data && data.currentMetadata && typeof data.currentMetadata === 'object') {
+        currentMetadata = data.currentMetadata as ModelSummary;
+      }
+      if (data && data.currentParameter && typeof data.currentParameter === 'object') {
+        currentParameter = data.currentParameter as ParameterSchema;
+      }
+    } catch {
+      // ignore non-json error body
+    }
+    throw new DraftParameterApiError(message, res.status, {
+      fieldErrors,
+      code,
+      parameterId,
+      currentRevision,
+      currentManifestRevision,
+      currentModelRevision,
+      currentMetadata,
+      currentParameter,
+    });
+  }
+
+  return (await res.json()) as CreateDraftParameterResponse;
 }
 
 export interface RawMeshPayload {

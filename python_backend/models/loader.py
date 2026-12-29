@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 from ..core.expressions import CompiledMetricGraph, ExpressionError
-from ..core.serialization.yaml_loader import load_yaml_file
+from ..core.serialization.yaml_loader import YAMLLoadError, load_yaml_file, load_yaml_string
 from ..schemas.model_schema import (
     DEFAULT_MODEL_STATUS,
     ORIGIN_PACKAGED,
@@ -28,8 +28,11 @@ from .draft_storage import (
     DraftStorage,
     DraftStorageError,
     assert_path_within_root,
+    compute_manifest_revision,
+    compute_model_revision,
     is_staging_name,
     validate_iso_timestamp,
+    validate_metadata_tags,
     validate_model_version,
     validate_safe_identifier,
 )
@@ -167,7 +170,18 @@ def load_model_definition(
     if not manifest_path.is_file():
         raise SchemaValidationError(f"Model directory '{model_dir}' is missing manifest.yaml.")
 
-    manifest = load_yaml_file(manifest_path)
+    try:
+        manifest_bytes = manifest_path.read_bytes()
+    except OSError as exc:
+        raise SchemaValidationError(f"{manifest_path}: failed to read manifest.yaml: {exc}") from exc
+
+    manifest_revision = compute_manifest_revision(manifest_bytes)
+    try:
+        manifest_text = manifest_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise YAMLLoadError(f"{manifest_path}: manifest.yaml must be valid UTF-8.") from exc
+
+    manifest = load_yaml_string(manifest_text, source=str(manifest_path))
     if not isinstance(manifest, dict):
         raise SchemaValidationError(f"{manifest_path}: manifest must be a mapping.")
 
@@ -313,6 +327,21 @@ def load_model_definition(
         raise SchemaValidationError(f"{manifest_path}: user draft requires a non-empty 'label' (display name).")
     label = raw_label.strip() if isinstance(raw_label, str) and raw_label.strip() else model_id
 
+    raw_description = manifest.get("description", "")
+    if raw_description is None:
+        description = ""
+    elif isinstance(raw_description, str):
+        description = raw_description
+    else:
+        raise SchemaValidationError(f"{manifest_path}: 'description' must be a string.")
+
+    tags: Tuple[str, ...] = ()
+    if "tags" in manifest and manifest.get("tags") is not None:
+        try:
+            tags = validate_metadata_tags(manifest.get("tags"))
+        except DraftStorageError as exc:
+            raise SchemaValidationError(f"{manifest_path}: {exc}") from exc
+
     cs_raw = manifest.get("coordinateSystem", {})
     if not isinstance(cs_raw, dict):
         raise SchemaValidationError(f"{manifest_path}: 'coordinateSystem' must be a mapping.")
@@ -448,6 +477,11 @@ def load_model_definition(
     if not isinstance(modes, list):
         raise SchemaValidationError(f"{manifest_path}: 'modes' must be a list.")
 
+    try:
+        model_revision = compute_model_revision(model_dir, reject_symlinks=reject_symlinks)
+    except DraftStorageError as exc:
+        raise SchemaValidationError(f"{model_dir}: {exc}") from exc
+
     return ModelDefinition(
         schema_version=manifest["schema_version"].strip(),
         model_id=model_id,
@@ -455,7 +489,7 @@ def load_model_definition(
         family=str(manifest.get("family", model_id)),
         variation=manifest.get("variation") if isinstance(manifest.get("variation"), str) else None,
         label=label,
-        description=str(manifest.get("description", "")),
+        description=description,
         plugin=manifest["plugin"].strip(),
         coordinate_system=coord_sys,
         capabilities=dict(manifest.get("capabilities", {})) if isinstance(manifest.get("capabilities"), dict) else {},
@@ -479,6 +513,10 @@ def load_model_definition(
         source_model_version=source_model_version,
         source_origin=source_origin,
         source_draft_id=source_draft_id,
+        tags=tags,
+        revision=manifest_revision,
+        manifest_revision=manifest_revision,
+        model_revision=model_revision,
     )
 
 
@@ -570,24 +608,41 @@ class ModelLoader:
             else self._root
         )
         expected_draft_id = entry.identifier if is_draft else None
-        cache_key = (entry.origin, str(entry.model_dir.resolve(strict=False)))
+        active_dir = entry.model_dir
 
-        sig = _dir_signature(entry.model_dir, reject_symlinks=is_draft)
-        if not force_reload:
+        for attempt in range(3 if (is_draft and self._draft_storage is not None) else 1):
+            cache_key = (entry.origin, str(active_dir.resolve(strict=False)))
+            sig = _dir_signature(active_dir, reject_symlinks=is_draft)
+            if not force_reload:
+                with self._lock:
+                    cached = self._cache.get(cache_key)
+                    if cached is not None and cached[0] == sig:
+                        return cached[1]
+
+            try:
+                loaded = load_model_definition(
+                    active_dir,
+                    origin=entry.origin,
+                    expected_draft_id=expected_draft_id,
+                    root_boundary=root_boundary,
+                )
+            except (FileNotFoundError, OSError, SchemaValidationError, DraftStorageError):
+                if is_draft and self._draft_storage is not None and attempt < 2:
+                    try:
+                        draft_root = self._draft_storage.resolve_draft_dir(entry.identifier)
+                        latest_dir = self._draft_storage.resolve_draft_content_dir(draft_root)
+                        if latest_dir != active_dir:
+                            active_dir = latest_dir
+                            continue
+                    except (OSError, DraftStorageError):
+                        pass
+                raise
+
             with self._lock:
-                cached = self._cache.get(cache_key)
-                if cached is not None and cached[0] == sig:
-                    return cached[1]
+                self._cache[cache_key] = (sig, loaded)
+            return loaded
 
-        loaded = load_model_definition(
-            entry.model_dir,
-            origin=entry.origin,
-            expected_draft_id=expected_draft_id,
-            root_boundary=root_boundary,
-        )
-        with self._lock:
-            self._cache[cache_key] = (sig, loaded)
-        return loaded
+        raise SchemaValidationError(f"Unable to load model entry '{entry.identifier}'.")
 
     def load(self, model_id: str, force_reload: bool = False) -> ModelDefinition:
         """Load a model by identifier. Packaged models always take precedence over user drafts."""
@@ -610,34 +665,104 @@ class ModelLoader:
 
         # 2. Check user-defined drafts by directory (draft_id) first, then by declared model_id.
         if self._draft_storage is not None:
-            draft_dir = self._draft_storage.resolve_draft_dir(clean_id)
-            if draft_dir.is_dir():
-                return self.load_entry(
-                    DiscoveredModelEntry(
-                        identifier=clean_id,
-                        model_dir=draft_dir,
-                        origin=ORIGIN_USER_DEFINED,
-                    ),
-                    force_reload=force_reload,
-                )
+            draft_root = self._draft_storage.resolve_draft_dir(clean_id)
+            if draft_root.is_dir():
+                for attempt in range(3):
+                    content_dir = self._draft_storage.resolve_draft_content_dir(draft_root)
+                    try:
+                        return self.load_entry(
+                            DiscoveredModelEntry(
+                                identifier=clean_id,
+                                model_dir=content_dir,
+                                origin=ORIGIN_USER_DEFINED,
+                            ),
+                            force_reload=force_reload,
+                        )
+                    except (FileNotFoundError, OSError, SchemaValidationError, DraftStorageError):
+                        if attempt < 2:
+                            try:
+                                latest_dir = self._draft_storage.resolve_draft_content_dir(draft_root)
+                            except (OSError, DraftStorageError):
+                                latest_dir = content_dir
+                            if latest_dir != content_dir:
+                                continue
+                        raise
 
             draft_entries, _ = self._draft_storage.list_draft_entries()
             for draft_id, candidate_dir in draft_entries:
-                try:
-                    loaded = self.load_entry(
-                        DiscoveredModelEntry(
-                            identifier=draft_id,
-                            model_dir=candidate_dir,
-                            origin=ORIGIN_USER_DEFINED,
-                        ),
-                        force_reload=force_reload,
-                    )
-                except Exception:
-                    continue
-                if loaded.model_id == clean_id:
+                loaded: Optional[ModelDefinition] = None
+                current_dir = candidate_dir
+                for attempt in range(3):
+                    try:
+                        loaded = self.load_entry(
+                            DiscoveredModelEntry(
+                                identifier=draft_id,
+                                model_dir=current_dir,
+                                origin=ORIGIN_USER_DEFINED,
+                            ),
+                            force_reload=force_reload,
+                        )
+                        break
+                    except Exception:
+                        if attempt < 2:
+                            try:
+                                d_root = self._draft_storage.resolve_draft_dir(draft_id)
+                                latest_dir = self._draft_storage.resolve_draft_content_dir(d_root)
+                                if latest_dir != current_dir:
+                                    current_dir = latest_dir
+                                    continue
+                            except Exception:
+                                pass
+                        break
+                if loaded is not None and loaded.model_id == clean_id:
                     return loaded
 
         raise ModelNotFoundError(clean_id, self.list_model_ids())
+
+    def invalidate_model(
+        self,
+        *,
+        draft_id: Optional[str] = None,
+        model_id: Optional[str] = None,
+        source_dir: Optional[Union[str, Path]] = None,
+    ) -> int:
+        """Surgically evict cached entries belonging only to the specified model/draft."""
+        target_draft_root: Optional[Path] = None
+        if draft_id and self._draft_storage is not None:
+            try:
+                target_draft_root = self._draft_storage.resolve_draft_dir(draft_id).resolve(strict=False)
+            except DraftStorageError:
+                target_draft_root = None
+
+        target_source = Path(source_dir).resolve(strict=False) if source_dir is not None else None
+        evicted = 0
+
+        with self._lock:
+            keys_to_remove: List[Tuple[str, str]] = []
+            for key, (_, loaded) in self._cache.items():
+                matched = False
+                if draft_id is not None and loaded.draft_id == draft_id:
+                    matched = True
+                elif model_id is not None and loaded.model_id == model_id:
+                    matched = True
+                else:
+                    cached_path = Path(key[1]).resolve(strict=False)
+                    if target_source is not None and cached_path == target_source:
+                        matched = True
+                    elif target_draft_root is not None:
+                        try:
+                            cached_path.relative_to(target_draft_root)
+                            matched = True
+                        except ValueError:
+                            pass
+                if matched:
+                    keys_to_remove.append(key)
+
+            for key in keys_to_remove:
+                del self._cache[key]
+                evicted += 1
+
+        return evicted
 
     def clear_cache(self) -> None:
         with self._lock:

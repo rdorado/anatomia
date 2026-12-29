@@ -1,6 +1,6 @@
-# Draft Model Storage, Lifecycle & Creation Architecture (ANAT-221 / ANAT-222 / ANAT-222B)
+# Draft Model Storage, Lifecycle, Creation, Metadata, Transactions & Parameter Authoring (ANAT-221 / ANAT-222 / ANAT-222B / ANAT-223 / ANAT-224A / ANAT-224B / ANAT-224C.1 / ANAT-224C.3 / ANAT-224C.4)
 
-This document describes the **implemented** user-writable model draft storage, identity contract, lifecycle boundaries, catalog integration, filesystem security model (ANAT-221), and draft creation from existing models (ANAT-222 / ANAT-222B).
+This document describes the **implemented** user-writable model draft storage, identity contract, lifecycle boundaries, catalog integration, filesystem security model (ANAT-221), draft creation from existing models (ANAT-222 / ANAT-222B), draft metadata editing (ANAT-223), model-wide revision tracking & transactional multi-file updates (ANAT-224A), existing parameter definition editing (ANAT-224B), backend parameter creation with unbound parameter semantics (ANAT-224C.1), Developer Mode parameter creation UI (ANAT-224C.3), and end-to-end parameter creation integration validation (ANAT-224C.4).
 
 > **Architectural Rule:** Packaged models under `data/models/` (such as `data/models/human/`) are strictly read-only. Editing workflows always clone into an independent user draft inside `ANATOMIA_DATA_DIR/models/drafts/` rather than mutating packaged or source definitions.
 
@@ -45,12 +45,13 @@ Every user-defined draft must declare the following validated metadata inside `m
 | `model_version` | `modelVersion` | Required semantic version (`<major>.<minor>.<patch>` with optional pre-release/build suffix) |
 | `schema_version` | `schemaVersion` | Required non-empty schema version string (e.g. `"1.0"`) |
 | `status` | `status` | Must explicitly be `"draft"` |
-| `label` (or `name`) | `name` / `label` | Required non-empty display name |
-| `description` | `description` | Optional human-readable description (defaults to `""`) |
+| `label` (or `name`) | `name` / `label` | Required non-empty display name (`1–80` characters, no control chars or line breaks) |
+| `description` | `description` | Optional human-readable description (`0–500` characters, multiline allowed, no unsupported control chars; defaults to `""`) |
+| `tags` | `tags` | Optional list of unique tag strings (up to `12` tags, `1–32` chars each, `^[A-Za-z0-9][A-Za-z0-9 _.-]{0,31}$`, case-insensitive uniqueness; defaults to `[]`) |
 | `family` | `family` | Optional family grouping (defaults to `model_id`) |
 | `plugin` | `plugin` | Required trusted family plugin identifier |
 | `created_at` | `createdAt` | Required timezone-aware ISO-8601 timestamp (e.g. `"2026-12-28T10:00:00Z"`) |
-| `updated_at` | `updatedAt` | Required timezone-aware ISO-8601 timestamp |
+| `updated_at` | `updatedAt` | Required timezone-aware ISO-8601 timestamp (updated automatically on successful metadata save) |
 | `origin` | `origin` | Optional in YAML; if present must be `"user-defined"` (always emitted as `"user-defined"` in JSON) |
 | `derived_from` | `derivedFrom` | Optional informational provenance mapping (`model_id`, `model_version`, `origin`, optional `draft_id`); zero runtime dependency on the source model |
 | `source_model_id` / `source_*` | `sourceModelId` / `source*` | Backwards-compatible flat provenance fields emitted alongside `derivedFrom` (loader accepts either `derived_from` or flat `source_*`) |
@@ -123,7 +124,90 @@ Invalid, corrupt, or incomplete drafts are **never silently repaired** and never
 
 ---
 
-## 8. Future Extension Points (Phase 2.2+)
+## 8. Editing Draft Metadata & Optimistic Concurrency (ANAT-223)
 
-- **ANAT-223 / ANAT-224 / ANAT-225 (Metadata, Parameter Editing & Saving):** Reuse `DraftStorage.write_text_atomic()`, `dump_yaml()`, and `load_model_definition()` for pre-save validation, timestamp updates (`updated_at`), and safe reopening.
+`DraftService.update_draft_metadata()` (`python_backend/services/draft_service.py`) exposes `PATCH /api/models/{model_id}/metadata` for editing descriptive metadata on user-defined drafts with optimistic concurrency protection:
+
+1. **Read-Only Protection:** Packaged, published, and deprecated models are rejected server-side with HTTP `403 Forbidden`; only drafts under `ANATOMIA_DATA_DIR/models/drafts/` with `origin: "user-defined"` and `status: "draft"` can be modified.
+2. **Strict Immutable Field Enforcement:** Only `name` (`label`), `description`, `tags`, and the concurrency token `expectedRevision` are allow-listed. Any attempt to modify immutable fields (`draft_id`, `model_id`, `model_version`, `schema_version`, `plugin`, `status`, `origin`, `derived_from`, `created_at`, `updated_at`, `components`, `parameters`, `anatomy`, `capabilities`, etc.) or unknown keys is rejected with HTTP `400 Bad Request`. Only `updated_at` advances automatically on a successful save.
+3. **Revision Tokens & Required `expectedRevision`:** `load_model_definition()` computes a deterministic content revision token (`"sha256:<64-hex>"` via `compute_manifest_revision()`) from `manifest.yaml` bytes and exposes it as `revision` across `GET /api/models`, `GET /api/models/{id}`, `POST /api/models/{id}/drafts`, and `PATCH /api/models/{id}/metadata`. Every `PATCH` save requires a valid `expectedRevision` (`400 Bad Request` with `fieldErrors.expectedRevision` if missing or malformed).
+4. **Atomic Verification, Per-Draft Locking & HTTP `409 Conflict`:** `DraftService.update_draft_metadata()` serializes revision verification and writing inside both an in-process thread lock and an exclusive per-draft advisory file lock (`DraftStorage.draft_lock()`, stored at `ANATOMIA_DATA_DIR/models/.locks/<draft_id>.lock` strictly outside `models/drafts/`). Inside the lock it reads live `manifest.yaml` bytes, compares `expectedRevision` in constant time (`hmac.compare_digest`), and rejects stale or concurrent competing writes with HTTP `409 Conflict` (`{ error, code: "revision_conflict", currentRevision, currentMetadata }`) without overwriting the winning save. Same-second identical saves advance `updated_at` by 1 microsecond so every successful write yields a fresh `revision`.
+5. **Consistent Frontend & Backend Validation:** `python_backend/models/draft_storage.py` and `src/workspaces/developer/draftMetadata.ts` share identical rules for display name (`1–80` chars), description (`0–500` chars), and tags (up to `12` unique tags, `1–32` chars each, safe character set), returning structured `fieldErrors` on invalid input.
+6. **Atomic Persistence & Rollback:** Confines `manifest.yaml` strictly inside `drafts_dir/<draft_id>/` (rejecting symlinks), round-trip verifies serialized YAML before writing, persists via `DraftStorage.write_text_atomic()`, re-validates the complete reloaded draft via `load_model_definition()` + `PluginRegistry`, and rolls back `manifest.yaml` atomically while holding the lock if validation fails. Non-manifest files (parameters, anatomy, components, presets) are never modified.
+7. **Developer Mode UI & Conflict Recovery:** `DraftMetadataEditor` (`src/workspaces/developer/DraftMetadataEditor.tsx`) renders editable Display Name, Description, and Tags fields with inline validation errors, Save/Discard controls, `expectedRevision` tracking, unsaved change tracking (`DeveloperWorkspaceState.isDirty`), duplicate-submission prevention, and success/error feedback strictly for user-defined drafts, while packaged/published models show a read-only protection notice and `ModelInspector` remains strictly read-only. On HTTP `409` (`revision_conflict`), the editor preserves the user's unsaved local edits, displays the latest saved server metadata, and offers explicit **Reload latest** and **Overwrite with my edits** (retrying against `currentRevision`) recovery actions without triggering 3D regeneration, moving the Developer camera, or affecting Sculpt Mode.
+
+---
+
+## 9. Model-Wide Revision Tracking & Transactional Multi-File Updates (ANAT-224A)
+
+ANAT-224A extends ANAT-223's single-file manifest protection to the entire model definition without exposing generic arbitrary-file-write HTTP endpoints:
+
+### 9.1 `manifestRevision` vs `modelRevision`
+
+- **`manifestRevision`** (`revision` kept as backwards-compatible alias): `"sha256:<64-hex>"` over the raw bytes of `manifest.yaml` (used by ANAT-223 `PATCH /api/models/{id}/metadata`).
+- **`modelRevision`**: deterministic `"sha256:<64-hex>"` computed by `compute_model_revision()` (`python_backend/models/draft_storage.py`) across all tracked model-definition files sorted by normalized POSIX relative path, using length-prefixed path and raw-byte framing (`path_len + path + byte_len + raw_bytes`) so path/content boundaries are unambiguous across platforms.
+- **Included files (`collect_tracked_model_files()`):** `manifest.yaml`, `parameters.yaml`, `anatomy.yaml`, `profiles.yaml`, `materials.yaml`, all component `.yaml` files and extra manifest-declared definition files (`components`, `files`, `definition_files`, `extra_files`, `data_files`), plus `presets/*.yaml`.
+- **Excluded files:** temporary/staging files (`*.tmp`, `*.bak`, `*.swp`, `.staging-*`), hidden files/directories, lock files (`.locks/`, `*.lock`), cache directories (`__pycache__`), generated geometry, unrelated files, and external user presets (`ANATOMIA_DATA_DIR/presets.json`). Symlinks anywhere inside the tracked tree are rejected immediately without following targets.
+
+### 9.2 Immutable Versioned Snapshots & `CURRENT` Pointer
+
+To achieve cross-platform atomic multi-file commits (POSIX and Windows) without partial-update visibility gaps, `DraftStorage` supports both legacy flat draft layouts (`<draft_id>/manifest.yaml`, used by freshly created drafts for ANAT-221–223 compatibility) and versioned snapshot layouts (`commit_draft_snapshot()`):
+
+```text
+ANATOMIA_DATA_DIR/models/drafts/<draft_id>/
+  CURRENT                       # Atomic JSON pointer: {"schemaVersion": "1.0", "snapshotId": "<snap_id>", "committedAt": "..."}
+  revisions/
+    <snap_id>/                  # Immutable validated snapshot of all tracked YAML files
+      manifest.yaml
+      parameters.yaml
+      ...
+```
+
+- `resolve_draft_content_dir(draft_root)` transparently resolves `revisions/<snapshotId>/` when `CURRENT` is present, or `draft_root` for legacy flat drafts.
+- **Commit protocol:** build a complete candidate snapshot in `revisions/.staging-<snap_id>-<uuid>.tmp` → reject symlinks → validate the full candidate via `load_model_definition()` + `PluginRegistry` → atomically promote into `revisions/<snap_id>/` via `os.replace()` → atomically flip `CURRENT` via `write_text_atomic()` + best-effort directory `fsync()` → best-effort cleanup of superseded snapshots and legacy flat root files. Once a draft becomes versioned, `update_draft_metadata()` also commits via `commit_draft_snapshot()` so snapshots stay strictly immutable.
+- **Rollback & crash recovery:** any validation or I/O failure prior to flipping `CURRENT` deletes only the staging directory, leaving `CURRENT` and the prior snapshot untouched. `DraftStorage.recover_draft(draft_id)` cleans up orphaned `.staging-*` directories and unreferenced `revisions/*` directories under the per-draft lock.
+- **Lock-free reader consistency:** `ModelLoader.load()` and `ModelLoader.load_entry()` perform a bounded 3-attempt optimistic retry when `CURRENT` advances mid-read so concurrent readers never observe torn multi-file state or transient `ModelNotFoundError` during post-commit cleanup.
+
+### 9.3 Transactional Service API (`DraftService.update_draft_files()`)
+
+Implemented in `python_backend/services/draft_transaction.py` and exposed on `DraftService`:
+
+- **Unified lock ordering:** acquires `DraftService._lock` followed by `DraftStorage.draft_lock(draft_id)` (POSIX `fcntl.flock` / Windows `msvcrt.locking` on `ANATOMIA_DATA_DIR/models/.locks/<draft_id>.lock`) across both `update_draft_metadata()` and `update_draft_files()`.
+- **Optimistic concurrency:** verifies `expected_revision` (constant-time `hmac.compare_digest`) against the live on-disk `modelRevision` inside the lock. Stale or competing commits raise `RevisionConflictError` carrying `current_revision`, `current_manifest_revision`, `current_model_revision`, and `current_metadata` (mapped to HTTP `409 Conflict` by `APIRouter`).
+- **Path allow-list & manifest guards:** `validate_draft_relative_path()` permits only `.yaml` model-definition files inside the draft (blocking traversal, absolute paths, backslashes, NUL/control chars, hidden/staging/lock paths, `CURRENT`, `revisions/`, Windows reserved names, and non-`.yaml` files). Immutable manifest identity/lifecycle fields (`draft_id`, `model_id`, `origin`, `status`, `created_at`, `derived_from`) cannot be altered; `updated_at` advances automatically (with a `+1µs` fallback when committing within the same wall-clock second) so every committed transaction advances both `modelRevision` and `manifestRevision`.
+- **Surgical per-model cache invalidation:** only after `CURRENT` commits, `invalidate_model_caches()` evicts entries strictly for the updated model across `ModelLoader.invalidate_model()`, `CompositionEngine.invalidate_model()`, and `plugins.human.metrics.invalidate_model_graphs()`, leaving unrelated cached models warm.
+
+---
+
+## 10. Editing Existing Parameter Definitions (ANAT-224B)
+
+`DraftService.update_draft_parameter()` (`python_backend/services/draft_service.py`) and `python_backend/services/parameter_editor.py` expose `PATCH /api/models/{model_id}/parameters/{parameter_id}` to edit existing parameter definitions in user-defined drafts strictly on top of ANAT-224A's transactional engine:
+
+1. **Read-Only Protection:** Packaged, published, and deprecated models are rejected with HTTP `403 Forbidden`; only user-defined drafts under `ANATOMIA_DATA_DIR/models/drafts/` can be modified.
+2. **Type-Aware Editable Allow-List:** Editable fields are strictly limited to `label`, `description`, `category`, `order`, `default`, and (for `float`, `integer`, and `vector` parameters only) `min`, `max`, `step`. Immutable or structural fields (`id`, `key`, `type`, `scope`, `group`, `component`, `affectsComponents`, `vectorSize`, `options`, `dependencies`, `visibleWhen`, `randomize`, `unit`, `advanced`, `leftLabel`, `rightLabel`, and unknown keys) are rejected with HTTP `400 Bad Request`. Creating, deleting, renaming, changing parameter types, altering vector dimensions, or mutating enum option lists is not permitted.
+3. **Strict Non-Clamping Validation:** `validate_parameter_changes()` (mirrored in `src/workspaces/developer/draftParameters.ts`) rejects empty/control-char/overlong labels (`1–80` chars), overlong descriptions (`0–500` chars), unknown `category` IDs, negative/non-integer `order` (`0–10000`), `min > max`, `step <= 0`, non-finite numbers, non-integers for `integer` parameters, defaults outside `[min, max]` (without silent clamping), wrong-dimension or out-of-bounds `vector` defaults, invalid `#RRGGBB` `color` values, unknown `enum` options, non-boolean `boolean` defaults, and overlong (`>128`) or control-character `string` defaults, returning structured `fieldErrors`.
+4. **YAML Preservation & Transactional Persistence:** `apply_parameter_changes_to_yaml()` deep-copies the active `parameters.yaml` (supporting both mapping and sequence `parameters` layouts), updates only the edited keys while preserving unrelated top-level keys, `categories`, other parameters, and untouched attributes on the edited parameter, round-trip verifies YAML serialization, and commits exclusively through `DraftService.update_draft_files()` using `expectedModelRevision`. Stale or competing saves return HTTP `409 Conflict` with `{ code: "revision_conflict", currentModelRevision, currentManifestRevision, currentMetadata, currentParameter }`, and any validation or I/O failure rolls back cleanly without affecting `CURRENT` or caches.
+5. **Developer Mode UI & Smart Preview Refresh:** `DraftParameterEditor` (`src/workspaces/developer/DraftParameterEditor.tsx`) allows browsing categories and editing existing parameters for drafts (rendering read-only disabled controls for packaged/published models), with inline validation, Save/Discard, dirty-state tracking, duplicate-submission protection, and `409` conflict recovery (**Reload latest** / **Retry with my edits**). `Viewport3D` compares previous and updated schemas via `doesParameterSchemaChangeAffectPreview()` so metadata/bounds edits or defaults affecting hidden components skip unnecessary mesh regeneration, while output-affecting default changes regenerate Developer geometry in place and preserve the Developer camera pose, visualization mode, component selection, and Sculpt Mode isolation.
+
+---
+
+## 11. Creating New Model Parameters, Unbound Semantics, Developer UI & Integration Validation (ANAT-224C.1 / ANAT-224C.3 / ANAT-224C.4)
+
+`DraftService.create_draft_parameter()` (`python_backend/services/draft_service.py`) and `python_backend/services/parameter_creator.py` expose `POST /api/models/{model_id}/parameters` to append new parameter definitions to user-defined drafts strictly on top of ANAT-224A's transactional engine:
+
+1. **Read-Only Protection:** Packaged, published, and deprecated models are rejected immediately with HTTP `403 Forbidden`; only user-defined drafts under `ANATOMIA_DATA_DIR/models/drafts/` can accept new parameters.
+2. **Strict Creation Validation (All 7 Types):** Validates unique parameter identifiers (`^[A-Za-z_][A-Za-z0-9_]{0,63}$`, valid Python identifier, rejecting leading `__`, keywords, and reserved schema/API identifiers — never silently renaming), rejects duplicate IDs explicitly with HTTP `409 Conflict` (`code: "duplicate_parameter_id"`), checks `category` against `model.categories` and optional `component` / `affectsComponents` against `model.components` without hardcoding human names, enforces type-specific field allow-lists, and validates defaults/bounds/options/vector dimensions across `float`, `integer`, `boolean`, `enum`, `color`, `vector`, and `string` without silent clamping.
+3. **Explicit Unbound Parameter Representation:** Every newly created parameter is persisted with `bindingStatus: unbound` in `parameters.yaml` (forging `bindingStatus: "bound"` on creation or via `PATCH` is rejected with HTTP `400`). Existing procedural parameters that omit `bindingStatus` default cleanly to `"bound"` for backwards compatibility. `affectsComponents` defaults to `[]` (never auto-populated to imply generator dependency).
+4. **Zero Geometry Effect & Cache Invariance:** `CompositionEngine` (`python_backend/models/composition.py`) excludes parameters with `binding_status == "unbound"` from component cache keys (`_component_param_subset()`) and locks unbound runtime values to their defaults when invoking plugins; `plugins/human/metrics.py` likewise excludes unbound parameters from compiled derived metric graphs. On the frontend, `doesParameterSchemaChangeAffectPreview()` and `doesParameterUpdateAffectPreview()` (`src/workspaces/developer/draftParameters.ts`) treat `bindingStatus === "unbound"` as non-output-affecting so `Viewport3D.tsx` skips unnecessary 3D regeneration whenever unbound parameters are created or edited.
+5. **YAML Preservation & Transactional Persistence:** `append_parameter_to_yaml()` deep-copies the active `parameters.yaml`, appends the new parameter at the end of `parameters` (preserving existing parameter definitions, ordering, `categories`, and unrelated top-level keys), reuses `parse_parameter_definitions()` for full-document validation and round-trip YAML verification, and commits strictly via `DraftService.update_draft_files()` using `expectedModelRevision`. Stale or competing concurrent creates return HTTP `409 Conflict` (`code: "revision_conflict"`), and commit failures (`OSError` → `500`, `PermissionError` → `403`) roll back cleanly without affecting `CURRENT`, files, or unrelated model caches.
+6. **Developer Mode Parameter Creation UI (ANAT-224C.3):** `DraftParameterEditor` (`src/workspaces/developer/DraftParameterEditor.tsx`) and `DraftParameterCreateForm` (`src/workspaces/developer/DraftParameterCreateForm.tsx`) expose **Add Parameter** strictly for user-defined drafts (including 0-parameter drafts) via `createDraftParameter()` (`src/api/backendClient.ts`). Category and component dropdowns are populated dynamically from `detail.categories` and `detail.components`; only type-relevant inputs are rendered for the chosen type across all 7 types; validation mirrors backend rules without clamping; duplicate IDs (`409 duplicate_parameter_id`) and revision conflicts (`409 revision_conflict`, with **Reload latest** and **Retry create** while preserving local input) are handled cleanly; newly created parameters are automatically selected with clear **Unbound** badges; and unsaved form input triggers an inline model-switch confirmation warning in `DeveloperWorkspace.tsx` without touching Sculpt Mode.
+7. **Integration Validation (ANAT-224C.4):** Verified end-to-end across all 7 types, full-character (`head` + `body`, all 12 meshes) SHA-256 geometry & derived-metric invariance, 100% cache hit on non-default unbound values, cold backend process restart persistence, preservation of all 78 existing human procedural parameters, live concurrent HTTP creation race + recovery, and Sculpt Mode isolation. See [ANAT_224C_VALIDATION.md](../project/ANAT_224C_VALIDATION.md).
+
+---
+
+## 12. Future Extension Points (Phase 2.2+)
+
+- **ANAT-224D (Parameter Lifecycle Management & Additional Definition Editing):** Parameter deletion/management and domain-specific editing tools built on top of `DraftService.update_draft_files()`, `bindingStatus`, and `modelRevision` optimistic concurrency without adding generic file-write endpoints.
+- **Future Semantic Regions, Bindings & Deformation Operators:** Transition unbound draft parameters (`bindingStatus: "unbound"`) to bound parameters once declarative geometry bindings are introduced.
+- **ANAT-225 (Draft Validation, Saving & Reopening UI):** Surface multi-file conflict recovery and draft reopening using `modelRevision` and `DraftStorage.recover_draft()`.
 - **Future Publishing Workflow:** Validate draft completeness and promote explicitly through a dedicated service rather than mutating `status` implicitly during load.

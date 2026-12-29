@@ -27,6 +27,7 @@ from python_backend.plugins.human.plugin import HumanFamilyPlugin
 from python_backend.services.draft_service import DraftService
 from python_backend.services.generation_service import GenerationService
 from python_backend.services.model_service import ModelService
+from python_backend.services.parameter_dependencies import ParameterDependencyService
 from python_backend.services.preset_service import PresetService
 
 MAX_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB
@@ -61,10 +62,19 @@ def build_default_router(
     engine = CompositionEngine(registry)
 
     model_service = ModelService(loader, registry)
-    draft_service = DraftService(loader, registry, draft_storage)
+    draft_service = DraftService(
+        loader, registry, draft_storage, composition_engine=engine
+    )
     preset_service = PresetService(data_dir)
+    parameter_dependency_service = ParameterDependencyService(model_service, preset_service)
     generation_service = GenerationService(registry, engine)
-    return APIRouter(model_service, preset_service, generation_service, draft_service=draft_service)
+    return APIRouter(
+        model_service,
+        preset_service,
+        generation_service,
+        draft_service=draft_service,
+        parameter_dependency_service=parameter_dependency_service,
+    )
 
 
 _CLIENT_DISCONNECT_ERRORS = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
@@ -87,7 +97,7 @@ class AnatomiaRequestHandler(BaseHTTPRequestHandler):
         if origin and _is_allowed_origin(origin):
             self.send_header("Access-Control-Allow-Origin", origin)
             self.send_header("Vary", "Origin")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "Content-Type")
 
     def _send_json(self, status: int, payload: Dict[str, Any]) -> None:
@@ -171,6 +181,21 @@ class AnatomiaRequestHandler(BaseHTTPRequestHandler):
             self.close_connection = True
         except Exception as exc:  # pragma: no cover - defensive runtime boundary
             sys.stderr.write(f"[anatomia-python] POST {path} error: {exc}\n")
+            sys.stderr.flush()
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Internal backend error."})
+
+    def do_PATCH(self) -> None:  # noqa: N802
+        path = urlparse(self.path).path.rstrip("/")
+        body = self._read_json_body()
+        if body is None:
+            return
+        try:
+            status, payload = self.router.handle_patch(path, body)
+            self._send_json(status, payload)
+        except _CLIENT_DISCONNECT_ERRORS:
+            self.close_connection = True
+        except Exception as exc:  # pragma: no cover - defensive runtime boundary
+            sys.stderr.write(f"[anatomia-python] PATCH {path} error: {exc}\n")
             sys.stderr.flush()
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Internal backend error."})
 

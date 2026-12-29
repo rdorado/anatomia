@@ -80,3 +80,17 @@ export function toggleDeveloperShowVertices(
   };
 }
 
+export function setDeveloperDirty(
+  state: DeveloperWorkspaceState,
+  isDirty: boolean
+): DeveloperWorkspaceState {
+  const next = Boolean(isDirty);
+  if (state.isDirty === next) {
+    return state;
+  }
+  return {
+    ...state,
+    isDirty: next,
+  };
+}
+

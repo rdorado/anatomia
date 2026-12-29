@@ -53,6 +53,7 @@ import {
   computeDeveloperCameraPose,
   computeVisibleDeveloperBounds,
   isDeveloperPartVisible,
+  shouldPreserveDeveloperCamera,
   validateVisibleComponentsPresent,
 } from '../workspaces/developer/developerPreview';
 import {
@@ -85,6 +86,7 @@ interface Viewport3DProps {
   previewActiveComponentId?: string | null;
   previewComponentError?: string | null;
   previewFrameTrigger?: number;
+  previewPreserveCameraModelId?: string | null;
   previewVisualizationMode?: DeveloperVisualizationMode;
   previewShowVertices?: boolean;
   face: FaceParams;
@@ -153,6 +155,7 @@ export default function Viewport3D({
   previewActiveComponentId = null,
   previewComponentError = null,
   previewFrameTrigger = 0,
+  previewPreserveCameraModelId = null,
   previewVisualizationMode = DEFAULT_DEVELOPER_VISUALIZATION_MODE,
   previewShowVertices = true,
   face,
@@ -197,6 +200,7 @@ export default function Viewport3D({
     previewVisibleComponentIds,
     previewActiveComponentId,
     previewComponentError,
+    previewPreserveCameraModelId,
     previewVisualizationMode,
     previewShowVertices,
     face,
@@ -219,6 +223,7 @@ export default function Viewport3D({
     previewVisibleComponentIds,
     previewActiveComponentId,
     previewComponentError,
+    previewPreserveCameraModelId,
     previewVisualizationMode,
     previewShowVertices,
     face,
@@ -1083,6 +1088,8 @@ export default function Viewport3D({
     let lastDevVisibleKey: string | null = null;
     let pendingDevRequestKey: string | null = null;
     let currentDevDecoded: DecodedModelMesh | null = null;
+    let lastDevFramedBounds: ModelBoundsSummary | null = null;
+    let pendingPreserveCameraModelId: string | null = null;
     const devGenerationGuard = createAsyncRequestGuard();
 
     const resetDeveloperPreviewHelpers = () => {
@@ -1135,6 +1142,7 @@ export default function Viewport3D({
 
       if (reframeCamera) {
         if (!currentDevDecoded || visibleSet.size === 0) {
+          lastDevFramedBounds = null;
           resetDeveloperPreviewHelpers();
           if (currentWorkspace === 'developer') {
             applyClipAndOrbitRange(null);
@@ -1142,6 +1150,7 @@ export default function Viewport3D({
           }
         } else {
           const bounds = computeVisibleDeveloperBounds(currentDevDecoded, visibleIds);
+          lastDevFramedBounds = bounds.valid ? bounds : null;
           if (bounds.valid) {
             const cx = bounds.center[0];
             const cz = bounds.center[2];
@@ -1300,6 +1309,16 @@ export default function Viewport3D({
       const devModelSwitched = targetModelId !== activeDevModelIdInScene;
 
       if (devModelSwitched) {
+        const shouldPreserveForSwitch = Boolean(
+          targetModelId &&
+            targetModelId === props.previewPreserveCameraModelId &&
+            lastDevFramedBounds?.valid
+        );
+        pendingPreserveCameraModelId = shouldPreserveForSwitch ? targetModelId : null;
+        if (!shouldPreserveForSwitch) {
+          lastDevFramedBounds = null;
+          resetDeveloperPreviewHelpers();
+        }
         activeDevModelIdInScene = targetModelId;
         if (devAbort) {
           devAbort.abort();
@@ -1311,7 +1330,6 @@ export default function Viewport3D({
         lastDevRequestKey = null;
         lastDevVisibleKey = null;
         pendingDevRequestKey = null;
-        resetDeveloperPreviewHelpers();
         setDeveloperPreviewError(null);
         requestRender();
       }
@@ -1462,7 +1480,18 @@ export default function Viewport3D({
           lastDevRequestKey = requestKey;
           lastDevVisibleKey = latestVisibleIds.join('|');
           setDeveloperPreviewError(null);
-          updateDeveloperVisiblePresentation(true);
+
+          const nextBounds = computeVisibleDeveloperBounds(decoded, latestVisibleIds);
+          const preserveCamera = shouldPreserveDeveloperCamera(
+            lastDevFramedBounds,
+            nextBounds,
+            pendingPreserveCameraModelId === request.modelId
+          );
+          pendingPreserveCameraModelId = null;
+          if (preserveCamera && nextBounds.valid) {
+            lastDevFramedBounds = nextBounds;
+          }
+          updateDeveloperVisiblePresentation(!preserveCamera);
         } catch (err) {
           if (
             controller.signal.aborted ||

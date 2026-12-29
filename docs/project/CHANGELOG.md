@@ -2,6 +2,20 @@
 
 > **Git history notice:** This workspace does not contain a `.git` repository (`git log` returns `fatal: not a git repository`). No historical commits or release dates can be reconstructed from Git. Entries below reflect only changes directly evidenced by the current codebase and documentation.
 
+## [ANAT-222B — Create Draft from Existing Model (Provenance, Continuity & Hardening)] — 2026-12-29
+
+### Added & Updated
+- Canonical structured informational provenance (`derived_from: { model_id, model_version, origin, draft_id? }` in `manifest.yaml`, exposed as `derivedFrom` alongside backwards-compatible `source*` fields) in `python_backend/models/loader.py`, `python_backend/schemas/model_schema.py`, `python_backend/services/draft_service.py`, `src/api/backendClient.ts`, and read-only `ModelInspector.tsx` (including source `draftId` when cloned from another draft) with zero runtime dependency on the source model.
+- Preserved source semantic `model_version` on cloned drafts in `python_backend/services/draft_service.py` (`_preserve_source_version()`).
+- Path and traceback sanitization (`_sanitize_api_error()`) in `python_backend/api/router.py` and `exc.strerror`-based I/O error formatting in `python_backend/services/draft_service.py` so API error responses never leak internal filesystem paths or stack traces.
+- Developer Mode viewport & selection continuity on draft creation: `selectCreatedDraftInDeveloper()` (`src/workspaces/developer/createDraftWorkflow.ts`) carries over compatible `visibleComponentIds`, `activeComponentId`, `visualizationMode`, and `showVertices` (safely reconciling if component structure differs), while `shouldPreserveDeveloperCamera()` (`src/workspaces/developer/developerPreview.ts`) and `previewPreserveCameraModelId` (`src/components/Viewport3D.tsx`, `src/App.tsx`) preserve the current Developer camera pose when bounds match.
+- Expanded automated tests in `python_backend/tests/test_draft_creation.py` (10 tests: preserved version, `derived_from`, source-draft deletion independence, minimal non-human `orb_v1` adaptive copy, `PermissionError` → HTTP `403`, path/traceback leak assertions) and `tests/frontend/draft_creation.test.ts` (6 tests: `derivedFrom` + source `draftId`, `selectCreatedDraftInDeveloper` preservation & reconciliation, `shouldPreserveDeveloperCamera`, `Viewport3D` stale-response guard; 88 frontend, 70 backend, 2 E2E total).
+
+### Unchanged
+- `data/models/human/`, procedural human geometry algorithms, `baseline.json` (11/11 regression cases SHA-256 identical), and Sculpt Mode rendering/state. No draft editing, geometry editing, or publishing implemented.
+
+---
+
 ## [Developer Mode Topology Visualization Controls] — 2026-12-28
 
 ### Added

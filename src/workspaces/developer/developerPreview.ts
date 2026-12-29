@@ -212,3 +212,38 @@ export function computeDeveloperCameraPose(
 ): CameraPose {
   return computeBoundsCameraPose(bounds, 'threeQuarter', fovDeg, aspect, false);
 }
+
+/**
+ * Determines whether the existing Developer Mode camera pose should be preserved
+ * when switching to a newly created draft whose visible geometry has compatible
+ * bounds and scale. Returns false if bounds differ significantly or are invalid,
+ * triggering a safe reframe instead.
+ */
+export function shouldPreserveDeveloperCamera(
+  previousBounds: ModelBoundsSummary | null | undefined,
+  nextBounds: ModelBoundsSummary | null | undefined,
+  preserveRequested: boolean
+): boolean {
+  if (!preserveRequested) return false;
+  if (!previousBounds?.valid || !nextBounds?.valid) return false;
+  if (!Number.isFinite(previousBounds.radius) || !Number.isFinite(nextBounds.radius)) {
+    return false;
+  }
+  if (previousBounds.radius <= 1e-6 || nextBounds.radius <= 1e-6) {
+    return false;
+  }
+
+  const ratio = nextBounds.radius / previousBounds.radius;
+  if (ratio < 0.75 || ratio > 1.35) {
+    return false;
+  }
+
+  const dx = nextBounds.center[0] - previousBounds.center[0];
+  const dy = nextBounds.center[1] - previousBounds.center[1];
+  const dz = nextBounds.center[2] - previousBounds.center[2];
+  const centerDelta = Math.hypot(dx, dy, dz);
+  const maxCenterDelta = Math.max(0.5, previousBounds.radius * 0.25);
+
+  return centerDelta <= maxCenterDelta;
+}
+

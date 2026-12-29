@@ -109,8 +109,18 @@ class TestDraftCreationFromExistingModel(unittest.TestCase):
         self.assertEqual(status, HTTPStatus.CREATED)
         self.assertEqual(created["status"], "draft")
         self.assertEqual(created["origin"], ORIGIN_USER_DEFINED)
+        self.assertEqual(created["modelVersion"], "1.0.0")
+        self.assertEqual(created["schemaVersion"], "1.0")
         self.assertEqual(created["name"], "My Custom Human")
         self.assertEqual(created["label"], "My Custom Human")
+        self.assertEqual(
+            created["derivedFrom"],
+            {
+                "modelId": "human",
+                "modelVersion": "1.0.0",
+                "origin": ORIGIN_PACKAGED,
+            },
+        )
         self.assertEqual(created["sourceModelId"], "human")
         self.assertEqual(created["sourceModelVersion"], "1.0.0")
         self.assertEqual(created["sourceOrigin"], ORIGIN_PACKAGED)
@@ -123,9 +133,19 @@ class TestDraftCreationFromExistingModel(unittest.TestCase):
         self.assertNotEqual(created["modelId"], "human")
         self.assertNotEqual(created["draftId"], "human")
 
-        # Draft lives strictly inside user data directory
+        # Draft lives strictly inside user data directory and writes canonical derived_from
         draft_dir = self.data_dir / "models" / "drafts" / created["draftId"]
         self.assertTrue(draft_dir.is_dir())
+        draft_manifest = load_yaml_file(draft_dir / "manifest.yaml")
+        self.assertEqual(
+            draft_manifest["derived_from"],
+            {
+                "model_id": "human",
+                "model_version": "1.0.0",
+                "origin": ORIGIN_PACKAGED,
+            },
+        )
+        self.assertEqual(draft_manifest["model_version"], "1.0.0")
         for expected_rel in (
             "manifest.yaml",
             "parameters.yaml",
@@ -194,8 +214,18 @@ class TestDraftCreationFromExistingModel(unittest.TestCase):
         self.assertEqual(s2, HTTPStatus.CREATED)
         self.assertEqual(second["status"], "draft")
         self.assertEqual(second["origin"], ORIGIN_USER_DEFINED)
+        self.assertEqual(second["modelVersion"], first["modelVersion"])
         self.assertNotEqual(second["draftId"], first["draftId"])
         self.assertNotEqual(second["modelId"], first["modelId"])
+        self.assertEqual(
+            second["derivedFrom"],
+            {
+                "modelId": first["modelId"],
+                "modelVersion": first["modelVersion"],
+                "origin": ORIGIN_USER_DEFINED,
+                "draftId": first["draftId"],
+            },
+        )
         self.assertEqual(second["sourceModelId"], first["modelId"])
         self.assertEqual(second["sourceModelVersion"], first["modelVersion"])
         self.assertEqual(second["sourceOrigin"], ORIGIN_USER_DEFINED)
@@ -214,6 +244,146 @@ class TestDraftCreationFromExistingModel(unittest.TestCase):
 
         _, pub = self.router.handle_get("/api/models", query={"publishedOnly": ["true"]})
         self.assertEqual([m["modelId"] for m in pub["models"]], ["human"])
+
+        # Removing the source draft afterwards must NOT break the derived draft (informational provenance only)
+        shutil.rmtree(first_dir)
+        self.router.models._loader.clear_cache()
+
+        cat_after_status, cat_after = self.router.handle_get("/api/models")
+        self.assertEqual(cat_after_status, HTTPStatus.OK)
+        self.assertEqual(cat_after["errors"], [])
+        ids_after = [m["modelId"] for m in cat_after["models"]]
+        self.assertNotIn(first["modelId"], ids_after)
+        self.assertIn(second["modelId"], ids_after)
+
+        detail_after_status, detail_after = self.router.handle_get(
+            f"/api/models/{second['modelId']}"
+        )
+        self.assertEqual(detail_after_status, HTTPStatus.OK)
+        self.assertEqual(detail_after["derivedFrom"]["draftId"], first["draftId"])
+
+        gen_status, gen_payload = self.router.handle_post(
+            f"/api/models/{second['modelId']}/generate",
+            {"resolution": "low", "components": ["head"]},
+        )
+        self.assertEqual(gen_status, HTTPStatus.OK)
+        self.assertIn("components", gen_payload)
+        self.assertIn("head", gen_payload["components"])
+        self.assertGreater(gen_payload.get("vertexCount", 0), 0)
+
+    def test_adaptive_copy_for_non_human_minimal_model_family(self) -> None:
+        from python_backend.models.base import ComponentOutput, ComponentPlugin, ModelFamilyPlugin
+        from python_backend.models.composition import CompositionEngine
+        from python_backend.services.generation_service import GenerationService
+        from python_backend.services.preset_service import PresetService
+        from python_backend.api.router import APIRouter
+
+        class _OrbCompPlugin(ComponentPlugin):
+            plugin_id = "orb.core"
+
+            def generate(self, model, parameters, options, attachments):
+                return ComponentOutput(component_id="core")
+
+        class _OrbFamilyPlugin(ModelFamilyPlugin):
+            family_id = "orb"
+
+            def get_component_plugins(self):
+                return {"orb.core": _OrbCompPlugin()}
+
+        iso_models = self.tmp_root / "custom_family_models"
+        orb_dir = iso_models / "orb_v1"
+        (orb_dir / "parts").mkdir(parents=True)
+        (orb_dir / "manifest.yaml").write_text(
+            dump_yaml(
+                {
+                    "schema_version": "1.0",
+                    "model_id": "orb_v1",
+                    "model_version": "2.1.0",
+                    "family": "orb",
+                    "label": "Orb Base",
+                    "description": "Minimal non-human family model",
+                    "status": "published",
+                    "plugin": "orb",
+                    "resolutions": {"low": {"segments": 8}},
+                    "components": ["parts/core_orb.yaml"],
+                }
+            ),
+            encoding="utf-8",
+        )
+        (orb_dir / "parameters.yaml").write_text(
+            dump_yaml(
+                {
+                    "categories": [
+                        {
+                            "id": "shape",
+                            "label": "Shape",
+                            "group": "orb",
+                            "order": 1,
+                            "component": "core",
+                        }
+                    ],
+                    "parameters": {
+                        "radius": {
+                            "type": "float",
+                            "scope": "component",
+                            "group": "orb",
+                            "component": "core",
+                            "affectsComponents": ["core"],
+                            "category": "shape",
+                            "order": 1,
+                            "label": "Radius",
+                            "default": 1.0,
+                            "min": 0.2,
+                            "max": 4.0,
+                            "step": 0.1,
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        (orb_dir / "parts" / "core_orb.yaml").write_text(
+            dump_yaml(
+                {
+                    "id": "core",
+                    "label": "Core Orb",
+                    "plugin": "orb.core",
+                    "optional": False,
+                    "defaultEnabled": True,
+                    "dependencies": [],
+                    "meshes": ["orb_mesh"],
+                    "parameterGroups": ["orb"],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        storage = DraftStorage(self.data_dir, packaged_models_dir=iso_models)
+        storage.ensure_initialized()
+        loader = ModelLoader(iso_models, draft_storage=storage)
+        registry = PluginRegistry()
+        registry.register_family(_OrbFamilyPlugin())
+        engine = CompositionEngine(registry)
+        router = APIRouter(
+            ModelService(loader, registry),
+            PresetService(self.data_dir),
+            GenerationService(registry, engine),
+            default_model_id="orb_v1",
+            draft_service=DraftService(loader, registry, storage),
+        )
+
+        st, created = router.handle_post("/api/models/orb_v1/drafts", {"name": "Orb Experiment"})
+        self.assertEqual(st, HTTPStatus.CREATED)
+        self.assertEqual(created["modelVersion"], "2.1.0")
+        self.assertEqual(created["derivedFrom"]["modelId"], "orb_v1")
+
+        draft_dir = self.data_dir / "models" / "drafts" / created["draftId"]
+        self.assertTrue((draft_dir / "manifest.yaml").is_file())
+        self.assertTrue((draft_dir / "parameters.yaml").is_file())
+        self.assertTrue((draft_dir / "parts" / "core_orb.yaml").is_file())
+        self.assertFalse((draft_dir / "anatomy.yaml").exists())
+        self.assertFalse((draft_dir / "components").exists())
+        self.assertFalse((draft_dir / "presets").exists())
 
     def test_unique_id_generation_for_duplicate_names_reserved_names_and_human_collision(self) -> None:
         # 1. Name matching packaged model "Human" cannot shadow packaged "human"
@@ -372,7 +542,13 @@ class TestDraftCreationFromExistingModel(unittest.TestCase):
         router = build_default_router(self.data_dir, iso_models)
         st, body = router.handle_post("/api/models/evil_model/drafts", {"name": "Should Fail"})
         self.assertEqual(st, HTTPStatus.BAD_REQUEST)
-        self.assertIn("symlink", body["error"].lower())
+        err_lower = body["error"].lower()
+        self.assertTrue(
+            "symlink" in err_lower or "escapes" in err_lower or "unsafe path" in err_lower,
+            f"Unexpected error message: {body['error']}",
+        )
+        self.assertNotIn(str(self.tmp_root), body["error"])
+        self.assertNotIn("outside_secret", body["error"])
 
         drafts_dir = self.data_dir / "models" / "drafts"
         self.assertEqual(list(drafts_dir.iterdir()), [])
@@ -384,18 +560,35 @@ class TestDraftCreationFromExistingModel(unittest.TestCase):
         existing_dir = self.data_dir / "models" / "drafts" / existing["draftId"]
         existing_hashes = _dir_content_hashes(existing_dir)
 
-        # 1. Simulate filesystem write error mid-staging -> 500 + clean rollback
+        # 1. Simulate filesystem write error mid-staging -> 500 + clean rollback + no leaked paths
         with mock.patch(
             "python_backend.services.draft_service._write_staged_text",
-            side_effect=DraftFilesystemError("Simulated disk full error"),
+            side_effect=DraftFilesystemError(
+                f"Unable to write staged manifest at {self.data_dir}/models/drafts/.staging-1/manifest.yaml"
+            ),
         ):
             st_io, body_io = self.router.handle_post(
                 "/api/models/human/drafts", {"name": "Disk Full Draft"}
             )
             self.assertEqual(st_io, HTTPStatus.INTERNAL_SERVER_ERROR)
-            self.assertIn("Simulated disk full error", body_io["error"])
+            self.assertNotIn(str(self.tmp_root), body_io["error"])
+            self.assertNotIn(str(self.data_dir), body_io["error"])
+            self.assertNotIn("Traceback", body_io["error"])
 
-        # 2. Simulate pre-commit validation failure -> 400 + clean rollback
+        # 2. Simulate PermissionError -> 403 + clean rollback + no leaked internal paths
+        with mock.patch(
+            "python_backend.services.draft_service._write_staged_text",
+            side_effect=PermissionError(13, "Permission denied", str(self.data_dir / "models" / "drafts")),
+        ):
+            st_perm, body_perm = self.router.handle_post(
+                "/api/models/human/drafts", {"name": "Permission Denied Draft"}
+            )
+            self.assertEqual(st_perm, HTTPStatus.FORBIDDEN)
+            self.assertIn("permission denied", body_perm["error"].lower())
+            self.assertNotIn(str(self.tmp_root), body_perm["error"])
+            self.assertNotIn(str(self.data_dir), body_perm["error"])
+
+        # 3. Simulate pre-commit validation failure -> 400 + clean rollback
         with mock.patch(
             "python_backend.services.draft_service.load_model_definition",
             side_effect=ValueError("Simulated validation failure"),
@@ -411,6 +604,15 @@ class TestDraftCreationFromExistingModel(unittest.TestCase):
         remaining = [p.name for p in drafts_dir.iterdir()]
         self.assertEqual(remaining, [existing["draftId"]])
         self.assertEqual(existing_hashes, _dir_content_hashes(existing_dir))
+
+        # Verify failed attempts never polluted the catalog
+        cat_status, catalog = self.router.handle_get("/api/models")
+        self.assertEqual(cat_status, HTTPStatus.OK)
+        self.assertEqual(catalog["errors"], [])
+        self.assertEqual(
+            sorted(m["modelId"] for m in catalog["models"]),
+            sorted(["human", existing["modelId"]]),
+        )
 
     def test_live_http_create_draft_and_concurrent_submissions_generate_unique_drafts(self) -> None:
         server = AnatomiaHTTPServer(("127.0.0.1", 0), self.router)

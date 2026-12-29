@@ -1,6 +1,6 @@
-# Draft Model Storage, Lifecycle & Creation Architecture (ANAT-221 / ANAT-222)
+# Draft Model Storage, Lifecycle & Creation Architecture (ANAT-221 / ANAT-222 / ANAT-222B)
 
-This document describes the **implemented** user-writable model draft storage, identity contract, lifecycle boundaries, catalog integration, filesystem security model (ANAT-221), and draft creation from existing models (ANAT-222).
+This document describes the **implemented** user-writable model draft storage, identity contract, lifecycle boundaries, catalog integration, filesystem security model (ANAT-221), and draft creation from existing models (ANAT-222 / ANAT-222B).
 
 > **Architectural Rule:** Packaged models under `data/models/` (such as `data/models/human/`) are strictly read-only. Editing workflows always clone into an independent user draft inside `ANATOMIA_DATA_DIR/models/drafts/` rather than mutating packaged or source definitions.
 
@@ -52,12 +52,10 @@ Every user-defined draft must declare the following validated metadata inside `m
 | `created_at` | `createdAt` | Required timezone-aware ISO-8601 timestamp (e.g. `"2026-12-28T10:00:00Z"`) |
 | `updated_at` | `updatedAt` | Required timezone-aware ISO-8601 timestamp |
 | `origin` | `origin` | Optional in YAML; if present must be `"user-defined"` (always emitted as `"user-defined"` in JSON) |
-| `source_model_id` | `sourceModelId` | Optional safe identifier recording the source model cloned to create this draft |
-| `source_model_version` | `sourceModelVersion` | Optional semantic version of the source model at clone time |
-| `source_origin` | `sourceOrigin` | Optional origin of the source model (`"packaged"` or `"user-defined"`) |
-| `source_draft_id` | `sourceDraftId` | Optional safe identifier recorded when cloned from another user-defined draft |
+| `derived_from` | `derivedFrom` | Optional informational provenance mapping (`model_id`, `model_version`, `origin`, optional `draft_id`); zero runtime dependency on the source model |
+| `source_model_id` / `source_*` | `sourceModelId` / `source*` | Backwards-compatible flat provenance fields emitted alongside `derivedFrom` (loader accepts either `derived_from` or flat `source_*`) |
 
-Packaged models under `data/models/` are not required to declare `draft_id`, `created_at`, `updated_at`, `origin`, or `source_*` provenance fields; they automatically carry `origin: "packaged"` and default to `status: "published"` when `status` is omitted.
+Packaged models under `data/models/` are not required to declare `draft_id`, `created_at`, `updated_at`, `origin`, or `derived_from` provenance fields; they automatically carry `origin: "packaged"` and default to `status: "published"` when `status` is omitted.
 
 ---
 
@@ -112,16 +110,16 @@ Invalid, corrupt, or incomplete drafts are **never silently repaired** and never
 
 ---
 
-## 7. Creating a Draft from an Existing Model (ANAT-222)
+## 7. Creating a Draft from an Existing Model (ANAT-222 / ANAT-222B)
 
 `DraftService` (`python_backend/services/draft_service.py`) implements cloning from either a packaged model or an existing user-defined draft via `POST /api/models/{model_id}/drafts`:
 
 1. **Source Validation:** Loads the source model fresh through `ModelLoader`, verifies family and component plugin availability through `PluginRegistry`, and verifies strict path/symlink confinement of the source directory.
 2. **Unique Identity Allocation:** Sanitizes the user-supplied display name (`1–80` characters, no control characters) into a safe base slug and allocates globally unique `draft_id` and `model_id` values checked case-insensitively against all packaged directories, existing draft directories (including unreadable/invalid entries), and declared model IDs. Explicit colliding identifiers return HTTP `409 Conflict`.
-3. **Selective Whitelisted Copy:** Copies only required model definition files (`manifest.yaml`, `parameters.yaml`, declared component `.yaml` files, optional `anatomy.yaml`/`profiles.yaml`/`materials.yaml`, and valid `presets/*.yaml`). Temporary, hidden, symlinked, or unrelated files are never copied, and geometry plugins/algorithms are never duplicated.
-4. **Metadata & Reference Updates:** Rewrites `manifest.yaml` (using pure-Python `dump_yaml`) with `status: draft`, `origin: user-defined`, new `draft_id`/`model_id`, derived draft semver (`<base>-draft.1`), user display name (`label`), `created_at`/`updated_at`, and `source_*` provenance fields. Updates copied preset files' `model_id` and `model_version` to reference the new draft.
-5. **Pre-Commit Validation & Atomic Staging:** Stages all files inside `DraftStorage.stage_draft_directory()` (hidden `.staging-<draft_id>-<uuid>.tmp`), validates the complete staged draft via `load_model_definition()` + `PluginRegistry`, and atomically renames into `models/drafts/<draft_id>/`. Any failure rolls back the staging folder automatically without affecting source models or existing drafts.
-6. **Developer Mode Workflow:** `DeveloperWorkspace` enables **Create Draft** strictly for valid, available source models, opens the accessible `CreateDraftModal` name dialog with duplicate-submission protection, refreshes the model catalog after creation, and selects the new draft in Developer Mode while keeping Sculpt Mode selection and customizations untouched.
+3. **Adaptive Selective Copy:** Copies only required model definition files for the source model family (`manifest.yaml`, `parameters.yaml`, declared component `.yaml` files at any relative path, optional `anatomy.yaml`/`profiles.yaml`/`materials.yaml` when present, and valid `presets/*.yaml` when present). Temporary, hidden, symlinked, or unrelated files are never copied, and geometry plugins/algorithms are never duplicated.
+4. **Metadata, Provenance & Reference Updates:** Rewrites `manifest.yaml` (using pure-Python `dump_yaml`) with `status: draft`, `origin: user-defined`, new `draft_id`/`model_id`, preserved source semantic version (`model_version`), user display name (`label`), `created_at`/`updated_at`, and structured informational `derived_from` (`model_id`, `model_version`, `origin`, plus `draft_id` when cloned from another draft) with zero runtime dependency so removing the source draft later leaves the derived draft usable. Updates copied preset files' `model_id` and `model_version` to reference the new draft.
+5. **Pre-Commit Validation, Atomic Staging & Sanitized Errors:** Stages all files inside `DraftStorage.stage_draft_directory()` (hidden `.staging-<draft_id>-<uuid>.tmp`), validates the complete staged draft via `load_model_definition()` + `PluginRegistry`, and atomically renames into `models/drafts/<draft_id>/`. Any failure rolls back the staging folder automatically without affecting source models or existing drafts, and `APIRouter` strips internal filesystem paths and stack traces from all API error responses.
+6. **Developer Mode Workflow & Viewport Continuity:** `DeveloperWorkspace` enables **Create Draft** strictly for valid, available source models, opens the accessible `CreateDraftModal` name dialog with duplicate-submission protection, refreshes the model catalog after creation, selects the new draft via `selectCreatedDraftInDeveloper()` preserving compatible component visibility, `activeComponentId`, visualization mode, and Developer camera pose (reconciling safely if component structure or bounds differ), and keeps Sculpt Mode selection and customizations untouched.
 
 ---
 

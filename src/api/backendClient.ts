@@ -127,6 +127,13 @@ export interface ModelCatalogFilter {
   publishedOnly?: boolean;
 }
 
+export interface DerivedFromProvenance {
+  modelId: string;
+  modelVersion?: string | null;
+  origin?: 'packaged' | 'user-defined' | string | null;
+  draftId?: string | null;
+}
+
 export interface ModelSummary {
   schemaVersion: string;
   modelId: string;
@@ -142,6 +149,7 @@ export interface ModelSummary {
   draftId?: string | null;
   createdAt?: string | null;
   updatedAt?: string | null;
+  derivedFrom?: DerivedFromProvenance | null;
   sourceModelId?: string | null;
   sourceModelVersion?: string | null;
   sourceOrigin?: 'packaged' | 'user-defined' | string | null;
@@ -185,6 +193,7 @@ export interface CreateDraftResponse {
   origin: 'user-defined';
   createdAt?: string;
   updatedAt?: string;
+  derivedFrom?: DerivedFromProvenance;
   sourceModelId?: string;
   sourceModelVersion?: string;
   sourceOrigin?: 'packaged' | 'user-defined' | string;

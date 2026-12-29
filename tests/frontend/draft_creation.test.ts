@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { describe, it } from 'node:test';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -11,15 +13,21 @@ import type {
 import { getModelSelectorEntries } from '../../src/components/ModelSelector';
 import CreateDraftModal from '../../src/workspaces/developer/CreateDraftModal';
 import DeveloperWorkspace from '../../src/workspaces/developer/DeveloperWorkspace';
-import { createInitialDeveloperState } from '../../src/workspaces/developer/DeveloperWorkspaceState';
+import {
+  createInitialDeveloperState,
+  setDeveloperShowVertices,
+  setDeveloperVisualizationMode,
+} from '../../src/workspaces/developer/DeveloperWorkspaceState';
 import ModelInspector from '../../src/workspaces/developer/ModelInspector';
 import {
   canCreateDraftFromSelection,
   createSubmissionGuard,
   executeCreateDraftWorkflow,
   getSuggestedDraftName,
+  selectCreatedDraftInDeveloper,
   validateDraftName,
 } from '../../src/workspaces/developer/createDraftWorkflow';
+import { shouldPreserveDeveloperCamera } from '../../src/workspaces/developer/developerPreview';
 import {
   createInitialSculptSelectionState,
   selectDeveloperModel,
@@ -55,7 +63,7 @@ const PACKAGED_HUMAN: ModelSummary = {
 const CREATED_DRAFT_SUMMARY: ModelSummary = {
   ...PACKAGED_HUMAN,
   modelId: 'my_custom_human',
-  modelVersion: '1.0.0-draft.1',
+  modelVersion: '1.0.0',
   name: 'My Custom Human',
   label: 'My Custom Human',
   status: 'draft',
@@ -63,6 +71,11 @@ const CREATED_DRAFT_SUMMARY: ModelSummary = {
   draftId: 'draft_my_custom_human',
   createdAt: '2026-12-28T15:00:00Z',
   updatedAt: '2026-12-28T15:00:00Z',
+  derivedFrom: {
+    modelId: 'human',
+    modelVersion: '1.0.0',
+    origin: 'packaged',
+  },
   sourceModelId: 'human',
   sourceModelVersion: '1.0.0',
   sourceOrigin: 'packaged',
@@ -233,7 +246,7 @@ describe('ANAT-222: Developer Mode Create Draft from Existing Model', () => {
     const createdResponse: CreateDraftResponse = {
       draftId: 'draft_my_custom_human',
       modelId: 'my_custom_human',
-      modelVersion: '1.0.0-draft.1',
+      modelVersion: '1.0.0',
       schemaVersion: '1.0',
       name: 'My Custom Human',
       label: 'My Custom Human',
@@ -241,6 +254,11 @@ describe('ANAT-222: Developer Mode Create Draft from Existing Model', () => {
       origin: 'user-defined',
       createdAt: '2026-12-28T15:00:00Z',
       updatedAt: '2026-12-28T15:00:00Z',
+      derivedFrom: {
+        modelId: 'human',
+        modelVersion: '1.0.0',
+        origin: 'packaged',
+      },
       sourceModelId: 'human',
       sourceModelVersion: '1.0.0',
       sourceOrigin: 'packaged',
@@ -298,6 +316,23 @@ describe('ANAT-222: Developer Mode Create Draft from Existing Model', () => {
   });
 
   it('renders CreateDraftModal accessibly and shows read-only provenance in ModelInspector', () => {
+    // Closed dialog renders nothing
+    const closedModalHtml = renderToStaticMarkup(
+      React.createElement(CreateDraftModal, {
+        open: false,
+        sourceModelId: 'human',
+        sourceSummary: PACKAGED_HUMAN,
+        onClose: () => {},
+        onCreateDraft: async (): Promise<CreateDraftResponse> => ({
+          draftId: 'draft_my_custom_human',
+          modelId: 'my_custom_human',
+          status: 'draft',
+          origin: 'user-defined',
+        }),
+      })
+    );
+    assert.equal(closedModalHtml, '');
+
     const modalHtml = renderToStaticMarkup(
       React.createElement(CreateDraftModal, {
         open: true,
@@ -317,9 +352,10 @@ describe('ANAT-222: Developer Mode Create Draft from Existing Model', () => {
     assert.match(modalHtml, /Create Model Draft/);
     assert.match(modalHtml, /Based on Human · v1\.0\.0/);
     assert.match(modalHtml, /id="create-draft-name-input"/);
+    assert.match(modalHtml, /Cancel/);
     assert.match(modalHtml, /Create Draft/);
 
-    // ModelInspector displays read-only provenance ("Based on") while staying strictly read-only
+    // ModelInspector displays read-only provenance ("Based on") including source draft ID when derived from a draft
     const inspectorHtml = renderToStaticMarkup(
       React.createElement(ModelInspector, {
         selectedModelId: 'my_custom_human',
@@ -330,5 +366,125 @@ describe('ANAT-222: Developer Mode Create Draft from Existing Model', () => {
     assert.match(inspectorHtml, /User-defined/);
     assert.match(inspectorHtml, /Based on/);
     assert.match(inspectorHtml, /human · v1\.0\.0/);
+
+    const draftFromDraftInspector = renderToStaticMarkup(
+      React.createElement(ModelInspector, {
+        selectedModelId: 'derived_study',
+        summary: {
+          ...CREATED_DRAFT_SUMMARY,
+          modelId: 'derived_study',
+          draftId: 'draft_derived_study',
+          derivedFrom: {
+            modelId: 'my_custom_human',
+            modelVersion: '1.0.0',
+            origin: 'user-defined',
+            draftId: 'draft_my_custom_human',
+          },
+        },
+      })
+    );
+    assert.match(draftFromDraftInspector, /my_custom_human · v1\.0\.0 \(draft_my_custom_human\)/);
+  });
+
+  it('preserves compatible component visibility, active component, visualization mode, and camera across draft creation and reconciles differences safely', () => {
+    const refreshedCatalog: ModelCatalogState = {
+      models: [
+        PACKAGED_HUMAN,
+        CREATED_DRAFT_SUMMARY,
+        {
+          ...CREATED_DRAFT_SUMMARY,
+          modelId: 'different_structure_draft',
+          draftId: 'draft_different_structure',
+          componentIds: ['shell', 'core'],
+          components: undefined,
+        },
+      ],
+      errors: [],
+      loaded: true,
+    };
+
+    // Start on packaged human with custom visibility, active component, and visualization settings
+    let sourceDevState = selectDeveloperModel(
+      createInitialDeveloperState(),
+      'human',
+      refreshedCatalog
+    );
+    sourceDevState = setDeveloperVisualizationMode(sourceDevState, 'solid-wireframe');
+    sourceDevState = setDeveloperShowVertices(sourceDevState, false);
+    sourceDevState = {
+      ...sourceDevState,
+      visibleComponentIds: ['body'],
+      activeComponentId: 'body',
+      componentsByModelId: {
+        ...sourceDevState.componentsByModelId,
+        human: {
+          visibleComponentIds: ['body'],
+          activeComponentId: 'body',
+          componentError: null,
+        },
+      },
+    };
+
+    // 1. Compatible draft preserves visibility, active component, and visualization mode
+    const clonedState = selectCreatedDraftInDeveloper(
+      sourceDevState,
+      'human',
+      'my_custom_human',
+      refreshedCatalog
+    );
+    assert.equal(clonedState.selectedModelId, 'my_custom_human');
+    assert.deepEqual(clonedState.visibleComponentIds, ['body']);
+    assert.equal(clonedState.activeComponentId, 'body');
+    assert.equal(clonedState.visualizationMode, 'solid-wireframe');
+    assert.equal(clonedState.showVertices, false);
+    assert.deepEqual(
+      clonedState.componentsByModelId['my_custom_human']?.visibleComponentIds,
+      ['body']
+    );
+
+    // 2. Incompatible component structure reconciles safely to valid draft components
+    const reconciledState = selectCreatedDraftInDeveloper(
+      sourceDevState,
+      'human',
+      'different_structure_draft',
+      refreshedCatalog
+    );
+    assert.equal(reconciledState.selectedModelId, 'different_structure_draft');
+    assert.deepEqual(reconciledState.visibleComponentIds, ['shell']);
+    assert.equal(reconciledState.activeComponentId, 'shell');
+    assert.equal(reconciledState.visualizationMode, 'solid-wireframe');
+    assert.equal(reconciledState.showVertices, false);
+
+    // 3. Camera preservation helper preserves pose for compatible bounds and reframes when bounds differ
+    const bustBounds = {
+      valid: true,
+      min: [-1, -1.5, -1] as [number, number, number],
+      max: [1, 1.5, 1] as [number, number, number],
+      center: [0, 0, 0] as [number, number, number],
+      size: [2, 3, 2] as [number, number, number],
+      radius: Math.hypot(1, 1.5, 1),
+      groundY: -1.5,
+    };
+    const hugeBounds = {
+      valid: true,
+      min: [-10, -10, -10] as [number, number, number],
+      max: [10, 10, 10] as [number, number, number],
+      center: [0, 0, 0] as [number, number, number],
+      size: [20, 20, 20] as [number, number, number],
+      radius: Math.hypot(10, 10, 10),
+      groundY: -10,
+    };
+    assert.equal(shouldPreserveDeveloperCamera(bustBounds, bustBounds, true), true);
+    assert.equal(shouldPreserveDeveloperCamera(bustBounds, bustBounds, false), false);
+    assert.equal(shouldPreserveDeveloperCamera(bustBounds, hugeBounds, true), false);
+    assert.equal(shouldPreserveDeveloperCamera(null, bustBounds, true), false);
+
+    // 4. Verify Viewport3D integrates camera preservation and stale-response protection cleanly
+    const viewportSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/components/Viewport3D.tsx'),
+      'utf8'
+    );
+    assert.match(viewportSrc, /shouldPreserveDeveloperCamera\(/);
+    assert.match(viewportSrc, /devGenerationGuard\.isCurrent\(token,\s*request\.modelId\)/);
   });
 });

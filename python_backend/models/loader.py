@@ -249,26 +249,60 @@ def load_model_definition(
     source_model_version: Optional[str] = None
     source_origin: Optional[str] = None
     source_draft_id: Optional[str] = None
-    if manifest.get("source_model_id") is not None:
+
+    raw_derived_from = manifest.get("derived_from")
+    if raw_derived_from is not None:
+        if not isinstance(raw_derived_from, dict):
+            raise SchemaValidationError(f"{manifest_path}: 'derived_from' must be a mapping.")
+        if raw_derived_from.get("model_id") is not None:
+            try:
+                source_model_id = validate_safe_identifier(
+                    raw_derived_from.get("model_id"), "derived_from.model_id"
+                )
+            except DraftStorageError as exc:
+                raise SchemaValidationError(f"{manifest_path}: {exc}") from exc
+        if raw_derived_from.get("model_version") is not None:
+            try:
+                source_model_version = validate_model_version(
+                    raw_derived_from.get("model_version"), "derived_from.model_version"
+                )
+            except DraftStorageError as exc:
+                raise SchemaValidationError(f"{manifest_path}: {exc}") from exc
+        if raw_derived_from.get("origin") is not None:
+            raw_src_origin = raw_derived_from.get("origin")
+            if not isinstance(raw_src_origin, str) or raw_src_origin.strip() not in VALID_MODEL_ORIGINS:
+                raise SchemaValidationError(
+                    f"{manifest_path}: invalid derived_from.origin {raw_src_origin!r}. Allowed: {list(VALID_MODEL_ORIGINS)}."
+                )
+            source_origin = raw_src_origin.strip()
+        if raw_derived_from.get("draft_id") is not None:
+            try:
+                source_draft_id = validate_safe_identifier(
+                    raw_derived_from.get("draft_id"), "derived_from.draft_id"
+                )
+            except DraftStorageError as exc:
+                raise SchemaValidationError(f"{manifest_path}: {exc}") from exc
+
+    if source_model_id is None and manifest.get("source_model_id") is not None:
         try:
             source_model_id = validate_safe_identifier(manifest.get("source_model_id"), "source_model_id")
         except DraftStorageError as exc:
             raise SchemaValidationError(f"{manifest_path}: {exc}") from exc
-    if manifest.get("source_model_version") is not None:
+    if source_model_version is None and manifest.get("source_model_version") is not None:
         try:
             source_model_version = validate_model_version(
                 manifest.get("source_model_version"), "source_model_version"
             )
         except DraftStorageError as exc:
             raise SchemaValidationError(f"{manifest_path}: {exc}") from exc
-    if manifest.get("source_origin") is not None:
+    if source_origin is None and manifest.get("source_origin") is not None:
         raw_src_origin = manifest.get("source_origin")
         if not isinstance(raw_src_origin, str) or raw_src_origin.strip() not in VALID_MODEL_ORIGINS:
             raise SchemaValidationError(
                 f"{manifest_path}: invalid source_origin {raw_src_origin!r}. Allowed: {list(VALID_MODEL_ORIGINS)}."
             )
         source_origin = raw_src_origin.strip()
-    if manifest.get("source_draft_id") is not None:
+    if source_draft_id is None and manifest.get("source_draft_id") is not None:
         try:
             source_draft_id = validate_safe_identifier(manifest.get("source_draft_id"), "source_draft_id")
         except DraftStorageError as exc:

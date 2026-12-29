@@ -30,6 +30,7 @@ import {
   soloDeveloperComponent,
   toggleDeveloperComponentVisibility,
 } from './workspaces/developer/developerComponents';
+import { selectCreatedDraftInDeveloper } from './workspaces/developer/createDraftWorkflow';
 import {
   DEFAULT_SCULPT_MODEL_ID,
   type ModelCatalogState,
@@ -119,6 +120,7 @@ export default function App() {
   const [cameraView, setCameraView] = useState<CameraViewId>('threeQuarter');
   const [cameraTrigger, setCameraTrigger] = useState(0);
   const [devFrameTrigger, setDevFrameTrigger] = useState(0);
+  const [devPreserveCameraModelId, setDevPreserveCameraModelId] = useState<string | null>(null);
 
   const activeModelId = sculptSelection.selectedModelId;
   const activeSculpt = getActiveSculptCustomization(sculptSelection);
@@ -413,6 +415,7 @@ export default function App() {
 
   const handleSelectDeveloperModel = useCallback(
     (nextModelId: string | null) => {
+      setDevPreserveCameraModelId(null);
       setDeveloperState((prev) => selectDeveloperModel(prev, nextModelId, catalogState));
     },
     [catalogState]
@@ -482,6 +485,7 @@ export default function App() {
   }, []);
 
   // Create an independent user draft in Developer Mode, refresh catalog, and select it
+  // while preserving compatible component visibility, active component, and camera pose,
   // strictly without altering Sculpt workspace selection or customization state.
   const handleCreateDraft = useCallback(
     async (sourceModelId: string, name: string): Promise<CreateDraftResponse> => {
@@ -493,10 +497,15 @@ export default function App() {
         delete copy[created.modelId];
         return copy;
       });
-      setDeveloperState((prev) => selectDeveloperModel(prev, created.modelId, nextCatalog));
+      setDevPreserveCameraModelId(
+        developerModelId === sourceModelId ? created.modelId : null
+      );
+      setDeveloperState((prev) =>
+        selectCreatedDraftInDeveloper(prev, sourceModelId, created.modelId, nextCatalog)
+      );
       return created;
     },
-    [refreshModelCatalog]
+    [developerModelId, refreshModelCatalog]
   );
 
   const handleChangeParam = useCallback(
@@ -974,6 +983,7 @@ export default function App() {
           previewActiveComponentId={developerState.activeComponentId}
           previewComponentError={developerState.componentError}
           previewFrameTrigger={devFrameTrigger}
+          previewPreserveCameraModelId={devPreserveCameraModelId}
           previewVisualizationMode={developerState.visualizationMode}
           previewShowVertices={developerState.showVertices}
           face={face}

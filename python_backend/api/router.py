@@ -27,8 +27,36 @@ from ..services.preset_service import PresetService
 
 _PRESET_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,80}$")
 _MODEL_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+_ABS_POSIX_PATH_RE = re.compile(r"(?<![a-zA-Z0-9_])(?:/[a-zA-Z0-9._-]+){2,}")
+_ABS_WIN_PATH_RE = re.compile(r"[a-zA-Z]:\\(?:[^\s'\":]+\\)*[^\s'\":]+")
 
 DEFAULT_MODEL_ID = "human"
+
+
+def _sanitize_api_error(message: str, fallback: str = "Request failed.") -> str:
+    """Strip absolute internal filesystem paths and stack traces from API error strings."""
+    if not message:
+        return fallback
+    first_line = str(message).splitlines()[0].strip()
+    if not first_line or first_line.startswith("Traceback "):
+        return fallback
+
+    def _basename_posix(match: re.Match[str]) -> str:
+        raw = match.group(0)
+        # Preserve API route paths like /api/models/...
+        if raw.startswith("/api/"):
+            return raw
+        parts = [p for p in raw.split("/") if p]
+        return parts[-1] if parts else "file"
+
+    def _basename_win(match: re.Match[str]) -> str:
+        raw = match.group(0)
+        parts = [p for p in raw.split("\\") if p]
+        return parts[-1] if parts else "file"
+
+    cleaned = _ABS_WIN_PATH_RE.sub(_basename_win, first_line)
+    cleaned = _ABS_POSIX_PATH_RE.sub(_basename_posix, cleaned)
+    return cleaned or fallback
 
 
 class APIRouter:
@@ -96,10 +124,14 @@ class APIRouter:
                     return HTTPStatus.OK, {"presets": self.presets.list_presets(model)}
             except (ModelNotFoundError, FileNotFoundError):
                 return HTTPStatus.NOT_FOUND, {"error": f"Model '{model_id}' not found."}
-            except PermissionError as exc:
-                return HTTPStatus.FORBIDDEN, {"error": f"Permission denied accessing model '{model_id}': {exc}"}
+            except PermissionError:
+                return HTTPStatus.FORBIDDEN, {
+                    "error": f"Permission denied accessing model '{model_id}'."
+                }
             except (YAMLLoadError, SchemaValidationError, ExpressionError, DraftStorageError) as exc:
-                return HTTPStatus.UNPROCESSABLE_ENTITY, {"error": str(exc)}
+                return HTTPStatus.UNPROCESSABLE_ENTITY, {
+                    "error": _sanitize_api_error(str(exc), "Invalid model definition.")
+                }
 
         # Backwards-compatible legacy routes
         if path == "/api/config":
@@ -202,21 +234,35 @@ class APIRouter:
         except (ModelNotFoundError, FileNotFoundError) as exc:
             msg = f"Model '{exc.model_id}' not found." if isinstance(exc, ModelNotFoundError) else "Model not found."
             return HTTPStatus.NOT_FOUND, {"error": msg}
-        except PermissionError as exc:
-            return HTTPStatus.FORBIDDEN, {"error": f"Permission denied: {exc}"}
+        except PermissionError:
+            return HTTPStatus.FORBIDDEN, {
+                "error": "Permission denied while accessing model storage."
+            }
         except DuplicateDraftIdentifierError as exc:
-            return HTTPStatus.CONFLICT, {"error": str(exc)}
+            return HTTPStatus.CONFLICT, {
+                "error": _sanitize_api_error(str(exc), "Draft identifier already exists.")
+            }
         except InvalidDraftNameError as exc:
-            return HTTPStatus.BAD_REQUEST, {"error": str(exc)}
+            return HTTPStatus.BAD_REQUEST, {
+                "error": _sanitize_api_error(str(exc), "Invalid draft name.")
+            }
         except (UnsafeIdentifierError, PathEscapeError) as exc:
-            return HTTPStatus.BAD_REQUEST, {"error": str(exc)}
+            return HTTPStatus.BAD_REQUEST, {
+                "error": _sanitize_api_error(str(exc), "Unsafe identifier or path rejected.")
+            }
         except DraftFilesystemError as exc:
-            return HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)}
+            return HTTPStatus.INTERNAL_SERVER_ERROR, {
+                "error": _sanitize_api_error(str(exc), "Draft storage operation failed.")
+            }
         except PluginNotFoundError as exc:
             msg = str(exc.args[0]) if exc.args else str(exc)
-            return HTTPStatus.BAD_REQUEST, {"error": msg}
+            return HTTPStatus.BAD_REQUEST, {
+                "error": _sanitize_api_error(msg, "Required model plugin is unavailable.")
+            }
         except (ValueError, AttachmentError, SchemaValidationError, YAMLLoadError, ExpressionError, DraftStorageError) as exc:
-            return HTTPStatus.BAD_REQUEST, {"error": str(exc)}
+            return HTTPStatus.BAD_REQUEST, {
+                "error": _sanitize_api_error(str(exc), "Invalid request or model definition.")
+            }
 
     def handle_delete(self, path: str) -> Tuple[int, Dict[str, Any]]:
         parts = [unquote(p) for p in path.strip("/").split("/") if p]

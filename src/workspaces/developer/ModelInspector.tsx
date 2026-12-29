@@ -138,8 +138,16 @@ export default function ModelInspector({
   const status = detail?.status || summary?.status || null;
   const originLabel = formatOriginLabel(detail?.origin ?? summary?.origin);
   const pluginId = detail?.plugin || summary?.plugin || null;
-  const sourceModelId = detail?.sourceModelId ?? summary?.sourceModelId ?? null;
-  const sourceModelVersion = detail?.sourceModelVersion ?? summary?.sourceModelVersion ?? null;
+  const derivedFrom = detail?.derivedFrom ?? summary?.derivedFrom ?? null;
+  const sourceModelId =
+    derivedFrom?.modelId ?? detail?.sourceModelId ?? summary?.sourceModelId ?? null;
+  const sourceModelVersion =
+    derivedFrom?.modelVersion ??
+    detail?.sourceModelVersion ??
+    summary?.sourceModelVersion ??
+    null;
+  const sourceDraftId =
+    derivedFrom?.draftId ?? detail?.sourceDraftId ?? summary?.sourceDraftId ?? null;
 
   const components: ComponentDescriptorSchema[] =
     detail?.components && detail.components.length > 0
@@ -260,6 +268,7 @@ export default function ModelInspector({
                 <dt className="text-[#8c93a0]">Based on</dt>
                 <dd className="font-mono text-[#cfd4de] truncate">
                   {sourceModelVersion ? `${sourceModelId} · v${sourceModelVersion}` : sourceModelId}
+                  {sourceDraftId ? ` (${sourceDraftId})` : ''}
                 </dd>
               </div>
             )}

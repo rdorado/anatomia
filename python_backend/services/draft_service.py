@@ -102,14 +102,12 @@ def _slugify_name(name: str, fallback_source_id: str) -> str:
     return slug
 
 
-def _derive_draft_version(source_version: str) -> str:
-    """Derive a clean semantic draft version such as '1.0.0-draft.1'."""
-    base = source_version.split("+", 1)[0].split("-", 1)[0].strip()
-    candidate = f"{base}-draft.1"
+def _preserve_source_version(source_version: str) -> str:
+    """Preserve the source model's semantic version on the newly cloned draft."""
     try:
-        return validate_model_version(candidate, "model_version")
+        return validate_model_version(source_version, "model_version")
     except DraftStorageError:
-        return "0.1.0-draft.1"
+        return "0.1.0"
 
 
 def _read_confined_source_text(
@@ -135,7 +133,9 @@ def _read_confined_source_text(
     except PermissionError:
         raise
     except OSError as exc:
-        raise DraftFilesystemError(f"Unable to read source {label}: {exc}") from exc
+        raise DraftFilesystemError(
+            f"Unable to read source {label}: {exc.strerror or 'I/O error'}."
+        ) from exc
 
 
 def _write_staged_text(stage_dir: Path, rel_path: Path, content: str, *, label: str) -> Path:
@@ -166,7 +166,9 @@ def _write_staged_text(stage_dir: Path, rel_path: Path, content: str, *, label: 
     except PermissionError:
         raise
     except OSError as exc:
-        raise DraftFilesystemError(f"Unable to write staged {label}: {exc}") from exc
+        raise DraftFilesystemError(
+            f"Unable to write staged {label}: {exc.strerror or 'I/O error'}."
+        ) from exc
     return resolved
 
 
@@ -382,11 +384,18 @@ class DraftService:
             )
 
             now_iso = utc_now_iso()
-            draft_version = _derive_draft_version(source_model.model_version)
+            draft_version = _preserve_source_version(source_model.model_version)
 
             # 5. Prepare updated manifest preserving capabilities, modes, resolutions, plugins, etc.
             new_manifest: Dict[str, Any] = dict(raw_manifest)
             new_manifest.pop("name", None)
+            for legacy_key in (
+                "source_model_id",
+                "source_model_version",
+                "source_origin",
+                "source_draft_id",
+            ):
+                new_manifest.pop(legacy_key, None)
             new_manifest["schema_version"] = source_model.schema_version
             new_manifest["draft_id"] = draft_id
             new_manifest["model_id"] = new_model_id
@@ -399,13 +408,15 @@ class DraftService:
             new_manifest["plugin"] = source_model.plugin
             new_manifest["created_at"] = now_iso
             new_manifest["updated_at"] = now_iso
-            new_manifest["source_model_id"] = source_model.model_id
-            new_manifest["source_model_version"] = source_model.model_version
-            new_manifest["source_origin"] = source_model.origin
+
+            derived_from: Dict[str, Any] = {
+                "model_id": source_model.model_id,
+                "model_version": source_model.model_version,
+                "origin": source_model.origin,
+            }
             if source_model.draft_id is not None:
-                new_manifest["source_draft_id"] = source_model.draft_id
-            else:
-                new_manifest.pop("source_draft_id", None)
+                derived_from["draft_id"] = source_model.draft_id
+            new_manifest["derived_from"] = derived_from
             new_manifest["components"] = [rel.as_posix() for rel in component_rel_paths]
 
             # Pre-read required and optional definition files from source before staging
@@ -509,12 +520,24 @@ class DraftService:
                 YAMLLoadError,
             ):
                 raise
-            except (DraftStorageError, OSError) as exc:
+            except OSError as exc:
+                raise DraftFilesystemError(
+                    f"Failed to persist draft '{draft_id}': {exc.strerror or 'storage error'}."
+                ) from exc
+            except DraftStorageError as exc:
                 raise DraftFilesystemError(f"Failed to persist draft '{draft_id}': {exc}") from exc
 
             # Refresh loader cache so catalog & detail queries immediately reflect the new draft
             self._loader.clear_cache()
             created = validated_holder[0]
+
+            derived_from_json: Dict[str, Any] = {
+                "modelId": created.source_model_id,
+                "modelVersion": created.source_model_version,
+                "origin": created.source_origin,
+            }
+            if created.source_draft_id is not None:
+                derived_from_json["draftId"] = created.source_draft_id
 
             response: Dict[str, Any] = {
                 "draftId": created.draft_id,
@@ -527,6 +550,7 @@ class DraftService:
                 "origin": created.origin,
                 "createdAt": created.created_at,
                 "updatedAt": created.updated_at,
+                "derivedFrom": derived_from_json,
                 "sourceModelId": created.source_model_id,
                 "sourceModelVersion": created.source_model_version,
                 "sourceOrigin": created.source_origin,

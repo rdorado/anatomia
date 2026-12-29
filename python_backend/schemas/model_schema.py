@@ -216,6 +216,14 @@ class ModelDefinition:
             summary["updatedAt"] = self.updated_at
         if self.source_model_id is not None:
             summary["sourceModelId"] = self.source_model_id
+            derived_from: Dict[str, Any] = {"modelId": self.source_model_id}
+            if self.source_model_version is not None:
+                derived_from["modelVersion"] = self.source_model_version
+            if self.source_origin is not None:
+                derived_from["origin"] = self.source_origin
+            if self.source_draft_id is not None:
+                derived_from["draftId"] = self.source_draft_id
+            summary["derivedFrom"] = derived_from
         if self.source_model_version is not None:
             summary["sourceModelVersion"] = self.source_model_version
         if self.source_origin is not None:

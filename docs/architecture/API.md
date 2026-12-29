@@ -58,7 +58,7 @@ Optional query parameters:
 - `publishedOnly`: `true`, `1`, or `yes` to return only published models.
 
 **Response body:**
-- `models`: array of canonical `ModelSummary` objects discovered from packaged `data/models/` first and user-defined `ANATOMIA_DATA_DIR/models/drafts/` second. Includes all existing fields (`schemaVersion`, `modelId`, `modelVersion`, `family`, `variation`, `label`, `description`, `plugin`, `coordinateSystem`, `capabilities`, `resolutions`, `modes`, `componentIds`) plus `name`, `status` (`published` | `draft` | `deprecated`), `origin` (`"packaged"` | `"user-defined"`), `available` (`true`), `components` (full component metadata descriptors), and for user-defined drafts: `draftId`, `createdAt`, `updatedAt`, plus optional provenance fields (`sourceModelId`, `sourceModelVersion`, `sourceOrigin`, `sourceDraftId`).
+- `models`: array of canonical `ModelSummary` objects discovered from packaged `data/models/` first and user-defined `ANATOMIA_DATA_DIR/models/drafts/` second. Includes all existing fields (`schemaVersion`, `modelId`, `modelVersion`, `family`, `variation`, `label`, `description`, `plugin`, `coordinateSystem`, `capabilities`, `resolutions`, `modes`, `componentIds`) plus `name`, `status` (`published` | `draft` | `deprecated`), `origin` (`"packaged"` | `"user-defined"`), `available` (`true`), `components` (full component metadata descriptors), and for user-defined drafts: `draftId`, `createdAt`, `updatedAt`, plus optional structured `derivedFrom` (`{ modelId, modelVersion?, origin?, draftId? }`) and flat `sourceModelId`/`sourceModelVersion`/`sourceOrigin`/`sourceDraftId` provenance fields.
 - `errors`: array of controlled `ModelCatalogError` objects (`{ modelId, code, error, origin? }`) isolating broken packaged or draft entries without failing the catalog or `/api/health`. Error codes: `duplicate_model_id`, `plugin_unavailable`, `invalid_model`, `storage_error`.
 
 ### `POST /api/models/{id}/drafts`
@@ -76,7 +76,7 @@ Creates an independent validated draft copy from an existing packaged model or u
 {
   "draftId": "draft_my_custom_human",
   "modelId": "my_custom_human",
-  "modelVersion": "1.0.0-draft.1",
+  "modelVersion": "1.0.0",
   "schemaVersion": "1.0",
   "name": "My Custom Human",
   "label": "My Custom Human",
@@ -84,12 +84,17 @@ Creates an independent validated draft copy from an existing packaged model or u
   "origin": "user-defined",
   "createdAt": "2026-12-28T15:00:00Z",
   "updatedAt": "2026-12-28T15:00:00Z",
+  "derivedFrom": {
+    "modelId": "human",
+    "modelVersion": "1.0.0",
+    "origin": "packaged"
+  },
   "sourceModelId": "human",
   "sourceModelVersion": "1.0.0",
   "sourceOrigin": "packaged"
 }
 ```
-When cloned from an existing user-defined draft, `sourceOrigin` is `"user-defined"` and `sourceDraftId` is included. Controlled errors: `400` (invalid `name`, invalid source ID, unsafe path/symlink, invalid source definition, or unavailable plugin), `403` (permission denied), `404` (source model not found), `409` (explicit duplicate identifier), `500` (atomic staging/filesystem write failure, rolled back cleanly).
+When cloned from an existing user-defined draft, `derivedFrom.origin` (`sourceOrigin`) is `"user-defined"` and `derivedFrom.draftId` (`sourceDraftId`) is included. Provenance is purely informational with zero runtime dependency on the source model. Controlled errors never expose internal filesystem paths or stack traces: `400` (invalid `name`, invalid source ID, unsafe path/symlink, invalid source definition, or unavailable plugin), `403` (permission denied), `404` (source model not found), `409` (explicit duplicate identifier), `500` (atomic staging/filesystem write failure, rolled back cleanly).
 
 ### `POST /api/models/{id}/generate`
 **Request body:**

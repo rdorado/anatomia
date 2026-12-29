@@ -439,13 +439,22 @@ export function selectDeveloperModel(
   catalogState: ModelCatalogState
 ): DeveloperWorkspaceState {
   if (rawModelId === null) {
-    if (state.selectedModelId === null && state.selectionError === null) {
+    if (
+      state.selectedModelId === null &&
+      state.selectionError === null &&
+      state.visibleComponentIds.length === 0 &&
+      state.activeComponentId === null &&
+      state.componentError === null
+    ) {
       return state;
     }
     return {
       ...state,
       selectedModelId: null,
       selectionError: null,
+      visibleComponentIds: [],
+      activeComponentId: null,
+      componentError: null,
     };
   }
 
@@ -477,10 +486,14 @@ export function selectDeveloperModel(
     return state.selectionError ? { ...state, selectionError: null } : state;
   }
 
+  const savedComponents = state.componentsByModelId[modelId];
   return {
     ...state,
     selectedModelId: modelId,
     selectionError: null,
+    visibleComponentIds: savedComponents ? [...savedComponents.visibleComponentIds] : [],
+    activeComponentId: savedComponents ? savedComponents.activeComponentId : null,
+    componentError: savedComponents ? savedComponents.componentError : null,
   };
 }
 

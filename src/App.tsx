@@ -16,8 +16,20 @@ import SculptWorkspace from './workspaces/sculpt/SculptWorkspace';
 import DeveloperWorkspace from './workspaces/developer/DeveloperWorkspace';
 import {
   createInitialDeveloperState,
+  setDeveloperVisualizationMode,
+  toggleDeveloperShowVertices,
   type DeveloperWorkspaceState,
 } from './workspaces/developer/DeveloperWorkspaceState';
+import type { DeveloperVisualizationMode } from './workspaces/developer/developerTopology';
+import {
+  discoverModelComponents,
+  hideAllDeveloperComponents,
+  reconcileDeveloperComponentsForModel,
+  setDeveloperActiveComponent,
+  showAllDeveloperComponents,
+  soloDeveloperComponent,
+  toggleDeveloperComponentVisibility,
+} from './workspaces/developer/developerComponents';
 import {
   DEFAULT_SCULPT_MODEL_ID,
   type ModelCatalogState,
@@ -106,6 +118,7 @@ export default function App() {
   const [exportOpen, setExportOpen] = useState(false);
   const [cameraView, setCameraView] = useState<CameraViewId>('threeQuarter');
   const [cameraTrigger, setCameraTrigger] = useState(0);
+  const [devFrameTrigger, setDevFrameTrigger] = useState(0);
 
   const activeModelId = sculptSelection.selectedModelId;
   const activeSculpt = getActiveSculptCustomization(sculptSelection);
@@ -329,6 +342,14 @@ export default function App() {
     };
   }, [developerModelId, developerDetailsById, catalogState.errors]);
 
+  // Reconcile Developer Mode component visibility & active target whenever model detail loads
+  useEffect(() => {
+    if (!developerModelDetail) return;
+    setDeveloperState((prev) =>
+      reconcileDeveloperComponentsForModel(prev, developerModelDetail)
+    );
+  }, [developerModelDetail]);
+
   // Coalesce continuous slider drags into a single undo snapshot scoped to active model
   const dragSnapshotTimer = useRef<number | null>(null);
   const charRef = useRef<{ modelId: string } & SculptHistorySnapshot>({
@@ -396,6 +417,69 @@ export default function App() {
     },
     [catalogState]
   );
+
+  // Isolated Developer Mode component visibility & active target handlers
+  const getCurrentDeveloperComponents = useCallback(() => {
+    const summary = developerModelId
+      ? catalogState.models.find((m) => m.modelId === developerModelId) ?? null
+      : null;
+    return discoverModelComponents(developerModelDetail, summary);
+  }, [catalogState.models, developerModelDetail, developerModelId]);
+
+  const handleToggleDeveloperComponentVisibility = useCallback(
+    (componentId: string) => {
+      const components = getCurrentDeveloperComponents();
+      setDeveloperState((prev) =>
+        toggleDeveloperComponentVisibility(prev, componentId, components)
+      );
+    },
+    [getCurrentDeveloperComponents]
+  );
+
+  const handleShowAllDeveloperComponents = useCallback(() => {
+    const components = getCurrentDeveloperComponents();
+    setDeveloperState((prev) => showAllDeveloperComponents(prev, components));
+  }, [getCurrentDeveloperComponents]);
+
+  const handleHideAllDeveloperComponents = useCallback(() => {
+    const components = getCurrentDeveloperComponents();
+    setDeveloperState((prev) => hideAllDeveloperComponents(prev, components));
+  }, [getCurrentDeveloperComponents]);
+
+  const handleSoloDeveloperComponent = useCallback(
+    (componentId: string) => {
+      const components = getCurrentDeveloperComponents();
+      setDeveloperState((prev) =>
+        soloDeveloperComponent(prev, componentId, components)
+      );
+    },
+    [getCurrentDeveloperComponents]
+  );
+
+  const handleSelectDeveloperActiveComponent = useCallback(
+    (componentId: string) => {
+      const components = getCurrentDeveloperComponents();
+      setDeveloperState((prev) =>
+        setDeveloperActiveComponent(prev, componentId, components)
+      );
+    },
+    [getCurrentDeveloperComponents]
+  );
+
+  const handleReframeDeveloperPreview = useCallback(() => {
+    setDevFrameTrigger((n) => n + 1);
+  }, []);
+
+  const handleChangeDeveloperVisualizationMode = useCallback(
+    (mode: DeveloperVisualizationMode) => {
+      setDeveloperState((prev) => setDeveloperVisualizationMode(prev, mode));
+    },
+    []
+  );
+
+  const handleToggleDeveloperShowVertices = useCallback(() => {
+    setDeveloperState((prev) => toggleDeveloperShowVertices(prev));
+  }, []);
 
   // Create an independent user draft in Developer Mode, refresh catalog, and select it
   // strictly without altering Sculpt workspace selection or customization state.
@@ -883,6 +967,15 @@ export default function App() {
           modelId={activeModelId}
           modelDetail={modelDetail}
           selectionError={activeModelSelectionError}
+          previewModelId={developerModelId}
+          previewModelDetail={developerModelDetail}
+          previewSelectionError={developerState.selectionError}
+          previewVisibleComponentIds={developerState.visibleComponentIds}
+          previewActiveComponentId={developerState.activeComponentId}
+          previewComponentError={developerState.componentError}
+          previewFrameTrigger={devFrameTrigger}
+          previewVisualizationMode={developerState.visualizationMode}
+          previewShowVertices={developerState.showVertices}
           face={face}
           body={body}
           extraValues={extraValues}
@@ -1011,6 +1104,14 @@ export default function App() {
             selectedModelError={developerDetailError}
             onSelectModel={handleSelectDeveloperModel}
             onCreateDraft={handleCreateDraft}
+            onToggleComponentVisibility={handleToggleDeveloperComponentVisibility}
+            onShowAllComponents={handleShowAllDeveloperComponents}
+            onHideAllComponents={handleHideAllDeveloperComponents}
+            onSoloComponent={handleSoloDeveloperComponent}
+            onSelectActiveComponent={handleSelectDeveloperActiveComponent}
+            onReframePreview={handleReframeDeveloperPreview}
+            onChangeVisualizationMode={handleChangeDeveloperVisualizationMode}
+            onToggleShowVertices={handleToggleDeveloperShowVertices}
             onUpdateState={setDeveloperState}
           />
         }

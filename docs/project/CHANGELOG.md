@@ -2,6 +2,36 @@
 
 > **Git history notice:** This workspace does not contain a `.git` repository (`git log` returns `fatal: not a git repository`). No historical commits or release dates can be reconstructed from Git. Entries below reflect only changes directly evidenced by the current codebase and documentation.
 
+## [Developer Mode Topology Visualization Controls] — 2026-12-28
+
+### Added
+- Pure topology visualization module `src/workspaces/developer/developerTopology.ts` implementing the 4 Developer Mode display modes (`solid`, `wireframe`, `wireframe-vertices` [default], `solid-wireframe`), `resolveVisualizationVisibility()`, `resolveVertexPointSize()`, `summarizeTopologyParts()`, and `buildTopologyEdgeGeometry()` (deduplicated topology edges including internal triangulation edges across indexed, non-indexed, sphere primitive, and empty `BufferGeometry` inputs while reusing the source `position` `BufferAttribute` directly and safely detaching it prior to index-buffer disposal).
+- Preserved `visualizationMode` (default `'wireframe-vertices'`) and `showVertices` (default `true`) state and pure reducers (`setDeveloperVisualizationMode`, `setDeveloperShowVertices`, `toggleDeveloperShowVertices`) in `src/workspaces/developer/DeveloperWorkspaceState.ts` independent from active component, component visibility, and Sculpt Mode state.
+- Compact visualization mode selector (`Display`) and `Hide/Show Vertices` toggle in `src/workspaces/developer/DeveloperToolbar.tsx` (while keeping all planned editing tools disabled) wired through `DeveloperWorkspace.tsx` and `src/App.tsx`.
+- Isolated Developer Mode topology rendering (`THREE.LineSegments` + `THREE.Points` with `polygonOffset` solid materials, shared sphere-primitive edge topology, component transform parity, adaptive high-resolution point sizing, and full disposal on cleanup) in `src/components/Viewport3D.tsx` without rebuilding topology on camera movement or affecting Sculpt Mode.
+- Automated tests in `tests/frontend/developer_topology.test.ts` (11 tests; 87 frontend, 69 backend, 2 E2E total) plus updated `tests/frontend/workspaces.test.ts`.
+
+### Unchanged
+- Sculpt Mode rendering, camera presets, and state; `data/models/human/` and `baseline.json` (11/11 regression cases SHA-256 identical); no geometry selection or mesh editing implemented yet.
+
+---
+
+## [ANAT-222A — Developer Mode Component Selection and Preview] — 2026-12-28
+
+### Added
+- Model-independent Developer Mode component discovery, transitive dependency planning, and state management in `src/workspaces/developer/developerComponents.ts` (`discoverModelComponents`, `getDefaultVisibleComponentIds`, `getDefaultActiveComponentId`, `resolveComponentGenerationPlan`, `reconcileDeveloperComponentsForModel`, `setDeveloperVisibleComponents`, `toggleDeveloperComponentVisibility`, `showAllDeveloperComponents`, `hideAllDeveloperComponents`, `soloDeveloperComponent`, `setDeveloperActiveComponent`) with zero hardcoded human component names.
+- Extended `DeveloperWorkspaceState` (`src/workspaces/developer/DeveloperWorkspaceState.ts`) and `selectDeveloperModel()` (`src/workspaces/modelSelectionState.ts`) with isolated per-model `visibleComponentIds`, `activeComponentId`, `componentError`, and `componentsByModelId` preserved across model and workspace switches.
+- Metadata-driven `ComponentSelectorPanel` (`src/workspaces/developer/ComponentSelectorPanel.tsx`) integrated into `DeveloperWorkspace.tsx` (while keeping `ModelInspector.tsx` strictly read-only) with **Show All**, **Hide All**, **Frame**, per-component visibility toggles, single-click **Only** soloing, independent `activeComponentId` targeting, dependency metadata, hidden-dependency `"Resolved internally"` cues, and actionable loading/empty/error alerts.
+- Upgraded `src/workspaces/developer/developerPreview.ts` and `src/components/Viewport3D.tsx` for visible-only bounds computation (`computeVisibleDeveloperBounds()`), pure bounds-based framing (`computeDeveloperCameraPose()`), missing component geometry validation (`validateVisibleComponentsPresent()`), hidden upstream dependency exclusion (e.g., generating `head` internally for `neck_base` when previewing `body` only while keeping `head` hidden and excluded from bounds), subtle active-component highlight materials (`devActivePrimaryMat`/`devActiveHairMat`), instant cache-hit toggling for identical dependency closures (Full character ↔ Body only), and stale async protection (`devAbort` + `devGenerationGuard`).
+- Strict unknown-component validation in `python_backend/services/generation_service.py` (`GenerationService._resolve_components()`) raising `ValueError` (HTTP `400`) when unknown component IDs are requested instead of silently falling back to defaults.
+- Automated tests: `tests/frontend/developer_components.test.ts` (10 tests; 75 total frontend tests) and `python_backend/tests/test_developer_component_preview.py` (3 tests; 69 total backend tests, 2 E2E).
+- Documentation updated: `DEVELOPER_MODE.md`, `FRONTEND.md`, `GENERATION_PIPELINE.md`, `CURRENT_STATUS.md`, and `CHANGELOG.md`.
+
+### Unchanged
+- `data/models/human/`, procedural human geometry algorithms, `baseline.json` (11/11 regression cases SHA-256 identical), Sculpt Mode rendering/state, and `ModelInspector.tsx` read-only contract. No geometry editing, mesh selection, semantic regions, bindings, deformers, draft metadata editing (ANAT-223), or publishing introduced.
+
+---
+
 ## [ANAT-222 — Create Draft from Existing Model] — 2026-12-28
 
 ### Added

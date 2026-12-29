@@ -13,9 +13,15 @@ import {
   type WorkspaceId,
 } from '../../src/workspaces/WorkspaceTypes';
 import { createInitialDeveloperState } from '../../src/workspaces/developer/DeveloperWorkspaceState';
+import {
+  buildDeveloperPreviewCacheKey,
+  buildDeveloperPreviewRequest,
+  computeDeveloperCameraPose,
+} from '../../src/workspaces/developer/developerPreview';
 import DeveloperToolbar from '../../src/workspaces/developer/DeveloperToolbar';
 import DeveloperWorkspace from '../../src/workspaces/developer/DeveloperWorkspace';
 import SculptWorkspace from '../../src/workspaces/sculpt/SculptWorkspace';
+import type { ModelDetail } from '../../src/api/backendClient';
 import {
   DEFAULT_BODY_PARAMS,
   DEFAULT_FACE_PARAMS,
@@ -150,9 +156,158 @@ describe('Workspace defaults, navigation, and shared viewport configuration', ()
     assert.match(fnBody, /characterGroup\.visible = !isDev/);
     assert.match(fnBody, /floorGroup\.visible = !isDev/);
     assert.match(fnBody, /devHelpersGroup\.visible = isDev/);
+    assert.match(fnBody, /developerPreviewGroup\.visible = isDev/);
     assert.doesNotMatch(fnBody, /rebuildGeometry/);
     assert.doesNotMatch(fnBody, /updateAppearance/);
     assert.doesNotMatch(fnBody, /fetch\(/);
+  });
+
+  it('builds isolated Developer Mode 3D preview requests, camera poses, and viewport caption', () => {
+    const draftDetail: ModelDetail = {
+      schemaVersion: '1.0',
+      modelId: 'human_draft',
+      modelVersion: '1.0.0-draft.1',
+      family: 'human',
+      name: 'Human Draft',
+      label: 'Human Draft',
+      description: 'Draft human model',
+      status: 'draft',
+      available: true,
+      origin: 'user-defined',
+      plugin: 'human',
+      coordinateSystem: {
+        units: 'studio_meters',
+        upAxis: 'Y',
+        forwardAxis: '+Z',
+        rightAxis: '+X',
+        handedness: 'right',
+      },
+      capabilities: { lipTint: true },
+      resolutions: ['low', 'medium', 'high'],
+      modes: [],
+      componentIds: ['head', 'body'],
+      components: [
+        {
+          id: 'head',
+          label: 'Head',
+          plugin: 'human.head',
+          optional: false,
+          defaultEnabled: true,
+          dependencies: [],
+          meshes: ['bust'],
+          capabilities: {},
+          attachments: [],
+          parameterGroups: ['face'],
+        },
+        {
+          id: 'body',
+          label: 'Body',
+          plugin: 'human.body',
+          optional: true,
+          defaultEnabled: false,
+          dependencies: ['head'],
+          meshes: ['torso'],
+          capabilities: {},
+          attachments: [],
+          parameterGroups: ['body'],
+        },
+      ],
+      categories: [],
+      parameters: [
+        {
+          id: 'gender',
+          label: 'Gender',
+          scope: 'component',
+          group: 'face',
+          category: 'identity',
+          component: 'head',
+          affectsComponents: ['head'],
+          order: 1,
+          type: 'float',
+          default: 0.25,
+          min: -1,
+          max: 1,
+          step: 0.01,
+        },
+      ],
+      materials: {
+        finishes: [],
+        skinTones: [],
+        irisColors: [],
+        hairColors: [],
+        lipColors: [],
+      },
+      presets: [],
+    };
+
+    assert.equal(buildDeveloperPreviewRequest(null, draftDetail), null);
+    assert.equal(buildDeveloperPreviewRequest('other_model', draftDetail), null);
+
+    const req = buildDeveloperPreviewRequest('human_draft', draftDetail);
+    assert.ok(req);
+    assert.equal(req.modelId, 'human_draft');
+    assert.equal(req.resolution, 'medium');
+    assert.deepEqual(req.components, ['head']);
+    assert.equal(req.includeBody, false);
+    assert.equal(req.values.gender, 0.25);
+    assert.ok(buildDeveloperPreviewCacheKey(req).includes('human_draft'));
+
+    const bustPose = computeDeveloperCameraPose(
+      {
+        valid: true,
+        min: [-1, -1.5, -1],
+        max: [1, 1.5, 1],
+        center: [0, 0, 0],
+        size: [2, 3, 2],
+        radius: Math.hypot(1, 1.5, 1),
+        groundY: -1.5,
+      },
+      34,
+      16 / 9
+    );
+    const bodyPose = computeDeveloperCameraPose(
+      {
+        valid: true,
+        min: [-3, -13.6, -2],
+        max: [3, -1.0, 2],
+        center: [0, -7.3, 0],
+        size: [6, 12.6, 4],
+        radius: Math.hypot(3, 6.3, 2),
+        groundY: -13.6,
+      },
+      34,
+      16 / 9
+    );
+    const customPose = computeDeveloperCameraPose(
+      {
+        valid: true,
+        min: [-2, 0, -2],
+        max: [2, 6, 2],
+        center: [0, 3, 0],
+        size: [4, 6, 4],
+        radius: Math.hypot(2, 3, 2),
+        groundY: 0,
+      },
+      34,
+      16 / 9
+    );
+    assert.ok(bustPose.pos.every(Number.isFinite));
+    assert.ok(bodyPose.distance > bustPose.distance);
+    assert.ok(customPose.pos.every(Number.isFinite));
+    assert.ok(customPose.target.every(Number.isFinite));
+
+    const previewWsHtml = renderToStaticMarkup(
+      React.createElement(DeveloperWorkspace, {
+        state: {
+          ...createInitialDeveloperState(),
+          selectedModelId: 'human_draft',
+        },
+        catalogModels: [draftDetail],
+        selectedModelDetail: draftDetail,
+      })
+    );
+    assert.match(previewWsHtml, /Previewing: Human Draft/);
+    assert.match(previewWsHtml, /Read-only 3D model preview\./);
   });
 });
 
@@ -209,6 +364,12 @@ describe('Workspace state preservation and isolation', () => {
       selectionError: null,
       selectedDocumentId: null,
       isDirty: false,
+      visibleComponentIds: [],
+      activeComponentId: null,
+      componentError: null,
+      componentsByModelId: {},
+      visualizationMode: 'wireframe-vertices',
+      showVertices: true,
     });
     assert.notEqual(s1, s2);
 
@@ -233,13 +394,18 @@ describe('Workspace state preservation and isolation', () => {
     assert.match(toolbarHtml, /Developer Mode/);
     assert.match(toolbarHtml, /not implemented yet/i);
 
-    // Every button inside DeveloperToolbar must be disabled (no fake clickable tools)
-    const buttons = toolbarHtml.match(/<button\b[^>]*>/g) ?? [];
-    assert.ok(buttons.length >= 6, 'expected planned tool slots in toolbar');
-    for (const btn of buttons) {
+    // Every planned editing tool button inside DeveloperToolbar must remain disabled
+    const plannedButtons =
+      toolbarHtml.match(/<button\b[^>]*data-planned-tool="true"[^>]*>/g) ?? [];
+    assert.ok(plannedButtons.length >= 6, 'expected planned tool slots in toolbar');
+    for (const btn of plannedButtons) {
       assert.match(btn, /\bdisabled=""/);
       assert.match(btn, /aria-disabled="true"/);
     }
+
+    // Topology visualization controls are interactive and default to Wireframe + Vertices
+    assert.match(toolbarHtml, /id="developer-visualization-mode"/);
+    assert.match(toolbarHtml, /option value="wireframe-vertices"[^>]*selected=""/);
 
     const wsHtml = renderToStaticMarkup(
       React.createElement(DeveloperWorkspace, { state: createInitialDeveloperState() })

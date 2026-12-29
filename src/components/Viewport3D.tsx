@@ -38,11 +38,30 @@ import {
 } from '../workspaces/sculpt/modelGeneration';
 import {
   type ModelBoundsSummary,
+  type ViewportClipAndLightRange,
   computeBoundsCameraPose,
   computeDecodedModelBounds,
   computeViewportClipAndLightRange,
 } from '../workspaces/sculpt/cameraFraming';
-import type { ModelSelectionError } from '../workspaces/modelSelectionState';
+import {
+  type ModelSelectionError,
+  createDefaultAppearance,
+} from '../workspaces/modelSelectionState';
+import {
+  buildDeveloperPreviewCacheKey,
+  buildDeveloperPreviewRequest,
+  computeDeveloperCameraPose,
+  computeVisibleDeveloperBounds,
+  isDeveloperPartVisible,
+  validateVisibleComponentsPresent,
+} from '../workspaces/developer/developerPreview';
+import {
+  DEFAULT_DEVELOPER_VISUALIZATION_MODE,
+  buildTopologyEdgeGeometry,
+  resolveVertexPointSize,
+  resolveVisualizationVisibility,
+  type DeveloperVisualizationMode,
+} from '../workspaces/developer/developerTopology';
 
 import {
   DEFAULT_SCULPT_VIEWPORT_CONFIG,
@@ -59,6 +78,15 @@ interface Viewport3DProps {
   modelId?: string;
   modelDetail?: ModelDetail | null;
   selectionError?: ModelSelectionError | null;
+  previewModelId?: string | null;
+  previewModelDetail?: ModelDetail | null;
+  previewSelectionError?: ModelSelectionError | null;
+  previewVisibleComponentIds?: readonly string[];
+  previewActiveComponentId?: string | null;
+  previewComponentError?: string | null;
+  previewFrameTrigger?: number;
+  previewVisualizationMode?: DeveloperVisualizationMode;
+  previewShowVertices?: boolean;
   face: FaceParams;
   body: BodyParams;
   extraValues?: Record<string, ModelParameterValue>;
@@ -118,6 +146,15 @@ export default function Viewport3D({
   modelId = 'human',
   modelDetail = null,
   selectionError = null,
+  previewModelId = null,
+  previewModelDetail = null,
+  previewSelectionError = null,
+  previewVisibleComponentIds = [],
+  previewActiveComponentId = null,
+  previewComponentError = null,
+  previewFrameTrigger = 0,
+  previewVisualizationMode = DEFAULT_DEVELOPER_VISUALIZATION_MODE,
+  previewShowVertices = true,
   face,
   body,
   extraValues,
@@ -133,9 +170,14 @@ export default function Viewport3D({
   const mountRef = useRef<HTMLDivElement | null>(null);
   const [contextLost, setContextLost] = useState(false);
   const [backendError, setBackendError] = useState<string | null>(null);
+  const [developerPreviewError, setDeveloperPreviewError] = useState<string | null>(null);
 
   const apiRef = useRef<{
     rebuildGeometry: (immediate?: boolean) => void;
+    syncDeveloperPreview: () => void;
+    syncDeveloperActiveHighlight: () => void;
+    syncDeveloperVisualization: () => void;
+    reframeDeveloperPreview: () => void;
     updateAppearance: (app: MaterialAppearance) => void;
     setCameraPreset: (view: CameraViewId, isDockOpen: boolean, isBody: boolean) => void;
     setDockOffset: (isDockOpen: boolean, isBody: boolean) => void;
@@ -149,6 +191,14 @@ export default function Viewport3D({
     modelId,
     modelDetail,
     selectionError,
+    previewModelId,
+    previewModelDetail,
+    previewSelectionError,
+    previewVisibleComponentIds,
+    previewActiveComponentId,
+    previewComponentError,
+    previewVisualizationMode,
+    previewShowVertices,
     face,
     body,
     extraValues,
@@ -163,6 +213,14 @@ export default function Viewport3D({
     modelId,
     modelDetail,
     selectionError,
+    previewModelId,
+    previewModelDetail,
+    previewSelectionError,
+    previewVisibleComponentIds,
+    previewActiveComponentId,
+    previewComponentError,
+    previewVisualizationMode,
+    previewShowVertices,
     face,
     body,
     extraValues,
@@ -320,13 +378,17 @@ export default function Viewport3D({
     const characterGroup = new THREE.Group();
     scene.add(characterGroup);
 
-    // Developer Mode reference helpers (grid & origin axes; read-only, no selection)
+    // Developer Mode reference helpers & isolated read-only preview group
     const devHelpersGroup = new THREE.Group();
     const devGrid = new THREE.GridHelper(12, 12, '#3d4452', '#242832');
     const devAxes = new THREE.AxesHelper(2.2);
     devHelpersGroup.add(devGrid, devAxes);
     devHelpersGroup.visible = false;
     scene.add(devHelpersGroup);
+
+    const developerPreviewGroup = new THREE.Group();
+    developerPreviewGroup.visible = false;
+    scene.add(developerPreviewGroup);
 
     let currentWorkspace: WorkspaceId = 'sculpt';
     const cameraStates: Record<WorkspaceId, { pos: THREE.Vector3; target: THREE.Vector3 }> = {
@@ -364,6 +426,7 @@ export default function Viewport3D({
 
     const eyeBaseGeo = new THREE.SphereGeometry(1, 28, 28);
     eyeBaseGeo.rotateY(-Math.PI / 2);
+    const eyeBaseTopology = buildTopologyEdgeGeometry(eyeBaseGeo);
 
     interface RenderedPartEntry {
       part: DecodedComponentMeshPart;
@@ -373,12 +436,106 @@ export default function Viewport3D({
       ownsGeometry: boolean;
     }
 
+    interface DevRenderedPartEntry {
+      part: DecodedComponentMeshPart;
+      materialSlot: ViewportMaterialSlot;
+      mesh: THREE.Mesh;
+      edgeLines?: THREE.LineSegments;
+      vertexPoints?: THREE.Points;
+      vertexCount: number;
+      edgeCount: number;
+      ownsGeometry: boolean;
+      disposeEdgeGeometry?: () => void;
+    }
+
+    // Dedicated neutral studio materials for Developer Mode preview (isolated from Sculpt)
+    const devDefaultAppearance = createDefaultAppearance();
+    const devEyeTex = createEyeTexture(devDefaultAppearance.irisColor, maxAniso);
+    const devPrimaryMat = createHeadMaterial(
+      devDefaultAppearance.finish,
+      devDefaultAppearance.skinTone,
+      textures
+    );
+    const devActivePrimaryMat = devPrimaryMat.clone();
+    if ('emissive' in devActivePrimaryMat) {
+      (devActivePrimaryMat as THREE.MeshStandardMaterial).emissive.set('#d98a5c');
+      (devActivePrimaryMat as THREE.MeshStandardMaterial).emissiveIntensity = 0.14;
+    }
+    const devEyeMat = createEyeMaterial(devDefaultAppearance.finish, devEyeTex);
+    const devHairMat = createHairMaterial(
+      devDefaultAppearance.finish,
+      devDefaultAppearance.hairColor
+    );
+    const devActiveHairMat = devHairMat.clone();
+    if ('emissive' in devActiveHairMat) {
+      (devActiveHairMat as THREE.MeshStandardMaterial).emissive.set('#d98a5c');
+      (devActiveHairMat as THREE.MeshStandardMaterial).emissiveIntensity = 0.12;
+    }
+    // Offset solid faces slightly behind depth buffer so Solid + Wireframe edges never z-fight
+    for (const devSolidMat of [
+      devPrimaryMat,
+      devActivePrimaryMat,
+      devEyeMat,
+      devHairMat,
+      devActiveHairMat,
+    ]) {
+      devSolidMat.polygonOffset = true;
+      devSolidMat.polygonOffsetFactor = 1;
+      devSolidMat.polygonOffsetUnits = 1;
+    }
+
+    // Dedicated Developer Mode topology edge & vertex materials (isolated from Sculpt)
+    const devEdgeMat = new THREE.LineBasicMaterial({
+      color: new THREE.Color('#9eb6d4'),
+      transparent: true,
+      opacity: 0.82,
+      depthWrite: false,
+    });
+    const devSolidEdgeMat = new THREE.LineBasicMaterial({
+      color: new THREE.Color('#dce6f5'),
+      transparent: true,
+      opacity: 0.45,
+      depthWrite: false,
+    });
+    const devActiveEdgeMat = new THREE.LineBasicMaterial({
+      color: new THREE.Color('#f0a274'),
+      transparent: true,
+      opacity: 0.96,
+      depthWrite: false,
+    });
+    const devPointsMat = new THREE.PointsMaterial({
+      color: new THREE.Color('#f0f4fa'),
+      size: 3.1,
+      sizeAttenuation: false,
+      transparent: true,
+      opacity: 0.92,
+      depthWrite: false,
+    });
+    const devActivePointsMat = new THREE.PointsMaterial({
+      color: new THREE.Color('#ffcca8'),
+      size: 3.8,
+      sizeAttenuation: false,
+      transparent: true,
+      opacity: 1.0,
+      depthWrite: false,
+    });
+
     const renderedParts = new Map<string, RenderedPartEntry>();
+    const devRenderedParts = new Map<string, DevRenderedPartEntry>();
 
     const getMaterialForSlot = (slot: ViewportMaterialSlot): THREE.Material => {
       if (slot === 'eye') return eyeMat;
       if (slot === 'hair') return hairMat;
       return headMat;
+    };
+
+    const getDeveloperMaterialForSlot = (
+      slot: ViewportMaterialSlot,
+      isActive = false
+    ): THREE.Material => {
+      if (slot === 'eye') return devEyeMat;
+      if (slot === 'hair') return isActive ? devActiveHairMat : devHairMat;
+      return isActive ? devActivePrimaryMat : devPrimaryMat;
     };
 
     const applyTransformToObject = (
@@ -420,6 +577,24 @@ export default function Viewport3D({
         }
       }
       renderedParts.clear();
+    };
+
+    const clearDeveloperPreviewParts = () => {
+      for (const entry of devRenderedParts.values()) {
+        developerPreviewGroup.remove(entry.mesh);
+        if (entry.edgeLines) {
+          developerPreviewGroup.remove(entry.edgeLines);
+        }
+        if (entry.vertexPoints) {
+          developerPreviewGroup.remove(entry.vertexPoints);
+        }
+        // Detach shared position attribute and dispose temporary edge index buffer first
+        entry.disposeEdgeGeometry?.();
+        if (entry.ownsGeometry) {
+          entry.mesh.geometry.dispose();
+        }
+      }
+      devRenderedParts.clear();
     };
 
     const applyDecodedModel = (
@@ -478,17 +653,28 @@ export default function Viewport3D({
       latestPropsRef.current.modelDetail ?? null
     );
     let activeNonHumanFogDensity: number | null = null;
+    let sculptViewportRange: ViewportClipAndLightRange | null = null;
+    let devViewportRange: ViewportClipAndLightRange | null = null;
     let hasFramedCurrentModel = false;
     let lastFramedModelId: string | null = latestPropsRef.current.modelId;
 
-    const restoreHumanCameraAndClipLimits = () => {
-      if (camera.near !== 0.1 || camera.far !== 160) {
-        camera.near = 0.1;
-        camera.far = 160;
+    const applyClipAndOrbitRange = (range: ViewportClipAndLightRange | null) => {
+      const nextNear = range ? range.near : 0.1;
+      const nextFar = range ? range.far : 160;
+      if (camera.near !== nextNear || camera.far !== nextFar) {
+        camera.near = nextNear;
+        camera.far = nextFar;
         camera.updateProjectionMatrix();
       }
-      controls.minDistance = 2.0;
-      controls.maxDistance = 56;
+      controls.minDistance = range ? range.minDistance : 2.0;
+      controls.maxDistance = range ? range.maxDistance : 56;
+    };
+
+    const restoreHumanCameraAndClipLimits = () => {
+      sculptViewportRange = null;
+      if (currentWorkspace === 'sculpt') {
+        applyClipAndOrbitRange(null);
+      }
     };
 
     const updateLightingAndFloor = (isBody: boolean, groundY: number) => {
@@ -500,7 +686,7 @@ export default function Viewport3D({
         if (currentWorkspace === 'sculpt') fog.density = 0.011;
         floorGroup.scale.set(2.3, 1, 2.3);
         floorGroup.position.y = groundY + 1.78;
-        if (!isSoftwareGl) {
+        if (!isSoftwareGl && currentWorkspace === 'sculpt') {
           keyLight.position.set(12, 14, 16);
           keyLight.target.position.set(0, -6, 0);
           keyLight.shadow.camera.near = 2;
@@ -516,7 +702,7 @@ export default function Viewport3D({
         if (currentWorkspace === 'sculpt') fog.density = 0.055;
         floorGroup.scale.set(1, 1, 1);
         floorGroup.position.y = groundY + 1.78;
-        if (!isSoftwareGl) {
+        if (!isSoftwareGl && currentWorkspace === 'sculpt') {
           keyLight.position.set(3.4, 4.2, 4.0);
           keyLight.target.position.set(0, 0, 0);
           keyLight.shadow.camera.near = 1;
@@ -533,15 +719,10 @@ export default function Viewport3D({
 
     const applyNonHumanLightingAndFloor = (bounds: ModelBoundsSummary) => {
       const range = computeViewportClipAndLightRange(bounds);
-      if (camera.near !== range.near || camera.far !== range.far) {
-        camera.near = range.near;
-        camera.far = range.far;
-        camera.updateProjectionMatrix();
-      }
-      controls.minDistance = range.minDistance;
-      controls.maxDistance = range.maxDistance;
+      sculptViewportRange = range;
       activeNonHumanFogDensity = range.fogDensity;
       if (currentWorkspace === 'sculpt') {
+        applyClipAndOrbitRange(range);
         fog.density = range.fogDensity;
       }
       floorGroup.scale.set(range.floorScale, 1, range.floorScale);
@@ -550,7 +731,7 @@ export default function Viewport3D({
         bounds.groundY + 1.78,
         bounds.valid ? bounds.center[2] : 0
       );
-      if (!isSoftwareGl) {
+      if (!isSoftwareGl && currentWorkspace === 'sculpt') {
         keyLight.position.set(...range.keyLightPos);
         keyLight.target.position.set(...range.keyLightTarget);
         keyLight.shadow.camera.near = range.shadowNear;
@@ -896,6 +1077,425 @@ export default function Viewport3D({
       }
     };
 
+    let devAbort: AbortController | null = null;
+    let activeDevModelIdInScene: string | null = latestPropsRef.current.previewModelId ?? null;
+    let lastDevRequestKey: string | null = null;
+    let lastDevVisibleKey: string | null = null;
+    let pendingDevRequestKey: string | null = null;
+    let currentDevDecoded: DecodedModelMesh | null = null;
+    const devGenerationGuard = createAsyncRequestGuard();
+
+    const resetDeveloperPreviewHelpers = () => {
+      devViewportRange = null;
+      devGrid.position.set(0, 0, 0);
+      devGrid.scale.set(1, 1, 1);
+      devAxes.position.set(0, 0, 0);
+    };
+
+    const updateDeveloperVisiblePresentation = (reframeCamera: boolean) => {
+      const props = latestPropsRef.current;
+      const visibleIds = props.previewVisibleComponentIds ?? [];
+      const activeId = props.previewActiveComponentId ?? null;
+      const visibleSet = new Set(visibleIds);
+      const vis = resolveVisualizationVisibility(
+        props.previewVisualizationMode,
+        props.previewShowVertices
+      );
+
+      let totalVisibleVertices = 0;
+      for (const entry of devRenderedParts.values()) {
+        if (isDeveloperPartVisible(entry.part, visibleSet)) {
+          totalVisibleVertices += entry.vertexCount;
+        }
+      }
+      devPointsMat.size = resolveVertexPointSize(totalVisibleVertices, false);
+      devActivePointsMat.size = resolveVertexPointSize(totalVisibleVertices, true);
+
+      const inactiveEdgeMat = vis.showSolid ? devSolidEdgeMat : devEdgeMat;
+
+      for (const entry of devRenderedParts.values()) {
+        const partVisible = isDeveloperPartVisible(entry.part, visibleSet);
+        const isActivePart = Boolean(activeId && entry.part.componentId === activeId);
+
+        entry.mesh.visible = partVisible && vis.showSolid;
+        entry.mesh.material = getDeveloperMaterialForSlot(
+          entry.materialSlot,
+          isActivePart
+        );
+
+        if (entry.edgeLines) {
+          entry.edgeLines.visible = partVisible && vis.showEdges;
+          entry.edgeLines.material = isActivePart ? devActiveEdgeMat : inactiveEdgeMat;
+        }
+        if (entry.vertexPoints) {
+          entry.vertexPoints.visible = partVisible && vis.showVertices;
+          entry.vertexPoints.material = isActivePart ? devActivePointsMat : devPointsMat;
+        }
+      }
+
+      if (reframeCamera) {
+        if (!currentDevDecoded || visibleSet.size === 0) {
+          resetDeveloperPreviewHelpers();
+          if (currentWorkspace === 'developer') {
+            applyClipAndOrbitRange(null);
+            fog.density = 0.025;
+          }
+        } else {
+          const bounds = computeVisibleDeveloperBounds(currentDevDecoded, visibleIds);
+          if (bounds.valid) {
+            const cx = bounds.center[0];
+            const cz = bounds.center[2];
+            devGrid.position.set(cx, bounds.groundY, cz);
+            devAxes.position.set(cx, bounds.groundY, cz);
+            const gridScale = Math.min(
+              8,
+              Math.max(
+                0.25,
+                Math.max(bounds.size[0], bounds.size[2], bounds.radius) / 2.5
+              )
+            );
+            devGrid.scale.set(gridScale, 1, gridScale);
+            devViewportRange = computeViewportClipAndLightRange(bounds);
+          } else {
+            resetDeveloperPreviewHelpers();
+          }
+
+          const pose = computeDeveloperCameraPose(bounds, camera.fov, camera.aspect);
+          cameraStates.developer.pos.set(...pose.pos);
+          cameraStates.developer.target.set(...pose.target);
+
+          if (currentWorkspace === 'developer') {
+            applyClipAndOrbitRange(devViewportRange);
+            fog.density = devViewportRange ? devViewportRange.fogDensity : 0.025;
+            _targetPos.set(...pose.pos);
+            _targetLook.set(...pose.target);
+            if (isSoftwareGl) {
+              camera.position.copy(_targetPos);
+              controls.target.copy(_targetLook);
+              transitionActive = false;
+            } else {
+              transitionActive = true;
+            }
+          }
+        }
+      }
+
+      requestRender();
+    };
+
+    const applyDecodedDeveloperPreview = (
+      decoded: DecodedModelMesh,
+      detail: ModelDetail | null,
+      visibleComponentIds: readonly string[]
+    ): boolean => {
+      const compatibility = validateDecodedModelCompatibility(decoded, detail);
+      if (!compatibility.compatible) {
+        decoded.dispose();
+        clearDeveloperPreviewParts();
+        currentDevDecoded = null;
+        setDeveloperPreviewError(
+          compatibility.reason ||
+            `Model '${decoded.modelId}' contains unsupported geometry or materials.`
+        );
+        requestRender();
+        return false;
+      }
+
+      const presence = validateVisibleComponentsPresent(
+        decoded,
+        visibleComponentIds,
+        detail
+      );
+      if (!presence.ok) {
+        decoded.dispose();
+        clearDeveloperPreviewParts();
+        currentDevDecoded = null;
+        setDeveloperPreviewError(
+          presence.message ||
+            `Preview geometry is missing for the selected components of '${decoded.modelId}'.`
+        );
+        requestRender();
+        return false;
+      }
+
+      clearDeveloperPreviewParts();
+      currentDevDecoded = decoded;
+
+      for (const part of decoded.parts) {
+        const slot = resolvePartMaterialSlot(part, detail);
+        const mat = getDeveloperMaterialForSlot(slot, false);
+        const isSpherePrimitive = !part.geometry && part.primitive?.kind === 'sphere';
+        const geo = isSpherePrimitive ? eyeBaseGeo : part.geometry;
+        if (!geo) {
+          continue;
+        }
+
+        const posAttr = geo.getAttribute('position');
+        const vertexCount = posAttr ? posAttr.count : 0;
+
+        const mesh = new THREE.Mesh(geo, mat);
+        mesh.name = `DevPreview_${part.name}`;
+        mesh.castShadow = slot !== 'eye';
+        mesh.receiveShadow = slot !== 'eye';
+        applyTransformToObject(mesh, part.transform, 1);
+        developerPreviewGroup.add(mesh);
+
+        const topology = isSpherePrimitive
+          ? eyeBaseTopology
+          : buildTopologyEdgeGeometry(geo);
+        let edgeLines: THREE.LineSegments | undefined;
+        if (topology.edgeGeometry) {
+          edgeLines = new THREE.LineSegments(topology.edgeGeometry, devEdgeMat);
+          edgeLines.name = `DevPreview_${part.name}_Edges`;
+          edgeLines.renderOrder = 1;
+          applyTransformToObject(edgeLines, part.transform, 1);
+          developerPreviewGroup.add(edgeLines);
+        }
+
+        let vertexPoints: THREE.Points | undefined;
+        if (vertexCount > 0) {
+          // Reuse the existing BufferGeometry directly (zero vertex position copying)
+          vertexPoints = new THREE.Points(geo, devPointsMat);
+          vertexPoints.name = `DevPreview_${part.name}_Vertices`;
+          vertexPoints.renderOrder = 2;
+          applyTransformToObject(vertexPoints, part.transform, 1);
+          developerPreviewGroup.add(vertexPoints);
+        }
+
+        devRenderedParts.set(part.id, {
+          part,
+          materialSlot: slot,
+          mesh,
+          edgeLines,
+          vertexPoints,
+          vertexCount,
+          edgeCount: topology.edgeCount,
+          ownsGeometry: !isSpherePrimitive,
+          disposeEdgeGeometry: isSpherePrimitive ? undefined : topology.dispose,
+        });
+      }
+
+      return true;
+    };
+
+    const syncDeveloperActiveHighlight = () => {
+      if (devRenderedParts.size === 0) return;
+      updateDeveloperVisiblePresentation(false);
+    };
+
+    const syncDeveloperVisualization = () => {
+      if (devRenderedParts.size === 0) return;
+      updateDeveloperVisiblePresentation(false);
+    };
+
+    const reframeDeveloperPreview = () => {
+      updateDeveloperVisiblePresentation(true);
+    };
+
+    const syncDeveloperPreview = () => {
+      const props = latestPropsRef.current;
+      const targetModelId = props.previewModelId ?? null;
+      const visibleIds = props.previewVisibleComponentIds ?? [];
+      const visibleKey = visibleIds.join('|');
+      const devModelSwitched = targetModelId !== activeDevModelIdInScene;
+
+      if (devModelSwitched) {
+        activeDevModelIdInScene = targetModelId;
+        if (devAbort) {
+          devAbort.abort();
+          devAbort = null;
+        }
+        devGenerationGuard.begin(targetModelId ?? '');
+        clearDeveloperPreviewParts();
+        currentDevDecoded = null;
+        lastDevRequestKey = null;
+        lastDevVisibleKey = null;
+        pendingDevRequestKey = null;
+        resetDeveloperPreviewHelpers();
+        setDeveloperPreviewError(null);
+        requestRender();
+      }
+
+      if (!targetModelId) {
+        return;
+      }
+
+      const activeDevErr =
+        props.previewSelectionError && props.previewSelectionError.modelId === targetModelId
+          ? props.previewSelectionError
+          : null;
+      if (activeDevErr) {
+        if (devAbort) {
+          devAbort.abort();
+          devAbort = null;
+        }
+        devGenerationGuard.begin(targetModelId);
+        clearDeveloperPreviewParts();
+        currentDevDecoded = null;
+        lastDevRequestKey = null;
+        lastDevVisibleKey = null;
+        pendingDevRequestKey = null;
+        resetDeveloperPreviewHelpers();
+        setDeveloperPreviewError(activeDevErr.message);
+        requestRender();
+        return;
+      }
+
+      if (props.previewComponentError) {
+        if (devAbort) {
+          devAbort.abort();
+          devAbort = null;
+        }
+        setDeveloperPreviewError(props.previewComponentError);
+        if (visibleIds.length === 0) {
+          clearDeveloperPreviewParts();
+          currentDevDecoded = null;
+          lastDevRequestKey = null;
+          lastDevVisibleKey = null;
+          pendingDevRequestKey = null;
+          resetDeveloperPreviewHelpers();
+          requestRender();
+        }
+        return;
+      }
+
+      if (props.viewportConfig.workspace !== 'developer') {
+        return;
+      }
+
+      const matchingDetail =
+        props.previewModelDetail && props.previewModelDetail.modelId === targetModelId
+          ? props.previewModelDetail
+          : null;
+      if (!matchingDetail) {
+        return;
+      }
+
+      if (visibleIds.length === 0) {
+        if (devAbort) {
+          devAbort.abort();
+          devAbort = null;
+        }
+        pendingDevRequestKey = null;
+        setDeveloperPreviewError(null);
+        if (lastDevVisibleKey !== '') {
+          lastDevVisibleKey = '';
+          updateDeveloperVisiblePresentation(true);
+        }
+        return;
+      }
+
+      const request = buildDeveloperPreviewRequest(
+        targetModelId,
+        matchingDetail,
+        visibleIds
+      );
+      if (!request) {
+        return;
+      }
+
+      const requestKey = buildDeveloperPreviewCacheKey(request);
+      if (requestKey === lastDevRequestKey && currentDevDecoded) {
+        const presence = validateVisibleComponentsPresent(
+          currentDevDecoded,
+          visibleIds,
+          matchingDetail
+        );
+        if (!presence.ok) {
+          setDeveloperPreviewError(presence.message);
+          return;
+        }
+        setDeveloperPreviewError(null);
+        if (visibleKey !== lastDevVisibleKey) {
+          lastDevVisibleKey = visibleKey;
+          updateDeveloperVisiblePresentation(true);
+        } else {
+          updateDeveloperVisiblePresentation(false);
+        }
+        return;
+      }
+      if (requestKey === pendingDevRequestKey) {
+        return;
+      }
+
+      const executeDevPreview = async () => {
+        if (isDisposed) return;
+        if (devAbort) {
+          devAbort.abort();
+        }
+        const controller = new AbortController();
+        devAbort = controller;
+        const token = devGenerationGuard.begin(request.modelId);
+        pendingDevRequestKey = requestKey;
+
+        try {
+          const decoded = await generateModelMesh(request, controller.signal);
+
+          if (
+            isDisposed ||
+            controller.signal.aborted ||
+            !devGenerationGuard.isCurrent(token, request.modelId)
+          ) {
+            decoded.dispose();
+            return;
+          }
+
+          const latestProps = latestPropsRef.current;
+          const latestDetail = latestProps.previewModelDetail ?? null;
+          const latestMatchingDetail =
+            latestDetail && latestDetail.modelId === request.modelId
+              ? latestDetail
+              : null;
+          const latestVisibleIds = latestProps.previewVisibleComponentIds ?? [];
+
+          const applied = applyDecodedDeveloperPreview(
+            decoded,
+            latestMatchingDetail,
+            latestVisibleIds
+          );
+          if (!applied) {
+            lastDevRequestKey = null;
+            lastDevVisibleKey = null;
+            return;
+          }
+
+          lastDevRequestKey = requestKey;
+          lastDevVisibleKey = latestVisibleIds.join('|');
+          setDeveloperPreviewError(null);
+          updateDeveloperVisiblePresentation(true);
+        } catch (err) {
+          if (
+            controller.signal.aborted ||
+            isDisposed ||
+            !devGenerationGuard.isCurrent(token, request.modelId)
+          ) {
+            return;
+          }
+          lastDevRequestKey = null;
+          lastDevVisibleKey = null;
+          if (err instanceof ModelCompatibilityError) {
+            clearDeveloperPreviewParts();
+            currentDevDecoded = null;
+            requestRender();
+          }
+          setDeveloperPreviewError(
+            err instanceof Error
+              ? err.message
+              : `Unable to preview model '${request.modelId}'.`
+          );
+        } finally {
+          if (devAbort === controller) {
+            devAbort = null;
+          }
+          if (pendingDevRequestKey === requestKey) {
+            pendingDevRequestKey = null;
+          }
+        }
+      };
+
+      void executeDevPreview();
+    };
+
     const updateAppearance = (app: MaterialAppearance) => {
       if (app.irisColor !== currentIrisHex) {
         currentIrisHex = app.irisColor;
@@ -1002,10 +1602,12 @@ export default function Viewport3D({
       characterGroup.visible = !isDev;
       floorGroup.visible = !isDev;
       devHelpersGroup.visible = isDev;
+      developerPreviewGroup.visible = isDev;
       devGrid.visible = isDev && Boolean(cfg.showGrid);
       devAxes.visible = isDev && Boolean(cfg.showAxes);
+      applyClipAndOrbitRange(isDev ? devViewportRange : sculptViewportRange);
       fog.density = isDev
-        ? 0.025
+        ? devViewportRange?.fogDensity ?? 0.025
         : activeNonHumanFogDensity ??
           (latestPropsRef.current.appearance.showBody ? 0.011 : 0.055);
       requestRender();
@@ -1013,6 +1615,10 @@ export default function Viewport3D({
 
     apiRef.current = {
       rebuildGeometry,
+      syncDeveloperPreview,
+      syncDeveloperActiveHighlight,
+      syncDeveloperVisualization,
+      reframeDeveloperPreview,
       updateAppearance,
       setCameraPreset,
       setDockOffset,
@@ -1058,6 +1664,9 @@ export default function Viewport3D({
       if (activeAbort) {
         activeAbort.abort();
       }
+      if (devAbort) {
+        devAbort.abort();
+      }
       cancelAnimationFrame(frameId);
       clearTimeout(frameId);
       ro.disconnect();
@@ -1068,6 +1677,8 @@ export default function Viewport3D({
       canvas.removeEventListener('webglcontextrestored', onContextRestored);
 
       clearRenderedParts();
+      clearDeveloperPreviewParts();
+      eyeBaseTopology.dispose();
       eyeBaseGeo.dispose();
 
       shadowGeo.dispose();
@@ -1091,6 +1702,17 @@ export default function Viewport3D({
       headMat.dispose();
       eyeMat.dispose();
       hairMat.dispose();
+      devPrimaryMat.dispose();
+      devActivePrimaryMat.dispose();
+      devEyeMat.dispose();
+      devHairMat.dispose();
+      devActiveHairMat.dispose();
+      devEdgeMat.dispose();
+      devSolidEdgeMat.dispose();
+      devActiveEdgeMat.dispose();
+      devPointsMat.dispose();
+      devActivePointsMat.dispose();
+      devEyeTex.dispose();
       wireMat.dispose();
       currentEyeTex.dispose();
       textures.dispose();
@@ -1162,6 +1784,35 @@ export default function Viewport3D({
     apiRef.current?.applyViewportConfig(viewportConfig);
   }, [viewportConfig.workspace, viewportConfig.showGrid, viewportConfig.showAxes]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // Synchronize Developer Mode's isolated read-only 3D model preview
+  const previewVisibleKey = previewVisibleComponentIds.join('|');
+  useEffect(() => {
+    apiRef.current?.syncDeveloperPreview();
+  }, [
+    viewportConfig.workspace,
+    previewModelId,
+    previewModelDetail,
+    previewSelectionError,
+    previewComponentError,
+    previewVisibleKey,
+  ]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Update active component highlight without hiding other components or moving camera
+  useEffect(() => {
+    apiRef.current?.syncDeveloperActiveHighlight();
+  }, [previewActiveComponentId]);
+
+  // Update Developer Mode topology visualization without rebuilding geometry or moving camera
+  useEffect(() => {
+    apiRef.current?.syncDeveloperVisualization();
+  }, [previewVisualizationMode, previewShowVertices]);
+
+  // Explicit Developer Mode camera re-frame on visible components
+  useEffect(() => {
+    if (previewFrameTrigger === 0) return;
+    apiRef.current?.reframeDeveloperPreview();
+  }, [previewFrameTrigger]);
+
   return (
     <div className="relative h-full w-full overflow-hidden bg-[#141518]">
       <div ref={mountRef} className="h-full w-full" />
@@ -1172,6 +1823,15 @@ export default function Viewport3D({
           className="pointer-events-auto fixed left-1/2 top-16 z-30 -translate-x-1/2 rounded-lg border border-red-400/30 bg-[#221618]/95 px-4 py-2 text-xs text-red-200 shadow-lg"
         >
           {backendError}
+        </div>
+      )}
+
+      {developerPreviewError && !contextLost && viewportConfig.workspace === 'developer' && (
+        <div
+          role="alert"
+          className="pointer-events-auto fixed left-1/2 top-28 z-30 -translate-x-1/2 rounded-lg border border-red-400/30 bg-[#221618]/95 px-4 py-2 text-xs text-red-200 shadow-lg"
+        >
+          {developerPreviewError}
         </div>
       )}
 

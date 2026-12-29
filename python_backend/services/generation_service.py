@@ -163,9 +163,14 @@ class GenerationService:
     def _resolve_components(self, model: ModelDefinition, body: Dict[str, Any]) -> Tuple[Tuple[str, ...], bool]:
         req = body.get("components")
         if isinstance(req, list) and req:
-            enabled = tuple(str(cid) for cid in req if str(cid) in model.components)
-            if enabled:
-                return enabled, "body" in enabled
+            requested_ids = [str(cid) for cid in req]
+            unknown = [cid for cid in requested_ids if cid not in model.components]
+            if unknown:
+                raise ValueError(
+                    f"Unknown component ID(s) for model '{model.model_id}': {', '.join(unknown)}"
+                )
+            enabled = tuple(dict.fromkeys(requested_ids))
+            return enabled, "body" in enabled
         include_body = bool(body.get("includeBody", False))
         if include_body and "body" in model.components:
             return tuple(model.components.keys()), True

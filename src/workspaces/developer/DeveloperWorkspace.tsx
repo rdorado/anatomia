@@ -7,9 +7,15 @@ import type {
   ModelDetail,
   ModelSummary,
 } from '../../api/backendClient';
+import ComponentSelectorPanel from './ComponentSelectorPanel';
 import CreateDraftModal from './CreateDraftModal';
 import { canCreateDraftFromSelection } from './createDraftWorkflow';
+import { discoverModelComponents } from './developerComponents';
 import DeveloperToolbar from './DeveloperToolbar';
+import {
+  getVisualizationModeLabel,
+  type DeveloperVisualizationMode,
+} from './developerTopology';
 import ModelInspector from './ModelInspector';
 import type { DeveloperWorkspaceState } from './DeveloperWorkspaceState';
 
@@ -24,6 +30,14 @@ interface DeveloperWorkspaceProps {
   selectedModelError?: string | null;
   onSelectModel?: (modelId: string) => void;
   onCreateDraft?: (sourceModelId: string, name: string) => Promise<CreateDraftResponse>;
+  onToggleComponentVisibility?: (componentId: string) => void;
+  onShowAllComponents?: () => void;
+  onHideAllComponents?: () => void;
+  onSoloComponent?: (componentId: string) => void;
+  onSelectActiveComponent?: (componentId: string) => void;
+  onReframePreview?: () => void;
+  onChangeVisualizationMode?: (mode: DeveloperVisualizationMode) => void;
+  onToggleShowVertices?: () => void;
   onUpdateState?: (next: DeveloperWorkspaceState) => void;
 }
 
@@ -82,6 +96,14 @@ export default function DeveloperWorkspace({
   selectedModelError = null,
   onSelectModel,
   onCreateDraft,
+  onToggleComponentVisibility,
+  onShowAllComponents,
+  onHideAllComponents,
+  onSoloComponent,
+  onSelectActiveComponent,
+  onReframePreview,
+  onChangeVisualizationMode,
+  onToggleShowVertices,
 }: DeveloperWorkspaceProps) {
   const [createDraftOpen, setCreateDraftOpen] = useState(false);
 
@@ -90,6 +112,18 @@ export default function DeveloperWorkspace({
     : null;
   const selectedCatalogError = state.selectedModelId
     ? catalogErrors.find((e) => e.modelId === state.selectedModelId) ?? null
+    : null;
+  const discoveredComponents = discoverModelComponents(
+    selectedModelDetail,
+    selectedSummary
+  );
+  const labelById = new Map(
+    discoveredComponents.map((comp) => [comp.id, comp.label || comp.id])
+  );
+  const visibleLabels = state.visibleComponentIds
+    .map((id) => labelById.get(id) || id);
+  const activeComponentLabel = state.activeComponentId
+    ? labelById.get(state.activeComponentId) || state.activeComponentId
     : null;
 
   const canCreateDraft = canCreateDraftFromSelection({
@@ -105,7 +139,12 @@ export default function DeveloperWorkspace({
       aria-label="Developer Mode workspace"
       className="pointer-events-none fixed inset-x-0 bottom-0 top-[60px] z-10 flex flex-col"
     >
-      <DeveloperToolbar />
+      <DeveloperToolbar
+        visualizationMode={state.visualizationMode}
+        showVertices={state.showVertices}
+        onChangeVisualizationMode={onChangeVisualizationMode}
+        onToggleShowVertices={onToggleShowVertices}
+      />
 
       <div className="relative flex min-h-0 flex-1">
         {/* Main Viewport Area (transparent so the shared 3D canvas remains interactive) */}
@@ -117,15 +156,27 @@ export default function DeveloperWorkspace({
             <p className="text-xs font-medium text-[#dce0e8]">
               {state.selectedDocumentId
                 ? `Document: ${state.selectedDocumentId}`
-                : 'No authoring mesh document loaded'}
+                : state.selectedModelId
+                  ? `Previewing: ${
+                      selectedSummary?.name || selectedSummary?.label || state.selectedModelId
+                    }${
+                      visibleLabels.length > 0
+                        ? ` · ${visibleLabels.join(', ')}`
+                        : ' · All hidden'
+                    }`
+                  : 'No authoring mesh document loaded'}
             </p>
             <p className="mt-0.5 text-[11px] text-[#8c93a0]">
-              Shared viewport preview (grid &amp; axes only). Mesh editing tools are not implemented yet.
+              {state.selectedModelId
+                ? activeComponentLabel
+                  ? `Active target: ${activeComponentLabel} · Read-only 3D preview.`
+                  : 'Read-only 3D model preview. Mesh editing tools are not implemented yet.'
+                : 'Select a model to preview it in the 3D viewport. Mesh editing tools are not implemented yet.'}
             </p>
           </div>
         </div>
 
-        {/* Side Panel: Shared Model Selector, Draft Creation, Model Inspector & Planned Developer Tools */}
+        {/* Side Panel: Model Selector, Draft Creation, Component Selector, Model Inspector & Planned Developer Tools */}
         <aside
           aria-label="Planned developer modules"
           className="pointer-events-auto studio-scroll flex w-80 sm:w-96 max-w-[90vw] shrink-0 flex-col overflow-y-auto border-l border-white/10 bg-[#191b1f]/90 p-5 backdrop-blur-md"
@@ -164,6 +215,25 @@ export default function DeveloperWorkspace({
               </button>
             </div>
           </div>
+
+          <ComponentSelectorPanel
+            selectedModelId={state.selectedModelId}
+            summary={selectedSummary}
+            detail={selectedModelDetail}
+            catalogError={selectedCatalogError}
+            selectionError={state.selectionError}
+            loading={selectedModelLoading}
+            error={selectedModelError}
+            visibleComponentIds={state.visibleComponentIds}
+            activeComponentId={state.activeComponentId}
+            componentError={state.componentError}
+            onToggleVisibility={onToggleComponentVisibility}
+            onShowAll={onShowAllComponents}
+            onHideAll={onHideAllComponents}
+            onSoloComponent={onSoloComponent}
+            onSelectActiveComponent={onSelectActiveComponent}
+            onReframePreview={onReframePreview}
+          />
 
           <ModelInspector
             selectedModelId={state.selectedModelId}
@@ -206,6 +276,21 @@ export default function DeveloperWorkspace({
           <div className="mt-auto pt-4">
             <div className="rounded-lg border border-white/5 bg-white/[0.02] px-3 py-2 text-[11px] text-[#8c93a0]">
               <div className="flex items-center justify-between">
+                <span>Display mode</span>
+                <span className="font-mono text-[#cfd4de]">
+                  {getVisualizationModeLabel(state.visualizationMode)}
+                  {state.visualizationMode === 'wireframe-vertices' && !state.showVertices
+                    ? ' (verts hidden)'
+                    : ''}
+                </span>
+              </div>
+              <div className="mt-1 flex items-center justify-between">
+                <span>Active component</span>
+                <span className="font-mono text-[#cfd4de]">
+                  {state.activeComponentId ?? 'none'}
+                </span>
+              </div>
+              <div className="mt-1 flex items-center justify-between">
                 <span>Active tool</span>
                 <span className="font-mono text-[#cfd4de]">{state.activeTool}</span>
               </div>
@@ -232,4 +317,5 @@ export default function DeveloperWorkspace({
     </section>
   );
 }
+
 

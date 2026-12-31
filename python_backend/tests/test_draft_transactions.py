@@ -22,8 +22,10 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import tempfile
 import threading
+import time
 import unittest
 from http import HTTPStatus
 from pathlib import Path
@@ -124,6 +126,7 @@ class TestModelWideRevisionTracking(unittest.TestCase):
 
         # 2. File content change (parameters.yaml) changes modelRevision while manifestRevision stays same
         params_path = draft_dir / "parameters.yaml"
+        orig_params_bytes = params_path.read_bytes()
         orig_params = params_path.read_text(encoding="utf-8")
         params_path.write_text(orig_params + "\n# edited parameter note\n", encoding="utf-8")
         rev_after_params = compute_model_revision(draft_dir)
@@ -132,7 +135,7 @@ class TestModelWideRevisionTracking(unittest.TestCase):
             compute_manifest_revision((draft_dir / "manifest.yaml").read_bytes()),
             base_manifest_rev,
         )
-        params_path.write_text(orig_params, encoding="utf-8")
+        params_path.write_bytes(orig_params_bytes)
         self.assertEqual(compute_model_revision(draft_dir), base_model_rev)
 
         # 3. File addition (new built-in preset YAML) changes modelRevision
@@ -154,6 +157,7 @@ class TestModelWideRevisionTracking(unittest.TestCase):
 
         # 7. Component YAML change changes modelRevision while manifestRevision stays unchanged
         head_comp = draft_dir / "components" / "head.yaml"
+        orig_head_bytes = head_comp.read_bytes()
         orig_head = head_comp.read_text(encoding="utf-8")
         head_comp.write_text(orig_head + "\n# component tweak\n", encoding="utf-8")
         rev_after_comp = compute_model_revision(draft_dir)
@@ -162,7 +166,7 @@ class TestModelWideRevisionTracking(unittest.TestCase):
             compute_manifest_revision((draft_dir / "manifest.yaml").read_bytes()),
             base_manifest_rev,
         )
-        head_comp.write_text(orig_head, encoding="utf-8")
+        head_comp.write_bytes(orig_head_bytes)
         self.assertEqual(compute_model_revision(draft_dir), base_model_rev)
 
         # 5. File rename (component renamed with identical bytes + updated manifest reference)
@@ -170,6 +174,7 @@ class TestModelWideRevisionTracking(unittest.TestCase):
         body_new = draft_dir / "components" / "body_renamed.yaml"
         body_bytes = body_old.read_bytes()
         manifest_path = draft_dir / "manifest.yaml"
+        orig_manifest_bytes = manifest_path.read_bytes()
         orig_manifest_text = manifest_path.read_text(encoding="utf-8")
         body_old.unlink()
         body_new.write_bytes(body_bytes)
@@ -183,7 +188,7 @@ class TestModelWideRevisionTracking(unittest.TestCase):
         # Restore original layout
         body_new.unlink()
         body_old.write_bytes(body_bytes)
-        manifest_path.write_text(orig_manifest_text, encoding="utf-8")
+        manifest_path.write_bytes(orig_manifest_bytes)
         self.assertEqual(compute_model_revision(draft_dir), base_model_rev)
 
         # 6. Manifest change invalidates BOTH manifestRevision and modelRevision
@@ -821,6 +826,180 @@ class TestDraftTransactionsAndCompatibility(unittest.TestCase):
         self.assertEqual(st_up, HTTPStatus.CREATED)
         rev_after_user_preset = self.loader.load(model_a, force_reload=True).model_revision
         self.assertEqual(rev_before_user_preset, rev_after_user_preset)
+
+    def test_28_concurrent_current_pointer_stress_and_transient_sharing_recovery(self) -> None:
+        """High-contention CURRENT read/replace stress test + external handle overlap recovery."""
+        draft_root = self.storage.resolve_draft_dir("stress_pointer_draft")
+        draft_root.mkdir(parents=True, exist_ok=True)
+        revisions_dir = draft_root / REVISIONS_DIRNAME
+        revisions_dir.mkdir(parents=True, exist_ok=True)
+        pointer_path = draft_root / CURRENT_POINTER_FILENAME
+
+        # Create 2 immutable snapshot folders so resolve_draft_content_dir() validates targets
+        for idx in range(2):
+            (revisions_dir / f"rev_{idx}").mkdir(exist_ok=True)
+        self.storage.write_text_atomic(pointer_path, json.dumps({"snapshotId": "rev_0"}) + "\n")
+
+        stop_event = threading.Event()
+        reader_errors: List[str] = []
+        writer_errors: List[str] = []
+        reads = {"count": 0}
+
+        def _reader() -> None:
+            while not stop_event.is_set():
+                try:
+                    snap_id = self.storage.read_current_snapshot_id(draft_root)
+                    if snap_id not in ("rev_0", "rev_1"):
+                        reader_errors.append(f"Unexpected snapshotId: {snap_id!r}")
+                    resolved = self.storage.resolve_draft_content_dir(draft_root)
+                    if not resolved.is_dir():
+                        reader_errors.append(f"Missing resolved dir: {resolved}")
+                    reads["count"] += 1
+                except Exception as exc:
+                    reader_errors.append(f"{type(exc).__name__}: {exc}")
+
+        readers = [threading.Thread(target=_reader, daemon=True) for _ in range(3)]
+        for t in readers:
+            t.start()
+        try:
+            for step in range(200):
+                snap = f"rev_{step % 2}"
+                try:
+                    self.storage.write_text_atomic(
+                        pointer_path, json.dumps({"snapshotId": snap}) + "\n"
+                    )
+                except Exception as exc:
+                    writer_errors.append(f"step={step} {type(exc).__name__}: {exc}")
+        finally:
+            stop_event.set()
+            for t in readers:
+                t.join(timeout=5)
+
+        self.assertGreater(reads["count"], 0)
+        self.assertEqual(writer_errors, [])
+        self.assertEqual(reader_errors, [])
+        # Zero leftover temp files
+        leftover_tmp = [p.name for p in draft_root.iterdir() if p.name.endswith(".tmp")]
+        self.assertEqual(leftover_tmp, [])
+
+        # Simulate brief external handle holding CURRENT open (e.g. cross-process reader / AV scan)
+        # outside DraftStorage's in-process lock, releasing after 15ms -> bounded retry must succeed!
+        if os.name == "nt":
+            handle_opened = threading.Event()
+
+            def _external_reader_hold() -> None:
+                with pointer_path.open("rb") as fh:
+                    handle_opened.set()
+                    time.sleep(0.015)
+                    _ = fh.read()
+
+            ext = threading.Thread(target=_external_reader_hold, daemon=True)
+            ext.start()
+            self.assertTrue(handle_opened.wait(timeout=2.0))
+            self.storage.write_text_atomic(
+                pointer_path, json.dumps({"snapshotId": "rev_1"}) + "\n"
+            )
+            ext.join(timeout=5)
+            self.assertEqual(self.storage.read_current_snapshot_id(draft_root), "rev_1")
+
+    def test_29_bounded_windows_retry_and_immediate_failure_for_non_transient_permissions(self) -> None:
+        """Verify transient WinError 5/32 retries are bounded and non-transient PermissionError fails fast."""
+        from python_backend.models import draft_storage as ds_mod
+
+        draft_root = self.storage.resolve_draft_dir("retry_bounds_draft")
+        draft_root.mkdir(parents=True, exist_ok=True)
+        pointer_path = draft_root / CURRENT_POINTER_FILENAME
+        self.storage.write_text_atomic(pointer_path, json.dumps({"snapshotId": "rev_init"}) + "\n")
+
+        # 1. Mocked PermissionError WITHOUT winerror (non-transient) -> fails on attempt 1 (zero retries)
+        call_count = {"n": 0}
+
+        def _non_transient_replace(src: Any, dst: Any) -> None:
+            call_count["n"] += 1
+            raise PermissionError("genuine permission denied")
+
+        with mock.patch("python_backend.models.draft_storage.os.replace", side_effect=_non_transient_replace):
+            with self.assertRaises(PermissionError):
+                self.storage.write_text_atomic(
+                    pointer_path, json.dumps({"snapshotId": "rev_fail"}) + "\n"
+                )
+        self.assertEqual(call_count["n"], 1)
+        self.assertEqual(
+            [p.name for p in draft_root.iterdir() if p.name.endswith(".tmp")], []
+        )
+
+        # 2. Simulated transient WinError 5 twice then success -> succeeds cleanly on attempt 3
+        real_replace = os.replace
+        transient_calls = {"n": 0}
+
+        def _flaky_win_replace(src: Any, dst: Any) -> None:
+            transient_calls["n"] += 1
+            if transient_calls["n"] <= 2:
+                err = PermissionError(13, "Access is denied", str(src))
+                err.winerror = 5  # type: ignore[attr-defined]
+                raise err
+            real_replace(src, dst)
+
+        with (
+            mock.patch.object(ds_mod.os, "name", "nt"),
+            mock.patch("python_backend.models.draft_storage.os.replace", side_effect=_flaky_win_replace),
+            mock.patch("python_backend.models.draft_storage.time.sleep", return_value=None),
+        ):
+            self.storage.write_text_atomic(
+                pointer_path, json.dumps({"snapshotId": "rev_recovered"}) + "\n"
+            )
+        self.assertEqual(transient_calls["n"], 3)
+        self.assertEqual(self.storage.read_current_snapshot_id(draft_root), "rev_recovered")
+
+        # 3. Persistent WinError 5 exhausts strictly bounded attempts and cleans up temp file
+        persistent_calls = {"n": 0}
+
+        def _persistent_win_replace(src: Any, dst: Any) -> None:
+            persistent_calls["n"] += 1
+            err = PermissionError(13, "Access is denied", str(src))
+            err.winerror = 5  # type: ignore[attr-defined]
+            raise err
+
+        with (
+            mock.patch.object(ds_mod.os, "name", "nt"),
+            mock.patch("python_backend.models.draft_storage.os.replace", side_effect=_persistent_win_replace),
+            mock.patch("python_backend.models.draft_storage.time.sleep", return_value=None),
+        ):
+            with self.assertRaises(PermissionError):
+                self.storage.write_text_atomic(
+                    pointer_path, json.dumps({"snapshotId": "rev_exhausted"}) + "\n"
+                )
+        self.assertEqual(persistent_calls["n"], ds_mod._WIN_ATOMIC_MAX_ATTEMPTS)
+        self.assertEqual(
+            [p.name for p in draft_root.iterdir() if p.name.endswith(".tmp")], []
+        )
+        # Previous active pointer remains completely intact
+        self.assertEqual(self.storage.read_current_snapshot_id(draft_root), "rev_recovered")
+
+        # 4. Read-only target file (no S_IWRITE) -> fails immediately on attempt 1 without retrying
+        ro_calls = {"n": 0}
+
+        def _ro_win_replace(src: Any, dst: Any) -> None:
+            ro_calls["n"] += 1
+            err = PermissionError(13, "Access is denied", str(src))
+            err.winerror = 5  # type: ignore[attr-defined]
+            raise err
+
+        orig_mode = os.stat(pointer_path).st_mode
+        try:
+            os.chmod(pointer_path, stat.S_IREAD)
+            with (
+                mock.patch.object(ds_mod.os, "name", "nt"),
+                mock.patch("python_backend.models.draft_storage.os.replace", side_effect=_ro_win_replace),
+                mock.patch("python_backend.models.draft_storage.time.sleep", return_value=None),
+            ):
+                with self.assertRaises(PermissionError):
+                    self.storage.write_text_atomic(
+                        pointer_path, json.dumps({"snapshotId": "rev_ro"}) + "\n"
+                    )
+            self.assertEqual(ro_calls["n"], 1)
+        finally:
+            os.chmod(pointer_path, orig_mode)
 
 
 if __name__ == "__main__":

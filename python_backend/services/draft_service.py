@@ -15,7 +15,7 @@ import threading
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Set, Tuple, Union
+from typing import Any, Callable, Dict, List, Mapping, Optional, Set, Tuple, Union
 
 from ..core.serialization.yaml_loader import YAMLLoadError, dump_yaml, load_yaml_file, load_yaml_string
 from ..models.composition import CompositionEngine
@@ -60,17 +60,68 @@ from .parameter_creator import (
     check_allowed_parameter_create_keys,
     validate_new_parameter_definition,
 )
+from .parameter_deleter import (
+    evaluate_parameter_deletion_eligibility,
+    remove_parameter_from_yaml,
+)
 from .parameter_editor import (
     apply_parameter_changes_to_yaml,
     check_allowed_parameter_change_keys,
     validate_parameter_changes,
     validate_parameter_identifier,
 )
+from .parameter_lifecycle import (
+    apply_parameter_lifecycle_to_yaml,
+    check_allowed_lifecycle_change_keys,
+    resolve_and_validate_lifecycle_changes,
+)
+from .preset_service import PresetService
+from .semantic_region_service import (
+    RegionHasChildrenError,
+    RegionNotFoundError,
+    SemanticRegionOperationError,
+    apply_create_region,
+    apply_delete_region,
+    apply_reparent_region,
+    apply_reorder_siblings,
+    apply_update_region_metadata,
+    extract_expected_model_revision,
+    serialize_semantic_region_file,
+)
+from ..schemas.geometry_binding_schema import (
+    GEOMETRY_BINDING_FILENAME,
+    GeometryBindingRecord,
+    is_valid_binding_id,
+)
+from ..schemas.semantic_region_schema import (
+    SEMANTIC_REGION_FILENAME,
+    SemanticRegionDocument,
+    SemanticRegionRecord,
+    is_valid_region_id,
+)
+from .geometry_binding_mutations import (
+    GeometryBindingOperationError,
+    apply_bulk_binding_operations,
+    apply_create_binding,
+    apply_delete_binding,
+    apply_update_binding_membership,
+    extract_binding_expected_model_revision,
+    serialize_geometry_binding_file,
+)
+from .geometry_binding_service import build_geometry_binding_dependency_index
 
 _MAX_DRAFT_NAME_LENGTH = MAX_DRAFT_NAME_LENGTH
 _MAX_BASE_SLUG_LENGTH = 44
 _SLUG_CLEAN_RE = re.compile(r"[^a-zA-Z0-9]+")
-_OPTIONAL_TOP_LEVEL_YAML = ("anatomy.yaml", "profiles.yaml", "materials.yaml")
+_OPTIONAL_TOP_LEVEL_YAML = (
+    "anatomy.yaml",
+    "profiles.yaml",
+    "materials.yaml",
+    "assets.yaml",
+    "semantic_regions.yaml",
+    "geometry_bindings.yaml",
+    "parameter_targets.yaml",
+)
 _EDITABLE_METADATA_KEYS = frozenset({"name", "label", "description", "tags"})
 _METADATA_CONCURRENCY_KEYS = frozenset({"expectedRevision"})
 _ALLOWED_METADATA_UPDATE_KEYS = _EDITABLE_METADATA_KEYS | _METADATA_CONCURRENCY_KEYS
@@ -135,11 +186,18 @@ class ImmutableMetadataError(DraftCreationError):
 
 
 class InvalidDraftMetadataError(DraftCreationError):
-    """Raised when editable draft metadata fields fail validation."""
+    """Raised when editable draft metadata or parameter fields fail validation."""
 
-    def __init__(self, message: str, field_errors: Optional[Dict[str, str]] = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        field_errors: Optional[Dict[str, str]] = None,
+        *,
+        code: Optional[str] = None,
+    ) -> None:
         super().__init__(message)
         self.field_errors: Dict[str, str] = dict(field_errors or {})
+        self.code: Optional[str] = code
 
 
 class ParameterNotFoundError(DraftCreationError):
@@ -160,6 +218,31 @@ class DuplicateParameterIdError(DraftCreationError):
         self.parameter_id = parameter_id
 
 
+class ParameterDeletionBlockedError(DraftCreationError):
+    """Raised when deleting a draft parameter is blocked by safety, binding, or dependency rules."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        model_id: str,
+        parameter_id: str,
+        code: str,
+        dependency_report: Dict[str, Any],
+    ) -> None:
+        super().__init__(message)
+        self.model_id = model_id
+        self.parameter_id = parameter_id
+        self.code = code
+        self.dependency_report = dependency_report
+        safety = dependency_report.get("deletionSafety") or {}
+        self.safety_status = str(safety.get("safetyStatus", "blocked"))
+        self.blocking_reasons = list(safety.get("blockingReasons") or [])
+        self.warnings = list(safety.get("warnings") or [])
+        self.counts = dict(dependency_report.get("counts") or {})
+        self.incomplete_sources = list(dependency_report.get("incompleteSources") or [])
+
+
 class RevisionConflictError(DraftCreationError):
     """Raised when a draft update carries a stale expectedRevision token."""
 
@@ -172,6 +255,7 @@ class RevisionConflictError(DraftCreationError):
         current_manifest_revision: Optional[str] = None,
         current_model_revision: Optional[str] = None,
         current_parameter: Optional[Dict[str, Any]] = None,
+        current_configuration_schema: Optional[Dict[str, Any]] = None,
     ) -> None:
         super().__init__(message)
         self.current_revision = current_revision
@@ -183,6 +267,7 @@ class RevisionConflictError(DraftCreationError):
             "modelRevision"
         )
         self.current_parameter = current_parameter
+        self.current_configuration_schema = current_configuration_schema
 
 
 def validate_draft_name(raw_name: Any) -> str:
@@ -265,7 +350,7 @@ def _write_staged_text(stage_dir: Path, rel_path: Path, content: str, *, label: 
     )
     try:
         parent.mkdir(parents=True, exist_ok=True)
-        with resolved.open("w", encoding="utf-8") as handle:
+        with resolved.open("w", encoding="utf-8", newline="") as handle:
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
@@ -288,19 +373,28 @@ class DraftService:
         draft_storage: DraftStorage,
         *,
         composition_engine: Optional[CompositionEngine] = None,
+        preset_service: Optional[PresetService] = None,
     ) -> None:
         self._loader = loader
         self._registry = registry
         self._draft_storage = draft_storage
         self._composition_engine = composition_engine
+        self._preset_service = preset_service
         self._lock = threading.Lock()
 
-    def _invalidate_model_caches(self, draft_id: Optional[str], model_id: str) -> Dict[str, int]:
+    def _invalidate_model_caches(
+        self,
+        draft_id: Optional[str],
+        model_id: str,
+        *,
+        include_geometry_caches: bool = True,
+    ) -> Dict[str, int]:
         return invalidate_model_caches(
             loader=self._loader,
             draft_id=draft_id,
             model_id=model_id,
             composition_engine=self._composition_engine,
+            include_geometry_caches=include_geometry_caches,
         )
 
     def _check_plugins_available(self, model: ModelDefinition) -> None:
@@ -549,6 +643,19 @@ class DraftService:
                     )
                     optional_files.append((Path(opt_name), opt_text))
 
+            # If cloning a draft with registered mesh assets, verify and copy all
+            # committed immutable blobs so the cloned draft is self-contained.
+            cloned_asset_blobs: List[Tuple[Path, bytes]] = []
+            if source_model.assets and source_model.origin == ORIGIN_USER_DEFINED and source_model.draft_id:
+                for aid in sorted(source_model.assets.keys()):
+                    rec = source_model.assets[aid]
+                    blob_bytes = self._draft_storage.read_verified_draft_blob(
+                        source_model.draft_id,
+                        rec.content_sha256,
+                        expected_byte_length=rec.byte_length,
+                    )
+                    cloned_asset_blobs.append((Path(rec.storage_path), blob_bytes))
+
             component_files: List[Tuple[Path, str]] = []
             for comp_rel in component_rel_paths:
                 comp_text = _read_confined_source_text(
@@ -607,6 +714,19 @@ class DraftService:
                     _write_staged_text(
                         stage_dir, rel_preset, preset_content, label=f"preset '{rel_preset.as_posix()}'"
                     )
+                for rel_blob, blob_bytes in cloned_asset_blobs:
+                    blob_target = assert_path_within_root(
+                        stage_dir / rel_blob,
+                        stage_dir,
+                        allow_equal=False,
+                        reject_symlinks=True,
+                        label=f"cloned asset blob '{rel_blob.name}'",
+                    )
+                    blob_target.parent.mkdir(parents=True, exist_ok=True)
+                    with blob_target.open("wb") as handle:
+                        handle.write(blob_bytes)
+                        handle.flush()
+                        os.fsync(handle.fileno())
 
                 # Validate the staged draft strictly before atomic rename makes it visible
                 staged_model = load_model_definition(
@@ -614,6 +734,9 @@ class DraftService:
                     origin=ORIGIN_USER_DEFINED,
                     expected_draft_id=draft_id,
                     root_boundary=self._draft_storage.drafts_dir,
+                    registry=self._registry,
+                    draft_storage=self._draft_storage,
+                    blob_root_override=stage_dir,
                 )
                 self._check_plugins_available(staged_model)
                 if staged_model.model_id != new_model_id or staged_model.draft_id != draft_id:
@@ -685,7 +808,17 @@ class DraftService:
         self,
         draft_id: str,
         expected_revision: Any,
-        changes: Mapping[str, Union[str, Dict[str, Any], None]],
+        changes: Optional[Mapping[str, Union[str, Dict[str, Any], None]]] = None,
+        *,
+        changes_builder: Optional[
+            Callable[
+                [ModelDefinition, Mapping[str, str]],
+                Mapping[str, Union[str, Dict[str, Any], None]],
+            ]
+        ] = None,
+        allow_noop: bool = False,
+        invalidate_geometry_caches: bool = True,
+        validate_geometry: bool = False,
     ) -> Dict[str, Any]:
         """Atomically apply transactional multi-file YAML updates to a user-defined draft.
 
@@ -698,6 +831,7 @@ class DraftService:
             draft_id=draft_id,
             expected_revision=expected_revision,
             changes=changes,
+            changes_builder=changes_builder,
             loader=self._loader,
             registry=self._registry,
             draft_storage=self._draft_storage,
@@ -709,7 +843,511 @@ class DraftService:
             conflict_error_cls=RevisionConflictError,
             filesystem_error_cls=DraftFilesystemError,
             now_iso_fn=utc_now_iso,
+            allow_noop=allow_noop,
+            invalidate_geometry_caches=invalidate_geometry_caches,
+            preset_service=self._preset_service,
+            validate_geometry=validate_geometry,
         )
+
+    def update_draft_parameter_lifecycle(
+        self,
+        model_id: str,
+        parameter_id: str,
+        payload: Any,
+    ) -> Dict[str, Any]:
+        """Transactionally deprecate, reactivate, or update replacement metadata on a draft parameter.
+
+        Uses ``DraftService.update_draft_files()`` exclusively so revision verification,
+        complete replacement-graph validation, no-op detection, YAML patching, atomic
+        snapshot commitment, and rollback all execute inside the single unified lock.
+        Lifecycle-only changes do not evict geometry caches or regenerate meshes.
+        """
+        clean_model_id = validate_safe_identifier(model_id, "model_id")
+        clean_param_id = validate_parameter_identifier(parameter_id)
+
+        if not isinstance(payload, dict):
+            raise InvalidDraftMetadataError(
+                "Parameter lifecycle payload must be a JSON object.",
+                code="invalid_request",
+            )
+
+        allowed_top_keys = frozenset({"expectedModelRevision", "changes"})
+        unknown_top_keys = sorted(k for k in payload.keys() if k not in allowed_top_keys)
+        if unknown_top_keys:
+            raise ImmutableMetadataError(
+                f"Unsupported parameter lifecycle field(s): {', '.join(unknown_top_keys)}."
+            )
+
+        if "expectedModelRevision" not in payload:
+            msg = "Missing required 'expectedModelRevision' token. Reload the draft before updating lifecycle metadata."
+            raise InvalidDraftMetadataError(
+                msg,
+                field_errors={"expectedModelRevision": msg},
+                code="invalid_revision",
+            )
+        try:
+            expected_model_revision = validate_revision_token(
+                payload.get("expectedModelRevision"), "expectedModelRevision"
+            )
+        except DraftStorageError as exc:
+            raise InvalidDraftMetadataError(
+                str(exc),
+                field_errors={"expectedModelRevision": str(exc)},
+                code="invalid_revision",
+            ) from exc
+
+        raw_changes = payload.get("changes")
+        if not isinstance(raw_changes, dict) or not raw_changes:
+            raise InvalidDraftMetadataError(
+                "Parameter lifecycle update requires a non-empty 'changes' object.",
+                field_errors={"changes": "At least one lifecycle field ('deprecated' or 'replacementParameter') must be provided."},
+                code="invalid_request",
+            )
+
+        disallowed_msg = check_allowed_lifecycle_change_keys(raw_changes)
+        if disallowed_msg:
+            raise ImmutableMetadataError(disallowed_msg)
+
+        def _build_lifecycle_changes(
+            live_model: ModelDefinition,
+            current_files: Mapping[str, str],
+        ) -> Dict[str, str]:
+            existing_param = live_model.parameters.get(clean_param_id)
+            if existing_param is None:
+                raise ParameterNotFoundError(live_model.model_id, clean_param_id)
+
+            (
+                next_deprecated,
+                next_replacement,
+                is_noop,
+                field_errors,
+                error_code,
+            ) = resolve_and_validate_lifecycle_changes(
+                live_model, existing_param, raw_changes
+            )
+            if field_errors:
+                first_msg = next(iter(field_errors.values()))
+                raise InvalidDraftMetadataError(
+                    first_msg,
+                    field_errors=field_errors,
+                    code=error_code or "invalid_lifecycle_field",
+                )
+
+            if is_noop:
+                # Signal clean no-op to execute_draft_file_transaction: zero snapshots,
+                # zero revision bump, zero cache invalidation.
+                return {}
+
+            original_params_text = current_files.get("parameters.yaml")
+            if original_params_text is None:
+                raise SchemaValidationError("Draft is missing required 'parameters.yaml'.")
+
+            try:
+                updated_params_yaml = apply_parameter_lifecycle_to_yaml(
+                    original_params_text,
+                    clean_param_id,
+                    deprecated=next_deprecated,
+                    replacement_parameter=next_replacement,
+                )
+            except KeyError as exc:
+                raise ParameterNotFoundError(live_model.model_id, clean_param_id) from exc
+
+            return {"parameters.yaml": updated_params_yaml}
+
+        try:
+            tx_result = self.update_draft_files(
+                clean_model_id,
+                expected_model_revision,
+                changes_builder=_build_lifecycle_changes,
+                allow_noop=True,
+                invalidate_geometry_caches=False,
+            )
+        except RevisionConflictError as conflict:
+            latest_param_json: Optional[Dict[str, Any]] = conflict.current_parameter
+            if latest_param_json is None:
+                try:
+                    fresh = self._loader.load(clean_model_id, force_reload=True)
+                    fresh_param = fresh.parameters.get(clean_param_id)
+                    if fresh_param is not None:
+                        latest_param_json = fresh_param.to_json()
+                except Exception:
+                    latest_param_json = None
+            raise RevisionConflictError(
+                "Draft was modified since you loaded it. Reload the latest parameter definition before updating lifecycle metadata.",
+                current_revision=conflict.current_revision,
+                current_metadata=conflict.current_metadata,
+                current_manifest_revision=conflict.current_manifest_revision,
+                current_model_revision=conflict.current_model_revision,
+                current_parameter=latest_param_json,
+            ) from conflict
+
+        is_noop = bool(tx_result.get("noOp", False))
+        # On a no-op, load via cache without forcing unnecessary re-read; on commit, loader was invalidated.
+        reloaded = self._loader.load(tx_result["modelId"], force_reload=not is_noop)
+        updated_param = reloaded.parameters.get(clean_param_id)
+        if updated_param is None:
+            raise ParameterNotFoundError(reloaded.model_id, clean_param_id)
+
+        detail_json = self._build_model_detail_json(reloaded)
+        return {
+            "draftId": reloaded.draft_id,
+            "modelId": reloaded.model_id,
+            "modelVersion": reloaded.model_version,
+            "parameterId": updated_param.id,
+            "deprecated": updated_param.deprecated,
+            "replacementParameter": updated_param.replacement_parameter,
+            "noOp": is_noop,
+            "revision": tx_result["manifestRevision"],
+            "manifestRevision": tx_result["manifestRevision"],
+            "modelRevision": tx_result["modelRevision"],
+            "updatedAt": tx_result["updatedAt"],
+            "parameter": updated_param.to_json(),
+            "model": detail_json,
+        }
+
+    def _build_model_detail_json(self, model: ModelDefinition) -> Dict[str, Any]:
+        """Serialize ModelDefinition detail with plugin-declared configurationSchema attached."""
+        detail_json = model.to_detail_json()
+        detail_json["available"] = True
+        try:
+            family_plugin = self._registry.get_family(model.plugin)
+            detail_json["configurationSchema"] = family_plugin.get_configuration_schema(model)
+        except Exception:
+            detail_json["configurationSchema"] = {
+                "schemaVersion": "1.0",
+                "family": model.plugin,
+                "modelId": model.model_id,
+                "editable": False,
+                "unknownFieldsPolicy": "read_only_preserve",
+                "sections": [],
+            }
+        return detail_json
+
+    def update_draft_configuration(
+        self,
+        model_id: str,
+        payload: Any,
+    ) -> Dict[str, Any]:
+        """Transactionally update bounded numeric anatomical coefficients on an editable user draft.
+
+        Executes entirely inside `DraftService.update_draft_files()`'s unified lock:
+        verifies editable user-defined draft and `expectedModelRevision`, re-applies
+        strictly allow-listed plugin schema changes to a live candidate clone, runs
+        Tier A schema + Tier B semantic + isolated non-cached low-resolution Tier C
+        geometry validation, stages `anatomy.yaml` preserving all unrelated fields,
+        commits via immutable snapshots + `CURRENT`, and surgically invalidates only
+        the affected model's caches.
+        """
+        clean_model_id = validate_safe_identifier(model_id, "model_id")
+
+        if not isinstance(payload, dict):
+            raise InvalidDraftMetadataError(
+                "Configuration update payload must be a JSON object.",
+                code="invalid_request",
+            )
+
+        allowed_top_keys = frozenset({"expectedModelRevision", "changes"})
+        unknown_top_keys = sorted(k for k in payload.keys() if k not in allowed_top_keys)
+        if unknown_top_keys:
+            raise ImmutableMetadataError(
+                f"Unsupported configuration update field(s): {', '.join(unknown_top_keys)}."
+            )
+
+        if "expectedModelRevision" not in payload:
+            msg = "Missing required 'expectedModelRevision' token. Reload the draft before saving configuration changes."
+            raise InvalidDraftMetadataError(
+                msg,
+                field_errors={"expectedModelRevision": msg},
+                code="invalid_revision",
+            )
+        try:
+            expected_model_revision = validate_revision_token(
+                payload.get("expectedModelRevision"), "expectedModelRevision"
+            )
+        except DraftStorageError as exc:
+            raise InvalidDraftMetadataError(
+                str(exc),
+                field_errors={"expectedModelRevision": str(exc)},
+                code="invalid_revision",
+            ) from exc
+
+        raw_changes = payload.get("changes")
+        if not isinstance(raw_changes, dict) or not raw_changes:
+            raise InvalidDraftMetadataError(
+                "Configuration update requires a non-empty 'changes' object.",
+                field_errors={"changes": "At least one editable configuration field must be provided."},
+                code="invalid_configuration_patch",
+            )
+
+        # Import locally to avoid circular dependency with config_preview.py / draft_validator.py
+        from .config_preview import (
+            PreviewGeometryValidationError,
+            apply_configuration_updates_to_yaml,
+            apply_profile_updates_to_yaml,
+            normalize_and_apply_configuration_patch,
+        )
+        from .draft_validator import validate_model_definition_complete
+
+        validation_holder: List[Dict[str, Any]] = []
+
+        def _build_configuration_changes(
+            live_model: ModelDefinition,
+            current_files: Mapping[str, str],
+        ) -> Dict[str, str]:
+            family_plugin = self._registry.get_family(live_model.plugin)
+            schema = family_plugin.get_configuration_schema(live_model)
+
+            (
+                candidate_model,
+                updates_by_file,
+                changed_count,
+                semantic_issues,
+            ) = normalize_and_apply_configuration_patch(
+                live_model,
+                schema,
+                raw_changes,
+                self._registry,
+                require_non_empty=True,
+            )
+
+            anatomy_updates = updates_by_file.get("anatomy.yaml") or {}
+            profile_updates = updates_by_file.get("profiles.yaml") or {}
+            if changed_count == 0 or (not anatomy_updates and not profile_updates):
+                # No-op: zero snapshots, unchanged revisions, zero cache evictions.
+                return {}
+
+            # Complete-draft validation on the final candidate state inside the lock (ANAT-225B):
+            # validates schema, plugin, configuration, expressions, profiles, dependencies,
+            # and isolated non-caching low-res Tier C geometry & attachments.
+            extra_sem_diags = [
+                {
+                    "severity": str(i.get("severity", "warning")).lower(),
+                    "code": str(i.get("code", "configuration_notice")),
+                    "category": "configuration",
+                    "message": str(i.get("message", "")),
+                    **({"path": str(i["path"])} if i.get("path") else {}),
+                }
+                for i in semantic_issues
+                if isinstance(i, dict) and str(i.get("severity", "")).lower() != "error"
+            ]
+            validation_json = validate_model_definition_complete(
+                candidate_model,
+                registry=self._registry,
+                preset_service=self._preset_service,
+                include_geometry=True,
+                extra_diagnostics=extra_sem_diags,
+            )
+            if not validation_json.get("valid", False):
+                first_err = (
+                    validation_json["errors"][0].get("message")
+                    if validation_json.get("errors")
+                    else "Candidate configuration failed complete draft validation."
+                )
+                raise PreviewGeometryValidationError(
+                    str(first_err),
+                    validation=validation_json,
+                    model_id=live_model.model_id,
+                    draft_id=live_model.draft_id,
+                    expected_model_revision=expected_model_revision,
+                    model_revision=live_model.model_revision,
+                    base_geometry_config_revision=live_model.geometry_config_revision or "",
+                    candidate_geometry_config_revision=candidate_model.geometry_config_revision or "",
+                )
+            validation_holder.append(validation_json)
+
+            staged_files: Dict[str, str] = {}
+            if anatomy_updates:
+                original_anatomy_text = current_files.get("anatomy.yaml")
+                if original_anatomy_text is None:
+                    raise SchemaValidationError("Draft is missing required 'anatomy.yaml'.")
+                staged_files["anatomy.yaml"] = apply_configuration_updates_to_yaml(
+                    original_anatomy_text,
+                    anatomy_updates,
+                )
+
+            if profile_updates:
+                original_profiles_text = current_files.get("profiles.yaml")
+                if original_profiles_text is None:
+                    raise SchemaValidationError("Draft is missing required 'profiles.yaml'.")
+                staged_files["profiles.yaml"] = apply_profile_updates_to_yaml(
+                    original_profiles_text,
+                    profile_updates,
+                )
+
+            return staged_files
+
+        try:
+            tx_result = self.update_draft_files(
+                clean_model_id,
+                expected_model_revision,
+                changes_builder=_build_configuration_changes,
+                allow_noop=True,
+                invalidate_geometry_caches=True,
+            )
+        except RevisionConflictError as conflict:
+            latest_schema: Optional[Dict[str, Any]] = conflict.current_configuration_schema
+            if latest_schema is None:
+                try:
+                    fresh_model = self._loader.load(clean_model_id, force_reload=True)
+                    latest_schema = self._registry.get_family(
+                        fresh_model.plugin
+                    ).get_configuration_schema(fresh_model)
+                except Exception:
+                    latest_schema = None
+            raise RevisionConflictError(
+                "Draft was modified since you loaded it. Reload the latest configuration before saving.",
+                current_revision=conflict.current_revision,
+                current_metadata=conflict.current_metadata,
+                current_manifest_revision=conflict.current_manifest_revision,
+                current_model_revision=conflict.current_model_revision,
+                current_configuration_schema=latest_schema,
+            ) from conflict
+
+        is_noop = bool(tx_result.get("noOp", False))
+        reloaded = self._loader.load(tx_result["modelId"], force_reload=not is_noop)
+        detail_json = self._build_model_detail_json(reloaded)
+        return {
+            "draftId": reloaded.draft_id,
+            "modelId": reloaded.model_id,
+            "modelVersion": reloaded.model_version,
+            "revision": tx_result["manifestRevision"],
+            "manifestRevision": tx_result["manifestRevision"],
+            "modelRevision": tx_result["modelRevision"],
+            "geometryConfigRevision": reloaded.geometry_config_revision,
+            "updatedAt": tx_result["updatedAt"],
+            "noOp": is_noop,
+            "validation": validation_holder[0] if validation_holder else None,
+            "model": detail_json,
+        }
+
+    def delete_draft_parameter(
+        self,
+        model_id: str,
+        parameter_id: str,
+        payload: Any,
+    ) -> Dict[str, Any]:
+        """Safely and transactionally delete an unused, unbound parameter from a user draft.
+
+        Prevents TOCTOU races by executing revision verification, fresh dependency
+        revalidation (via ANAT-224D.1), eligibility enforcement, YAML removal, full
+        staged model validation, and atomic snapshot commit inside the single unified
+        ``DraftService.update_draft_files()`` transaction lock.
+        """
+        clean_model_id = validate_safe_identifier(model_id, "model_id")
+        clean_param_id = validate_parameter_identifier(parameter_id)
+
+        if not isinstance(payload, dict):
+            raise InvalidDraftMetadataError("Parameter deletion payload must be a JSON object.")
+
+        allowed_top_keys = frozenset({"expectedModelRevision"})
+        unknown_top_keys = sorted(k for k in payload.keys() if k not in allowed_top_keys)
+        if unknown_top_keys:
+            raise ImmutableMetadataError(
+                f"Unsupported parameter deletion field(s): {', '.join(unknown_top_keys)}."
+            )
+
+        if "expectedModelRevision" not in payload:
+            msg = "Missing required 'expectedModelRevision' token. Reload the draft before deleting a parameter."
+            raise InvalidDraftMetadataError(msg, field_errors={"expectedModelRevision": msg})
+        try:
+            expected_model_revision = validate_revision_token(
+                payload.get("expectedModelRevision"), "expectedModelRevision"
+            )
+        except DraftStorageError as exc:
+            raise InvalidDraftMetadataError(
+                str(exc), field_errors={"expectedModelRevision": str(exc)}
+            ) from exc
+
+        # Import locally to avoid circular import between parameter_dependencies and draft_service.
+        from .parameter_dependencies import analyze_parameter_dependencies
+
+        def _build_deletion_changes(
+            live_model: ModelDefinition,
+            current_files: Mapping[str, str],
+        ) -> Dict[str, str]:
+            # Executed atomically INSIDE the unified draft transaction lock AFTER
+            # verifying expectedModelRevision against the live on-disk snapshot.
+            if clean_param_id not in live_model.parameters:
+                raise ParameterNotFoundError(live_model.model_id, clean_param_id)
+
+            report = analyze_parameter_dependencies(
+                live_model,
+                clean_param_id,
+                preset_service=self._preset_service,
+                registry=self._registry,
+                require_complete=True,
+            )
+
+            blocked = evaluate_parameter_deletion_eligibility(
+                live_model, clean_param_id, report
+            )
+            if blocked is not None:
+                code, message = blocked
+                raise ParameterDeletionBlockedError(
+                    message,
+                    model_id=live_model.model_id,
+                    parameter_id=clean_param_id,
+                    code=code,
+                    dependency_report=report,
+                )
+
+            original_params_text = current_files.get("parameters.yaml")
+            if original_params_text is None:
+                raise SchemaValidationError("Draft is missing required 'parameters.yaml'.")
+
+            try:
+                updated_params_yaml = remove_parameter_from_yaml(
+                    original_params_text, clean_param_id
+                )
+            except KeyError as exc:
+                raise ParameterNotFoundError(live_model.model_id, clean_param_id) from exc
+
+            return {"parameters.yaml": updated_params_yaml}
+
+        try:
+            tx_result = self.update_draft_files(
+                clean_model_id,
+                expected_model_revision,
+                changes_builder=_build_deletion_changes,
+            )
+        except RevisionConflictError as conflict:
+            latest_param_json: Optional[Dict[str, Any]] = conflict.current_parameter
+            if latest_param_json is None:
+                try:
+                    fresh = self._loader.load(clean_model_id, force_reload=True)
+                    fresh_param = fresh.parameters.get(clean_param_id)
+                    if fresh_param is not None:
+                        latest_param_json = fresh_param.to_json()
+                except Exception:
+                    latest_param_json = None
+            raise RevisionConflictError(
+                "Draft was modified since you loaded it. Reload the latest draft and re-check dependencies before deleting.",
+                current_revision=conflict.current_revision,
+                current_metadata=conflict.current_metadata,
+                current_manifest_revision=conflict.current_manifest_revision,
+                current_model_revision=conflict.current_model_revision,
+                current_parameter=latest_param_json,
+            ) from conflict
+
+        reloaded = self._loader.load(tx_result["modelId"], force_reload=True)
+        if clean_param_id in reloaded.parameters:
+            raise DraftFilesystemError(
+                f"Parameter '{clean_param_id}' was not removed after transactional commit."
+            )
+
+        detail_json = self._build_model_detail_json(reloaded)
+        return {
+            "draftId": reloaded.draft_id,
+            "modelId": reloaded.model_id,
+            "modelVersion": reloaded.model_version,
+            "parameterId": clean_param_id,
+            "deleted": True,
+            "revision": tx_result["manifestRevision"],
+            "manifestRevision": tx_result["manifestRevision"],
+            "modelRevision": tx_result["modelRevision"],
+            "updatedAt": tx_result["updatedAt"],
+            "model": detail_json,
+        }
 
     def create_draft_parameter(
         self,
@@ -840,8 +1478,7 @@ class DraftService:
         if created_param is None:
             raise ParameterNotFoundError(reloaded.model_id, param_id)
 
-        detail_json = reloaded.to_detail_json()
-        detail_json["available"] = True
+        detail_json = self._build_model_detail_json(reloaded)
         return {
             "draftId": reloaded.draft_id,
             "modelId": reloaded.model_id,
@@ -1006,8 +1643,7 @@ class DraftService:
         if updated_param is None:
             raise ParameterNotFoundError(reloaded.model_id, clean_param_id)
 
-        detail_json = reloaded.to_detail_json()
-        detail_json["available"] = True
+        detail_json = self._build_model_detail_json(reloaded)
         return {
             "draftId": reloaded.draft_id,
             "modelId": reloaded.model_id,
@@ -1151,6 +1787,7 @@ class DraftService:
                         origin=ORIGIN_USER_DEFINED,
                         expected_draft_id=current_model.draft_id,
                         root_boundary=self._draft_storage.drafts_dir,
+                        registry=self._registry,
                     )
                     latest_summary = latest_model.to_summary_json()
                     latest_summary["available"] = True
@@ -1227,6 +1864,7 @@ class DraftService:
                             origin=ORIGIN_USER_DEFINED,
                             expected_draft_id=current_model.draft_id,
                             root_boundary=revisions_root,
+                            registry=self._registry,
                         )
                         self._check_plugins_available(staged_model)
                         if (
@@ -1287,6 +1925,8 @@ class DraftService:
                             origin=ORIGIN_USER_DEFINED,
                             expected_draft_id=current_model.draft_id,
                             root_boundary=self._draft_storage.drafts_dir,
+                            registry=self._registry,
+                            draft_storage=self._draft_storage,
                         )
                         self._check_plugins_available(reloaded)
                         if (
@@ -1309,7 +1949,529 @@ class DraftService:
                             pass
                         raise
 
-            self._invalidate_model_caches(current_model.draft_id, current_model.model_id)
+            self._invalidate_model_caches(
+                current_model.draft_id,
+                current_model.model_id,
+                include_geometry_caches=False,
+            )
             summary = reloaded.to_summary_json()
             summary["available"] = True
             return summary
+
+    # ------------------------------------------------------------------
+    # Transactional Semantic Region Management (ANAT-304B)
+    # ------------------------------------------------------------------
+
+    def _ensure_editable_draft_for_regions(self, model_id: str) -> str:
+        """Verify target model exists and is an editable user-defined draft before mutation."""
+        clean_model_id = validate_safe_identifier(model_id, "model_id")
+        loaded = self._loader.load(clean_model_id, force_reload=True)
+        if (
+            loaded.origin != ORIGIN_USER_DEFINED
+            or loaded.status != "draft"
+            or not loaded.draft_id
+        ):
+            raise ReadOnlyModelError(
+                f"Model '{loaded.model_id}' is read-only ({loaded.origin}, {loaded.status}) "
+                "and semantic regions cannot be modified. Create a draft first."
+            )
+        return clean_model_id
+
+    def _parse_region_expected_revision(self, payload: Any) -> str:
+        raw_rev = extract_expected_model_revision(payload)
+        try:
+            return validate_revision_token(raw_rev, "expectedModelRevision")
+        except DraftStorageError as exc:
+            raise SemanticRegionOperationError(
+                str(exc),
+                code="invalid_request",
+                field_errors={"expectedModelRevision": str(exc)},
+            ) from exc
+
+    def _build_semantic_region_response(
+        self,
+        tx_result: Dict[str, Any],
+        reloaded: ModelDefinition,
+        *,
+        region: Optional[SemanticRegionRecord] = None,
+        extra: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        doc_json = reloaded.semantic_regions.to_api_json(
+            model_id=reloaded.model_id,
+            model_revision=tx_result["modelRevision"],
+            model_version=reloaded.model_version,
+        )
+        resp: Dict[str, Any] = {
+            "draftId": reloaded.draft_id,
+            "modelId": reloaded.model_id,
+            "modelVersion": reloaded.model_version,
+            "revision": tx_result["manifestRevision"],
+            "manifestRevision": tx_result["manifestRevision"],
+            "modelRevision": tx_result["modelRevision"],
+            "geometryConfigRevision": reloaded.geometry_config_revision,
+            "updatedAt": tx_result["updatedAt"],
+            "noOp": bool(tx_result.get("noOp", False)),
+            "schemaVersion": doc_json["schemaVersion"],
+            "regions": doc_json["regions"],
+            "count": doc_json["count"],
+        }
+        if region is not None:
+            resp["region"] = region.to_json()
+        if extra:
+            resp.update(extra)
+        return resp
+
+    def create_draft_semantic_region(
+        self,
+        model_id: str,
+        payload: Any,
+    ) -> Dict[str, Any]:
+        """Transactionally create a new semantic region in an editable user-defined draft."""
+        clean_model_id = self._ensure_editable_draft_for_regions(model_id)
+        expected_rev = self._parse_region_expected_revision(payload)
+        created_holder: List[SemanticRegionRecord] = []
+
+        def _build_changes(
+            live_model: ModelDefinition,
+            _current_files: Mapping[str, str],
+        ) -> Dict[str, str]:
+            next_doc, created = apply_create_region(live_model.semantic_regions, payload)
+            created_holder.append(created)
+            return {SEMANTIC_REGION_FILENAME: serialize_semantic_region_file(next_doc)}
+
+        tx_result = self.update_draft_files(
+            clean_model_id,
+            expected_rev,
+            changes_builder=_build_changes,
+            allow_noop=False,
+            invalidate_geometry_caches=False,
+            validate_geometry=False,
+        )
+        reloaded = self._loader.load(tx_result["modelId"], force_reload=True)
+        return self._build_semantic_region_response(
+            tx_result,
+            reloaded,
+            region=created_holder[0] if created_holder else None,
+        )
+
+    def update_draft_semantic_region(
+        self,
+        model_id: str,
+        region_id: str,
+        payload: Any,
+    ) -> Dict[str, Any]:
+        """Transactionally update editable metadata (`name`, `description`) of a semantic region."""
+        if not is_valid_region_id(region_id):
+            raise SemanticRegionOperationError(
+                f"Invalid regionId {region_id!r}.",
+                code="invalid_region_id",
+            )
+        clean_model_id = self._ensure_editable_draft_for_regions(model_id)
+        expected_rev = self._parse_region_expected_revision(payload)
+        updated_holder: List[SemanticRegionRecord] = []
+
+        def _build_changes(
+            live_model: ModelDefinition,
+            _current_files: Mapping[str, str],
+        ) -> Dict[str, str]:
+            next_doc, updated, changed = apply_update_region_metadata(
+                live_model.semantic_regions,
+                live_model.model_id,
+                region_id,
+                payload,
+            )
+            updated_holder.append(updated)
+            if not changed:
+                return {}
+            return {SEMANTIC_REGION_FILENAME: serialize_semantic_region_file(next_doc)}
+
+        tx_result = self.update_draft_files(
+            clean_model_id,
+            expected_rev,
+            changes_builder=_build_changes,
+            allow_noop=True,
+            invalidate_geometry_caches=False,
+            validate_geometry=False,
+        )
+        is_noop = bool(tx_result.get("noOp", False))
+        reloaded = self._loader.load(tx_result["modelId"], force_reload=not is_noop)
+        return self._build_semantic_region_response(
+            tx_result,
+            reloaded,
+            region=updated_holder[0] if updated_holder else None,
+        )
+
+    def reparent_draft_semantic_region(
+        self,
+        model_id: str,
+        region_id: str,
+        payload: Any,
+    ) -> Dict[str, Any]:
+        """Transactionally move a semantic region (and its intact subtree) to a new parent or root."""
+        if not is_valid_region_id(region_id):
+            raise SemanticRegionOperationError(
+                f"Invalid regionId {region_id!r}.",
+                code="invalid_region_id",
+            )
+        clean_model_id = self._ensure_editable_draft_for_regions(model_id)
+        expected_rev = self._parse_region_expected_revision(payload)
+        moved_holder: List[SemanticRegionRecord] = []
+
+        def _build_changes(
+            live_model: ModelDefinition,
+            _current_files: Mapping[str, str],
+        ) -> Dict[str, str]:
+            next_doc, moved, changed = apply_reparent_region(
+                live_model.semantic_regions,
+                live_model.model_id,
+                region_id,
+                payload,
+            )
+            moved_holder.append(moved)
+            if not changed:
+                return {}
+            return {SEMANTIC_REGION_FILENAME: serialize_semantic_region_file(next_doc)}
+
+        tx_result = self.update_draft_files(
+            clean_model_id,
+            expected_rev,
+            changes_builder=_build_changes,
+            allow_noop=True,
+            invalidate_geometry_caches=False,
+            validate_geometry=False,
+        )
+        is_noop = bool(tx_result.get("noOp", False))
+        reloaded = self._loader.load(tx_result["modelId"], force_reload=not is_noop)
+        return self._build_semantic_region_response(
+            tx_result,
+            reloaded,
+            region=moved_holder[0] if moved_holder else None,
+        )
+
+    def reorder_draft_semantic_regions(
+        self,
+        model_id: str,
+        payload: Any,
+    ) -> Dict[str, Any]:
+        """Transactionally reorder one complete sibling group deterministically."""
+        clean_model_id = self._ensure_editable_draft_for_regions(model_id)
+        expected_rev = self._parse_region_expected_revision(payload)
+        parent_holder: List[Optional[str]] = []
+
+        def _build_changes(
+            live_model: ModelDefinition,
+            _current_files: Mapping[str, str],
+        ) -> Dict[str, str]:
+            next_doc, parent_id, changed = apply_reorder_siblings(
+                live_model.semantic_regions,
+                payload,
+            )
+            parent_holder.append(parent_id)
+            if not changed:
+                return {}
+            return {SEMANTIC_REGION_FILENAME: serialize_semantic_region_file(next_doc)}
+
+        tx_result = self.update_draft_files(
+            clean_model_id,
+            expected_rev,
+            changes_builder=_build_changes,
+            allow_noop=True,
+            invalidate_geometry_caches=False,
+            validate_geometry=False,
+        )
+        is_noop = bool(tx_result.get("noOp", False))
+        reloaded = self._loader.load(tx_result["modelId"], force_reload=not is_noop)
+        return self._build_semantic_region_response(
+            tx_result,
+            reloaded,
+            extra={"parentRegionId": parent_holder[0] if parent_holder else None},
+        )
+
+    def delete_draft_semantic_region(
+        self,
+        model_id: str,
+        region_id: str,
+        payload: Any,
+    ) -> Dict[str, Any]:
+        """Conservatively and transactionally delete a leaf semantic region (no cascade)."""
+        if not is_valid_region_id(region_id):
+            raise SemanticRegionOperationError(
+                f"Invalid regionId {region_id!r}.",
+                code="invalid_region_id",
+            )
+        clean_model_id = self._ensure_editable_draft_for_regions(model_id)
+        expected_rev = self._parse_region_expected_revision(payload)
+
+        def _build_changes(
+            live_model: ModelDefinition,
+            _current_files: Mapping[str, str],
+        ) -> Dict[str, str]:
+            from .geometry_binding_service import inspect_region_binding_dependencies
+
+            binding_deps = inspect_region_binding_dependencies(live_model, region_id)
+            if binding_deps["bindingCount"] > 0:
+                raise SemanticRegionOperationError(
+                    (
+                        f"Region '{region_id}' is referenced by {binding_deps['bindingCount']} "
+                        f"geometry binding(s) and cannot be deleted until those bindings are resolved."
+                    ),
+                    code="region_referenced_by_bindings",
+                    status_code=409,
+                    region_id=region_id,
+                    extra={"bindingIds": list(binding_deps["bindingIds"])},
+                )
+            next_doc, _deleted = apply_delete_region(
+                live_model.semantic_regions,
+                live_model.model_id,
+                region_id,
+                payload,
+            )
+            return {SEMANTIC_REGION_FILENAME: serialize_semantic_region_file(next_doc)}
+
+        tx_result = self.update_draft_files(
+            clean_model_id,
+            expected_rev,
+            changes_builder=_build_changes,
+            allow_noop=False,
+            invalidate_geometry_caches=False,
+            validate_geometry=False,
+        )
+        reloaded = self._loader.load(tx_result["modelId"], force_reload=True)
+        return self._build_semantic_region_response(
+            tx_result,
+            reloaded,
+            extra={"deleted": True, "deletedRegionId": region_id},
+        )
+
+    # ------------------------------------------------------------------
+    # Transactional Geometry Binding Management (ANAT-305B)
+    # ------------------------------------------------------------------
+
+    def _ensure_editable_draft_for_bindings(self, model_id: str) -> str:
+        """Verify target model exists and is an editable user-defined draft before binding mutation."""
+        clean_model_id = validate_safe_identifier(model_id, "model_id")
+        loaded = self._loader.load(clean_model_id, force_reload=True)
+        if (
+            loaded.origin != ORIGIN_USER_DEFINED
+            or loaded.status != "draft"
+            or not loaded.draft_id
+        ):
+            raise ReadOnlyModelError(
+                f"Model '{loaded.model_id}' is read-only ({loaded.origin}, {loaded.status}) "
+                "and geometry bindings cannot be modified. Create a draft first."
+            )
+        return clean_model_id
+
+    def _parse_binding_expected_revision(self, payload: Any) -> str:
+        raw_rev = extract_binding_expected_model_revision(payload)
+        try:
+            return validate_revision_token(raw_rev, "expectedModelRevision")
+        except DraftStorageError as exc:
+            raise GeometryBindingOperationError(
+                str(exc),
+                code="invalid_request",
+                field_errors={"expectedModelRevision": str(exc)},
+            ) from exc
+
+    def _build_geometry_binding_response(
+        self,
+        tx_result: Dict[str, Any],
+        reloaded: ModelDefinition,
+        *,
+        binding: Optional[GeometryBindingRecord] = None,
+        extra: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        ordered = reloaded.geometry_bindings.ordered_bindings()
+        dependencies = build_geometry_binding_dependency_index(reloaded)
+        resp: Dict[str, Any] = {
+            "draftId": reloaded.draft_id,
+            "modelId": reloaded.model_id,
+            "modelVersion": reloaded.model_version,
+            "revision": tx_result["manifestRevision"],
+            "manifestRevision": tx_result["manifestRevision"],
+            "modelRevision": tx_result["modelRevision"],
+            "geometryConfigRevision": reloaded.geometry_config_revision,
+            "updatedAt": tx_result["updatedAt"],
+            "noOp": bool(tx_result.get("noOp", False)),
+            "schemaVersion": reloaded.geometry_bindings.schema_version,
+            "hasDocument": reloaded.geometry_bindings.has_document,
+            "bindings": [b.to_json() for b in ordered],
+            "count": len(ordered),
+            "totalCount": len(ordered),
+            "dependencies": dependencies,
+            "validation": {
+                "valid": True,
+                "diagnostics": [],
+            },
+        }
+        if binding is not None:
+            resp["binding"] = binding.to_json()
+        if extra:
+            resp.update(extra)
+        return resp
+
+    def create_draft_geometry_binding(
+        self,
+        model_id: str,
+        payload: Any,
+    ) -> Dict[str, Any]:
+        """Transactionally create a new geometry binding in an editable user-defined draft."""
+        clean_model_id = self._ensure_editable_draft_for_bindings(model_id)
+        expected_rev = self._parse_binding_expected_revision(payload)
+        created_holder: List[GeometryBindingRecord] = []
+
+        def _build_changes(
+            live_model: ModelDefinition,
+            _current_files: Mapping[str, str],
+        ) -> Dict[str, str]:
+            next_doc, created = apply_create_binding(
+                live_model,
+                payload,
+                draft_storage=self._draft_storage,
+            )
+            created_holder.append(created)
+            return {GEOMETRY_BINDING_FILENAME: serialize_geometry_binding_file(next_doc)}
+
+        tx_result = self.update_draft_files(
+            clean_model_id,
+            expected_rev,
+            changes_builder=_build_changes,
+            allow_noop=False,
+            invalidate_geometry_caches=False,
+            validate_geometry=False,
+        )
+        reloaded = self._loader.load(tx_result["modelId"], force_reload=True)
+        return self._build_geometry_binding_response(
+            tx_result,
+            reloaded,
+            binding=created_holder[0] if created_holder else None,
+        )
+
+    def update_draft_geometry_binding(
+        self,
+        model_id: str,
+        binding_id: str,
+        payload: Any,
+    ) -> Dict[str, Any]:
+        """Transactionally update membership (`replace`/`add`/`remove`) of an existing binding."""
+        if not is_valid_binding_id(binding_id):
+            raise GeometryBindingOperationError(
+                f"Invalid bindingId {binding_id!r}.",
+                code="invalid_binding_id",
+            )
+        clean_model_id = self._ensure_editable_draft_for_bindings(model_id)
+        expected_rev = self._parse_binding_expected_revision(payload)
+        updated_holder: List[GeometryBindingRecord] = []
+
+        def _build_changes(
+            live_model: ModelDefinition,
+            _current_files: Mapping[str, str],
+        ) -> Dict[str, str]:
+            next_doc, updated, changed = apply_update_binding_membership(
+                live_model,
+                binding_id,
+                payload,
+                draft_storage=self._draft_storage,
+            )
+            updated_holder.append(updated)
+            if not changed:
+                return {}
+            return {GEOMETRY_BINDING_FILENAME: serialize_geometry_binding_file(next_doc)}
+
+        tx_result = self.update_draft_files(
+            clean_model_id,
+            expected_rev,
+            changes_builder=_build_changes,
+            allow_noop=True,
+            invalidate_geometry_caches=False,
+            validate_geometry=False,
+        )
+        is_noop = bool(tx_result.get("noOp", False))
+        reloaded = self._loader.load(tx_result["modelId"], force_reload=not is_noop)
+        return self._build_geometry_binding_response(
+            tx_result,
+            reloaded,
+            binding=updated_holder[0] if updated_holder else None,
+        )
+
+    def delete_draft_geometry_binding(
+        self,
+        model_id: str,
+        binding_id: str,
+        payload: Any,
+    ) -> Dict[str, Any]:
+        """Transactionally delete an existing geometry binding by `bindingId` (zero cascade)."""
+        if not is_valid_binding_id(binding_id):
+            raise GeometryBindingOperationError(
+                f"Invalid bindingId {binding_id!r}.",
+                code="invalid_binding_id",
+            )
+        clean_model_id = self._ensure_editable_draft_for_bindings(model_id)
+        expected_rev = self._parse_binding_expected_revision(payload)
+
+        def _build_changes(
+            live_model: ModelDefinition,
+            _current_files: Mapping[str, str],
+        ) -> Dict[str, str]:
+            next_doc, _deleted = apply_delete_binding(
+                live_model,
+                binding_id,
+                payload,
+                draft_storage=self._draft_storage,
+            )
+            return {GEOMETRY_BINDING_FILENAME: serialize_geometry_binding_file(next_doc)}
+
+        tx_result = self.update_draft_files(
+            clean_model_id,
+            expected_rev,
+            changes_builder=_build_changes,
+            allow_noop=False,
+            invalidate_geometry_caches=False,
+            validate_geometry=False,
+        )
+        reloaded = self._loader.load(tx_result["modelId"], force_reload=True)
+        return self._build_geometry_binding_response(
+            tx_result,
+            reloaded,
+            extra={"deleted": True, "deletedBindingId": binding_id},
+        )
+
+    def bulk_update_draft_geometry_bindings(
+        self,
+        model_id: str,
+        payload: Any,
+    ) -> Dict[str, Any]:
+        """Atomically apply a bounded batch of geometry binding operations in one snapshot."""
+        clean_model_id = self._ensure_editable_draft_for_bindings(model_id)
+        expected_rev = self._parse_binding_expected_revision(payload)
+        ops_holder: List[List[Dict[str, Any]]] = []
+
+        def _build_changes(
+            live_model: ModelDefinition,
+            _current_files: Mapping[str, str],
+        ) -> Dict[str, str]:
+            next_doc, changed, op_results = apply_bulk_binding_operations(
+                live_model,
+                payload,
+                draft_storage=self._draft_storage,
+            )
+            ops_holder.append(op_results)
+            if not changed:
+                return {}
+            return {GEOMETRY_BINDING_FILENAME: serialize_geometry_binding_file(next_doc)}
+
+        tx_result = self.update_draft_files(
+            clean_model_id,
+            expected_rev,
+            changes_builder=_build_changes,
+            allow_noop=True,
+            invalidate_geometry_caches=False,
+            validate_geometry=False,
+        )
+        is_noop = bool(tx_result.get("noOp", False))
+        reloaded = self._loader.load(tx_result["modelId"], force_reload=not is_noop)
+        return self._build_geometry_binding_response(
+            tx_result,
+            reloaded,
+            extra={"operations": ops_holder[0] if ops_holder else []},
+        )

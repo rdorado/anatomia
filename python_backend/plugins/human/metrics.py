@@ -7,14 +7,119 @@ geometry with minimal overhead.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import json
 import threading
 from collections import OrderedDict
-from typing import Any, Dict, Set, Tuple
+from typing import Any, Dict, Iterator, Set, Tuple
 
 from ...core.expressions import CompiledMetricGraph
 from ...schemas.model_schema import ModelDefinition
+from ...services.expression_validator import get_allowed_expression_parameters
+
+_BYPASS_GRAPH_CACHE = threading.local()
+
+
+@contextmanager
+def isolated_metric_graph_evaluation() -> Iterator[None]:
+    """Thread-local guard preventing preview/validation runs from polluting `_GRAPH_CACHE`."""
+    prev = getattr(_BYPASS_GRAPH_CACHE, "active", False)
+    _BYPASS_GRAPH_CACHE.active = True
+    try:
+        yield
+    finally:
+        _BYPASS_GRAPH_CACHE.active = prev
+
+REQUIRED_HEAD_METRICS: Tuple[str, ...] = (
+    "head_sx",
+    "head_sy",
+    "head_sz",
+    "crown_y",
+    "hairline_y",
+    "brow_y",
+    "eye_y",
+    "cheek_y",
+    "nose_top_y",
+    "nose_length",
+    "nose_tip_y",
+    "nose_base_y",
+    "mouth_y",
+    "chin_sulcus_y",
+    "chin_y",
+    "jaw_y",
+    "eye_x",
+    "eye_radius",
+    "eye_openness",
+    "eye_tilt_rad",
+    "eye_depth",
+    "brow_ridge",
+    "nose_width",
+    "nose_bridge_proj",
+    "nose_tip_proj",
+    "nose_tip_size",
+    "nose_tip_angle",
+    "nose_bump",
+    "nostril_flare",
+    "nostril_size",
+    "mouth_half_width",
+    "mouth_curve",
+    "upper_lip_thick",
+    "lower_lip_thick",
+    "lip_fullness",
+    "cupid_bow",
+    "mouth_protrusion",
+    "philtrum_depth",
+    "forehead_slope",
+    "cheekbone_width",
+    "cheek_fullness",
+    "jaw_half_width",
+    "jaw_angle",
+    "chin_half_width",
+    "chin_proj",
+    "neck_length",
+    "neck_width",
+    "neck_depth",
+    "adams_apple",
+    "shoulder_width",
+    "collarbone_val",
+    "ear_scale",
+    "ear_top_y",
+    "ear_bottom_y",
+    "ear_center_y",
+    "ear_center_z",
+    "ear_height",
+    "ear_width",
+    "ear_flare",
+    "ear_lobe_scale",
+)
+
+REQUIRED_BODY_METRICS: Tuple[str, ...] = (
+    "hScale",
+    "torsoLen",
+    "shoulderW",
+    "chestW",
+    "waistW",
+    "hipW",
+    "chestDF",
+    "chestDB",
+    "waistDF",
+    "waistDB",
+    "hipDF",
+    "hipDB",
+    "bustAmp",
+    "gluteAmp",
+    "armLen",
+    "armThickBase",
+    "bicepMult",
+    "forearmMult",
+    "handScale",
+    "legLen",
+    "stanceMult",
+    "thighMult",
+    "calfMult",
+    "footScale",
+)
 
 _MAX_GRAPH_CACHE = 64
 _GRAPH_LOCK = threading.Lock()
@@ -49,6 +154,8 @@ def _get_compiled_graph(
     allowed_inputs: Set[str],
     cache_tag: str,
 ) -> CompiledMetricGraph:
+    if getattr(_BYPASS_GRAPH_CACHE, "active", False):
+        return CompiledMetricGraph(expressions, allowed_inputs)
     sig = hashlib.sha256(
         json.dumps({"exprs": expressions, "inputs": sorted(allowed_inputs)}, sort_keys=True).encode("utf-8")
     ).hexdigest()
@@ -67,11 +174,8 @@ def _get_compiled_graph(
 
 
 def compute_head_metrics(model: ModelDefinition, params: Dict[str, Any]) -> Dict[str, float]:
-    numeric_inputs = {
-        pid: float(params[pid])
-        for pid, pdef in model.parameters.items()
-        if pdef.type in ("float", "integer") and pdef.binding_status != "unbound"
-    }
+    allowed_params = get_allowed_expression_parameters(model.parameters)
+    numeric_inputs = {pid: float(params[pid]) for pid in allowed_params}
     exprs = model.anatomy.get("derivedHeadMetrics", {})
     graph = _get_compiled_graph(exprs, set(numeric_inputs.keys()), f"{model.model_id}:head")
     derived = graph.evaluate(numeric_inputs)
@@ -148,11 +252,8 @@ def compute_head_metrics(model: ModelDefinition, params: Dict[str, Any]) -> Dict
 
 
 def compute_body_metrics(model: ModelDefinition, params: Dict[str, Any]) -> Dict[str, float]:
-    numeric_inputs = {
-        pid: float(params[pid])
-        for pid, pdef in model.parameters.items()
-        if pdef.type in ("float", "integer") and pdef.binding_status != "unbound"
-    }
+    allowed_params = get_allowed_expression_parameters(model.parameters)
+    numeric_inputs = {pid: float(params[pid]) for pid in allowed_params}
     exprs = model.anatomy.get("derivedBodyMetrics", {})
     graph = _get_compiled_graph(exprs, set(numeric_inputs.keys()), f"{model.model_id}:body")
     return graph.evaluate(numeric_inputs)

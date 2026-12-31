@@ -3,9 +3,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import hashlib
+import json
 from typing import Any, Dict, List, Optional, Tuple
 
+from .asset_schema import MeshAssetRecord
+from .geometry_binding_schema import GeometryBindingDocument, empty_geometry_binding_document
 from .parameter_schema import CategoryDefinition, ParameterDefinition, SchemaValidationError
+from .parameter_target_schema import ParameterTargetDocument, empty_parameter_target_document
+from .semantic_region_schema import SemanticRegionDocument, empty_semantic_region_document
 
 VALID_MODEL_STATUSES: Tuple[str, ...] = ("published", "draft", "deprecated")
 DEFAULT_MODEL_STATUS = "published"
@@ -173,6 +179,11 @@ class ModelDefinition:
     revision: Optional[str] = None
     manifest_revision: Optional[str] = None
     model_revision: Optional[str] = None
+    geometry_config_revision: Optional[str] = None
+    assets: Dict[str, MeshAssetRecord] = field(default_factory=dict)
+    semantic_regions: SemanticRegionDocument = field(default_factory=empty_semantic_region_document)
+    geometry_bindings: GeometryBindingDocument = field(default_factory=empty_geometry_binding_document)
+    parameter_targets: ParameterTargetDocument = field(default_factory=empty_parameter_target_document)
 
     def default_values(self) -> Dict[str, Any]:
         return {pid: pdef.default for pid, pdef in self.parameters.items()}
@@ -227,6 +238,8 @@ class ModelDefinition:
             summary["manifestRevision"] = effective_manifest_revision
         if self.model_revision is not None:
             summary["modelRevision"] = self.model_revision
+        effective_geom_rev = self.geometry_config_revision or compute_geometry_config_revision(self)
+        summary["geometryConfigRevision"] = effective_geom_rev
         if self.source_model_id is not None:
             summary["sourceModelId"] = self.source_model_id
             derived_from: Dict[str, Any] = {"modelId": self.source_model_id}
@@ -388,3 +401,37 @@ def validate_component_graph(components: Dict[str, ComponentDescriptor], source:
             visit(cid, [])
 
     return order
+
+
+def compute_geometry_config_revision(model: ModelDefinition) -> str:
+    """Compute deterministic SHA-256 revision over geometry-relevant model configuration.
+
+    Includes model identity/version, coordinate system metadata (when it affects
+    attachments), anatomy, profiles, resolution segment tables, and geometry-relevant
+    component descriptors (plugin, capabilities, dependencies, attachments).
+
+    Intentionally excludes display metadata (`label`, `description`, `tags`, `updated_at`),
+    parameter lifecycle metadata (`deprecated`, `replacementParameter`), and appearance-only
+    material palettes/MTL blocks so metadata-only and lifecycle-only edits preserve
+    `geometryConfigRevision` and avoid unnecessary geometry regeneration.
+    """
+    comp_geometry_meta = {
+        cid: {
+            "plugin": comp.plugin,
+            "capabilities": comp.capabilities,
+            "dependencies": list(comp.dependencies),
+            "attachments": [a.to_json() for a in comp.attachments],
+        }
+        for cid, comp in sorted(model.components.items())
+    }
+    payload: Dict[str, Any] = {
+        "id": model.model_id,
+        "ver": model.model_version,
+        "coordinateSystem": model.coordinate_system.to_json(),
+        "anatomy": model.anatomy,
+        "profiles": model.profiles,
+        "res": model.resolutions,
+        "components": comp_geometry_meta,
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return f"sha256:{hashlib.sha256(raw.encode('utf-8')).hexdigest()}"

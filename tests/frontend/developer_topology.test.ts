@@ -369,10 +369,18 @@ describe('DeveloperToolbar UI, workspace isolation, and Viewport3D topology inva
     assert.match(html, /Hide Vertices/);
     assert.match(html, /aria-pressed="true"/);
 
-    // Every planned tool button stays disabled
+    // Every remaining planned tool button stays disabled (Regions, Parameters, Deformers)
     const plannedButtons = html.match(/<button\b[^>]*data-planned-tool="true"[^>]*>/g) ?? [];
-    assert.ok(plannedButtons.length >= 6);
+    assert.equal(plannedButtons.length, 3);
     for (const btn of plannedButtons) {
+      assert.match(btn, /\bdisabled=""/);
+      assert.match(btn, /aria-disabled="true"/);
+    }
+    // Vertices/Edges/Faces selection tools stay disabled by default without an active imported preview
+    const selectionButtons =
+      html.match(/<button\b[^>]*data-selection-tool="(?:vertex|edge|face)"[^>]*>/g) ?? [];
+    assert.equal(selectionButtons.length, 3);
+    for (const btn of selectionButtons) {
       assert.match(btn, /\bdisabled=""/);
       assert.match(btn, /aria-disabled="true"/);
     }

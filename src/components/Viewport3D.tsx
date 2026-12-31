@@ -64,6 +64,24 @@ import {
   resolveVisualizationVisibility,
   type DeveloperVisualizationMode,
 } from '../workspaces/developer/developerTopology';
+import {
+  DEFAULT_IMPORTED_MESH_VIS_OPTIONS,
+  type DecodedImportedMeshPreview,
+  type DeveloperPreviewSource,
+  type ImportedMeshVisualizationOptions,
+} from '../workspaces/developer/importedMeshPreview';
+import type { GeometrySelectionState } from '../workspaces/developer/geometrySelection';
+import {
+  createViewportPickPointerTracker,
+  pickImportedMeshElement,
+  type GeometryPickResult,
+  type GeometrySelectionModifierMode,
+} from '../workspaces/developer/geometryPicking';
+import {
+  GEOMETRY_SELECTION_OVERLAY_COLORS,
+  buildGeometrySelectionOverlayBundle,
+  type GeometrySelectionOverlayBundle,
+} from '../workspaces/developer/geometrySelectionOverlay';
 
 import {
   DEFAULT_SCULPT_VIEWPORT_CONFIG,
@@ -82,6 +100,7 @@ interface Viewport3DProps {
   selectionError?: ModelSelectionError | null;
   previewModelId?: string | null;
   previewModelDetail?: ModelDetail | null;
+  previewOverrideMesh?: DecodedModelMesh | null;
   previewSelectionError?: ModelSelectionError | null;
   previewVisibleComponentIds?: readonly string[];
   previewActiveComponentId?: string | null;
@@ -90,6 +109,16 @@ interface Viewport3DProps {
   previewPreserveCameraModelId?: string | null;
   previewVisualizationMode?: DeveloperVisualizationMode;
   previewShowVertices?: boolean;
+  previewSource?: DeveloperPreviewSource;
+  importedAssetPreview?: DecodedImportedMeshPreview | null;
+  importedVisualizationOptions?: ImportedMeshVisualizationOptions;
+  importedFrameTrigger?: number;
+  geometrySelection?: GeometrySelectionState;
+  geometryPickingEnabled?: boolean;
+  onGeometryPickResult?: (
+    result: GeometryPickResult,
+    modifierMode?: GeometrySelectionModifierMode
+  ) => void;
   face: FaceParams;
   body: BodyParams;
   extraValues?: Record<string, ModelParameterValue>;
@@ -151,6 +180,7 @@ export default function Viewport3D({
   selectionError = null,
   previewModelId = null,
   previewModelDetail = null,
+  previewOverrideMesh = null,
   previewSelectionError = null,
   previewVisibleComponentIds = [],
   previewActiveComponentId = null,
@@ -159,6 +189,13 @@ export default function Viewport3D({
   previewPreserveCameraModelId = null,
   previewVisualizationMode = DEFAULT_DEVELOPER_VISUALIZATION_MODE,
   previewShowVertices = true,
+  previewSource = 'procedural',
+  importedAssetPreview = null,
+  importedVisualizationOptions = DEFAULT_IMPORTED_MESH_VIS_OPTIONS,
+  importedFrameTrigger = 0,
+  geometrySelection,
+  geometryPickingEnabled = false,
+  onGeometryPickResult,
   face,
   body,
   extraValues,
@@ -182,6 +219,9 @@ export default function Viewport3D({
     syncDeveloperActiveHighlight: () => void;
     syncDeveloperVisualization: () => void;
     reframeDeveloperPreview: () => void;
+    syncImportedAssetPreview: () => void;
+    syncImportedSelectionOverlay: () => void;
+    reframeImportedAssetPreview: () => void;
     updateAppearance: (app: MaterialAppearance) => void;
     setCameraPreset: (view: CameraViewId, isDockOpen: boolean, isBody: boolean) => void;
     setDockOffset: (isDockOpen: boolean, isBody: boolean) => void;
@@ -191,12 +231,16 @@ export default function Viewport3D({
   const onStatsRef = useRef(onStatsChange);
   onStatsRef.current = onStatsChange;
 
+  const onGeometryPickResultRef = useRef(onGeometryPickResult);
+  onGeometryPickResultRef.current = onGeometryPickResult;
+
   const latestPropsRef = useRef({
     modelId,
     modelDetail,
     selectionError,
     previewModelId,
     previewModelDetail,
+    previewOverrideMesh,
     previewSelectionError,
     previewVisibleComponentIds,
     previewActiveComponentId,
@@ -204,6 +248,11 @@ export default function Viewport3D({
     previewPreserveCameraModelId,
     previewVisualizationMode,
     previewShowVertices,
+    previewSource,
+    importedAssetPreview,
+    importedVisualizationOptions,
+    geometrySelection,
+    geometryPickingEnabled,
     face,
     body,
     extraValues,
@@ -220,6 +269,7 @@ export default function Viewport3D({
     selectionError,
     previewModelId,
     previewModelDetail,
+    previewOverrideMesh,
     previewSelectionError,
     previewVisibleComponentIds,
     previewActiveComponentId,
@@ -227,6 +277,11 @@ export default function Viewport3D({
     previewPreserveCameraModelId,
     previewVisualizationMode,
     previewShowVertices,
+    previewSource,
+    importedAssetPreview,
+    importedVisualizationOptions,
+    geometrySelection,
+    geometryPickingEnabled,
     face,
     body,
     extraValues,
@@ -396,6 +451,18 @@ export default function Viewport3D({
     developerPreviewGroup.visible = false;
     scene.add(developerPreviewGroup);
 
+    // Strictly isolated Developer Mode imported OBJ asset preview layer (ANAT-302C)
+    const importedAssetPreviewGroup = new THREE.Group();
+    importedAssetPreviewGroup.name = 'DeveloperImportedAssetPreview';
+    importedAssetPreviewGroup.visible = false;
+    scene.add(importedAssetPreviewGroup);
+
+    // Separate Developer-only selection overlay group (ANAT-303C, owns its own overlay buffers/materials)
+    const importedSelectionOverlayGroup = new THREE.Group();
+    importedSelectionOverlayGroup.name = 'DeveloperImportedSelectionOverlay';
+    importedSelectionOverlayGroup.visible = false;
+    scene.add(importedSelectionOverlayGroup);
+
     let currentWorkspace: WorkspaceId = 'sculpt';
     const cameraStates: Record<WorkspaceId, { pos: THREE.Vector3; target: THREE.Vector3 }> = {
       sculpt: {
@@ -526,6 +593,192 @@ export default function Viewport3D({
       depthWrite: false,
     });
 
+    // Dedicated read-only materials for Developer Mode imported OBJ visualization (ANAT-302C)
+    const importedSolidMat = new THREE.MeshStandardMaterial({
+      color: new THREE.Color('#9aa7b8'),
+      roughness: 0.72,
+      metalness: 0.04,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: 1,
+      polygonOffsetUnits: 1,
+    });
+    const importedPolyFaceMat = new THREE.MeshStandardMaterial({
+      color: new THREE.Color('#ffffff'),
+      vertexColors: true,
+      roughness: 0.75,
+      metalness: 0.03,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: 1,
+      polygonOffsetUnits: 1,
+    });
+    const importedEdgeMat = new THREE.LineBasicMaterial({
+      color: new THREE.Color('#9db8d8'),
+      transparent: true,
+      opacity: 0.85,
+      depthWrite: false,
+    });
+    const importedSolidEdgeMat = new THREE.LineBasicMaterial({
+      color: new THREE.Color('#1b2430'),
+      transparent: true,
+      opacity: 0.65,
+      depthWrite: false,
+    });
+    const importedBoundaryEdgeMat = new THREE.LineBasicMaterial({
+      color: new THREE.Color('#f59e0b'),
+      transparent: true,
+      opacity: 0.98,
+      depthWrite: false,
+    });
+    const importedNonManifoldEdgeMat = new THREE.LineBasicMaterial({
+      color: new THREE.Color('#f43f5e'),
+      transparent: true,
+      opacity: 1.0,
+      depthWrite: false,
+    });
+    const importedPointsMat = new THREE.PointsMaterial({
+      color: new THREE.Color('#eef4ff'),
+      size: 3.4,
+      sizeAttenuation: false,
+      transparent: true,
+      opacity: 0.95,
+      depthWrite: false,
+    });
+
+    // Dedicated selection overlay materials (ANAT-303C, isolated from base imported/procedural/Sculpt materials)
+    const selFaceActiveMat = new THREE.MeshBasicMaterial({
+      color: new THREE.Color(GEOMETRY_SELECTION_OVERLAY_COLORS.activeFace),
+      transparent: true,
+      opacity: 0.42,
+      side: THREE.DoubleSide,
+      depthTest: true,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+    });
+    const selFaceSubtleMat = new THREE.MeshBasicMaterial({
+      color: new THREE.Color(GEOMETRY_SELECTION_OVERLAY_COLORS.subtleFace),
+      transparent: true,
+      opacity: 0.16,
+      side: THREE.DoubleSide,
+      depthTest: true,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+    });
+    const selEdgeActiveMat = new THREE.LineBasicMaterial({
+      color: new THREE.Color(GEOMETRY_SELECTION_OVERLAY_COLORS.activeEdge),
+      transparent: true,
+      opacity: 1.0,
+      depthTest: true,
+      depthWrite: false,
+    });
+    const selEdgeSubtleMat = new THREE.LineBasicMaterial({
+      color: new THREE.Color(GEOMETRY_SELECTION_OVERLAY_COLORS.subtleEdge),
+      transparent: true,
+      opacity: 0.42,
+      depthTest: true,
+      depthWrite: false,
+    });
+    const selVertexActiveMat = new THREE.PointsMaterial({
+      color: new THREE.Color(GEOMETRY_SELECTION_OVERLAY_COLORS.activeVertex),
+      size: 8.0,
+      sizeAttenuation: false,
+      transparent: true,
+      opacity: 1.0,
+      depthTest: true,
+      depthWrite: false,
+    });
+    const selVertexSubtleMat = new THREE.PointsMaterial({
+      color: new THREE.Color(GEOMETRY_SELECTION_OVERLAY_COLORS.subtleVertex),
+      size: 5.0,
+      sizeAttenuation: false,
+      transparent: true,
+      opacity: 0.48,
+      depthTest: true,
+      depthWrite: false,
+    });
+
+    let mountedImportedPreview: DecodedImportedMeshPreview | null = null;
+    let importedShadedMesh: THREE.Mesh | null = null;
+    let importedSourceEdges: THREE.LineSegments | null = null;
+    let importedBoundaryEdges: THREE.LineSegments | null = null;
+    let importedNonManifoldEdges: THREE.LineSegments | null = null;
+    let importedVertexPoints: THREE.Points | null = null;
+
+    let mountedSelectionOverlayBundle: GeometrySelectionOverlayBundle | null = null;
+    let selFaceMesh: THREE.Mesh | null = null;
+    let selEdgeLines: THREE.LineSegments | null = null;
+    let selVertexPoints: THREE.Points | null = null;
+
+    const clearImportedSelectionOverlay = () => {
+      if (selFaceMesh) {
+        importedSelectionOverlayGroup.remove(selFaceMesh);
+        selFaceMesh = null;
+      }
+      if (selEdgeLines) {
+        importedSelectionOverlayGroup.remove(selEdgeLines);
+        selEdgeLines = null;
+      }
+      if (selVertexPoints) {
+        importedSelectionOverlayGroup.remove(selVertexPoints);
+        selVertexPoints = null;
+      }
+      if (mountedSelectionOverlayBundle) {
+        mountedSelectionOverlayBundle.dispose();
+        mountedSelectionOverlayBundle = null;
+      }
+      importedSelectionOverlayGroup.visible = false;
+    };
+
+    const pickPointerTracker = createViewportPickPointerTracker();
+
+    const getActivePickContextKey = (): string | null => {
+      const props = latestPropsRef.current;
+      if (
+        currentWorkspace !== 'developer' ||
+        !props.geometryPickingEnabled ||
+        props.previewSource !== 'imported' ||
+        !mountedImportedPreview ||
+        mountedImportedPreview.isDisposed() ||
+        mountedImportedPreview.isPartial ||
+        !props.geometrySelection?.scope ||
+        props.previewModelId !== mountedImportedPreview.modelId
+      ) {
+        return null;
+      }
+      return `${mountedImportedPreview.modelId}::${mountedImportedPreview.assetId}::${mountedImportedPreview.contentSha256}::${props.geometrySelection.activeKind}::${props.previewSource}`;
+    };
+
+    const clearImportedAssetObjects = () => {
+      pickPointerTracker.cancel();
+      clearImportedSelectionOverlay();
+      if (importedShadedMesh) {
+        importedAssetPreviewGroup.remove(importedShadedMesh);
+        importedShadedMesh = null;
+      }
+      if (importedSourceEdges) {
+        importedAssetPreviewGroup.remove(importedSourceEdges);
+        importedSourceEdges = null;
+      }
+      if (importedBoundaryEdges) {
+        importedAssetPreviewGroup.remove(importedBoundaryEdges);
+        importedBoundaryEdges = null;
+      }
+      if (importedNonManifoldEdges) {
+        importedAssetPreviewGroup.remove(importedNonManifoldEdges);
+        importedNonManifoldEdges = null;
+      }
+      if (importedVertexPoints) {
+        importedAssetPreviewGroup.remove(importedVertexPoints);
+        importedVertexPoints = null;
+      }
+      mountedImportedPreview = null;
+    };
+
     const renderedParts = new Map<string, RenderedPartEntry>();
     const devRenderedParts = new Map<string, DevRenderedPartEntry>();
 
@@ -594,11 +847,9 @@ export default function Viewport3D({
         if (entry.vertexPoints) {
           developerPreviewGroup.remove(entry.vertexPoints);
         }
-        // Detach shared position attribute and dispose temporary edge index buffer first
+        // Detach shared position attribute and dispose temporary edge index buffer only;
+        // decoded mesh BufferGeometries are owned and disposed via savedDevDecoded or App.tsx.
         entry.disposeEdgeGeometry?.();
-        if (entry.ownsGeometry) {
-          entry.mesh.geometry.dispose();
-        }
       }
       devRenderedParts.clear();
     };
@@ -1089,10 +1340,19 @@ export default function Viewport3D({
     let lastDevVisibleKey: string | null = null;
     let lastDevDetail: ModelDetail | null = null;
     let pendingDevRequestKey: string | null = null;
+    let savedDevDecoded: DecodedModelMesh | null = null;
+    let mountedDevDecoded: DecodedModelMesh | null = null;
     let currentDevDecoded: DecodedModelMesh | null = null;
     let lastDevFramedBounds: ModelBoundsSummary | null = null;
     let pendingPreserveCameraModelId: string | null = null;
     const devGenerationGuard = createAsyncRequestGuard();
+
+    const disposeSavedDevDecoded = () => {
+      if (savedDevDecoded) {
+        savedDevDecoded.dispose();
+        savedDevDecoded = null;
+      }
+    };
 
     const resetDeveloperPreviewHelpers = () => {
       devViewportRange = null;
@@ -1194,15 +1454,18 @@ export default function Viewport3D({
       requestRender();
     };
 
-    const applyDecodedDeveloperPreview = (
+    const mountDeveloperDecodedMesh = (
       decoded: DecodedModelMesh,
       detail: ModelDetail | null,
-      visibleComponentIds: readonly string[]
+      visibleComponentIds: readonly string[],
+      ownsDecoded: boolean
     ): boolean => {
       const compatibility = validateDecodedModelCompatibility(decoded, detail);
       if (!compatibility.compatible) {
-        decoded.dispose();
+        if (ownsDecoded) decoded.dispose();
         clearDeveloperPreviewParts();
+        if (ownsDecoded) disposeSavedDevDecoded();
+        mountedDevDecoded = null;
         currentDevDecoded = null;
         setDeveloperPreviewError(
           compatibility.reason ||
@@ -1218,8 +1481,10 @@ export default function Viewport3D({
         detail
       );
       if (!presence.ok) {
-        decoded.dispose();
+        if (ownsDecoded) decoded.dispose();
         clearDeveloperPreviewParts();
+        if (ownsDecoded) disposeSavedDevDecoded();
+        mountedDevDecoded = null;
         currentDevDecoded = null;
         setDeveloperPreviewError(
           presence.message ||
@@ -1230,6 +1495,11 @@ export default function Viewport3D({
       }
 
       clearDeveloperPreviewParts();
+      if (ownsDecoded && savedDevDecoded !== decoded) {
+        disposeSavedDevDecoded();
+        savedDevDecoded = decoded;
+      }
+      mountedDevDecoded = decoded;
       currentDevDecoded = decoded;
 
       for (const part of decoded.parts) {
@@ -1281,7 +1551,7 @@ export default function Viewport3D({
           vertexPoints,
           vertexCount,
           edgeCount: topology.edgeCount,
-          ownsGeometry: !isSpherePrimitive,
+          ownsGeometry: ownsDecoded && !isSpherePrimitive,
           disposeEdgeGeometry: isSpherePrimitive ? undefined : topology.dispose,
         });
       }
@@ -1295,12 +1565,255 @@ export default function Viewport3D({
     };
 
     const syncDeveloperVisualization = () => {
-      if (devRenderedParts.size === 0) return;
-      updateDeveloperVisiblePresentation(false);
+      if (devRenderedParts.size > 0) {
+        updateDeveloperVisiblePresentation(false);
+      }
+      syncImportedAssetVisibility();
     };
 
     const reframeDeveloperPreview = () => {
       updateDeveloperVisiblePresentation(true);
+    };
+
+    const syncImportedAssetVisibility = () => {
+      const props = latestPropsRef.current;
+      const isDev = currentWorkspace === 'developer';
+      const showImported =
+        isDev &&
+        props.previewSource === 'imported' &&
+        Boolean(mountedImportedPreview && !mountedImportedPreview.isDisposed());
+
+      developerPreviewGroup.visible = isDev && !showImported;
+      importedAssetPreviewGroup.visible = showImported;
+      importedSelectionOverlayGroup.visible =
+        showImported &&
+        Boolean(
+          mountedImportedPreview &&
+            !mountedImportedPreview.isPartial &&
+            mountedSelectionOverlayBundle &&
+            mountedSelectionOverlayBundle.status === 'ready'
+        );
+
+      if (showImported && mountedImportedPreview) {
+        const vis = resolveVisualizationVisibility(
+          props.previewVisualizationMode,
+          props.previewShowVertices
+        );
+        const opts = props.importedVisualizationOptions ?? DEFAULT_IMPORTED_MESH_VIS_OPTIONS;
+
+        if (importedShadedMesh) {
+          importedShadedMesh.visible = vis.showSolid;
+          importedShadedMesh.material = opts.showSourcePolygons
+            ? importedPolyFaceMat
+            : importedSolidMat;
+        }
+        if (importedSourceEdges) {
+          importedSourceEdges.visible = vis.showEdges;
+          importedSourceEdges.material = vis.showSolid
+            ? importedSolidEdgeMat
+            : importedEdgeMat;
+        }
+        if (importedBoundaryEdges) {
+          importedBoundaryEdges.visible =
+            opts.highlightBoundaryEdges && (vis.showEdges || vis.showSolid);
+        }
+        if (importedNonManifoldEdges) {
+          importedNonManifoldEdges.visible =
+            opts.highlightNonManifoldEdges && (vis.showEdges || vis.showSolid);
+        }
+        if (importedVertexPoints) {
+          importedPointsMat.size = resolveVertexPointSize(
+            mountedImportedPreview.renderedCounts.vertices,
+            false
+          );
+          importedVertexPoints.visible = vis.showVertices;
+        }
+      }
+
+      requestRender();
+    };
+
+    const syncImportedAssetPreview = () => {
+      const props = latestPropsRef.current;
+      const nextPreview =
+        props.importedAssetPreview && !props.importedAssetPreview.isDisposed()
+          ? props.importedAssetPreview
+          : null;
+
+      if (nextPreview !== mountedImportedPreview) {
+        clearImportedAssetObjects();
+        if (nextPreview) {
+          mountedImportedPreview = nextPreview;
+          const {
+            shadedGeometry,
+            sourceVerticesGeometry,
+            sourceEdgesGeometry,
+            boundaryEdgesGeometry,
+            nonManifoldEdgesGeometry,
+          } = nextPreview.geometries;
+
+          importedShadedMesh = new THREE.Mesh(shadedGeometry, importedPolyFaceMat);
+          importedShadedMesh.name = `ImportedAsset_${nextPreview.assetId}_Surface`;
+          importedShadedMesh.castShadow = true;
+          importedShadedMesh.receiveShadow = true;
+          importedAssetPreviewGroup.add(importedShadedMesh);
+
+          if (sourceEdgesGeometry) {
+            importedSourceEdges = new THREE.LineSegments(
+              sourceEdgesGeometry,
+              importedEdgeMat
+            );
+            importedSourceEdges.name = `ImportedAsset_${nextPreview.assetId}_SourceEdges`;
+            importedSourceEdges.renderOrder = 1;
+            importedAssetPreviewGroup.add(importedSourceEdges);
+          }
+
+          if (boundaryEdgesGeometry) {
+            importedBoundaryEdges = new THREE.LineSegments(
+              boundaryEdgesGeometry,
+              importedBoundaryEdgeMat
+            );
+            importedBoundaryEdges.name = `ImportedAsset_${nextPreview.assetId}_BoundaryEdges`;
+            importedBoundaryEdges.renderOrder = 2;
+            importedAssetPreviewGroup.add(importedBoundaryEdges);
+          }
+
+          if (nonManifoldEdgesGeometry) {
+            importedNonManifoldEdges = new THREE.LineSegments(
+              nonManifoldEdgesGeometry,
+              importedNonManifoldEdgeMat
+            );
+            importedNonManifoldEdges.name = `ImportedAsset_${nextPreview.assetId}_NonManifoldEdges`;
+            importedNonManifoldEdges.renderOrder = 3;
+            importedAssetPreviewGroup.add(importedNonManifoldEdges);
+          }
+
+          importedVertexPoints = new THREE.Points(
+            sourceVerticesGeometry,
+            importedPointsMat
+          );
+          importedVertexPoints.name = `ImportedAsset_${nextPreview.assetId}_SourceVertices`;
+          importedVertexPoints.renderOrder = 4;
+          importedAssetPreviewGroup.add(importedVertexPoints);
+        }
+      }
+
+      // Preserve camera pose and orbit target on preview mount or procedural/imported toggle
+      syncImportedAssetVisibility();
+      syncImportedSelectionOverlay();
+    };
+
+    const syncImportedSelectionOverlay = () => {
+      const props = latestPropsRef.current;
+      const isDev = currentWorkspace === 'developer';
+      const preview =
+        mountedImportedPreview && !mountedImportedPreview.isDisposed()
+          ? mountedImportedPreview
+          : null;
+      const selection = props.geometrySelection;
+
+      // Always dispose previous overlay-owned BufferGeometries cleanly before rebuilding
+      clearImportedSelectionOverlay();
+
+      if (
+        !isDev ||
+        !preview ||
+        preview.isPartial ||
+        !selection ||
+        !selection.scope ||
+        props.previewModelId !== preview.modelId
+      ) {
+        requestRender();
+        return;
+      }
+
+      // Returning to procedural preview hides imported highlights without mutating selection
+      if (props.previewSource !== 'imported') {
+        requestRender();
+        return;
+      }
+
+      const bundle = buildGeometrySelectionOverlayBundle(preview, selection);
+      mountedSelectionOverlayBundle = bundle;
+
+      if (bundle.status !== 'ready') {
+        requestRender();
+        return;
+      }
+
+      const activeKind = selection.activeKind;
+      if (bundle.geometries.faces) {
+        selFaceMesh = new THREE.Mesh(
+          bundle.geometries.faces,
+          activeKind === 'face' ? selFaceActiveMat : selFaceSubtleMat
+        );
+        selFaceMesh.name = `ImportedSelection_${preview.assetId}_Faces`;
+        selFaceMesh.renderOrder = 5;
+        importedSelectionOverlayGroup.add(selFaceMesh);
+      }
+
+      if (bundle.geometries.edges) {
+        selEdgeLines = new THREE.LineSegments(
+          bundle.geometries.edges,
+          activeKind === 'edge' ? selEdgeActiveMat : selEdgeSubtleMat
+        );
+        selEdgeLines.name = `ImportedSelection_${preview.assetId}_Edges`;
+        selEdgeLines.renderOrder = 6;
+        importedSelectionOverlayGroup.add(selEdgeLines);
+      }
+
+      if (bundle.geometries.vertices) {
+        selVertexPoints = new THREE.Points(
+          bundle.geometries.vertices,
+          activeKind === 'vertex' ? selVertexActiveMat : selVertexSubtleMat
+        );
+        selVertexPoints.name = `ImportedSelection_${preview.assetId}_Vertices`;
+        selVertexPoints.renderOrder = 7;
+        importedSelectionOverlayGroup.add(selVertexPoints);
+      }
+
+      importedSelectionOverlayGroup.visible = true;
+      requestRender();
+    };
+
+    const reframeImportedAssetPreview = () => {
+      if (!mountedImportedPreview || mountedImportedPreview.isDisposed()) {
+        return;
+      }
+      const bounds = mountedImportedPreview.bounds;
+      if (bounds.valid) {
+        const cx = bounds.center[0];
+        const cz = bounds.center[2];
+        devGrid.position.set(cx, bounds.groundY, cz);
+        devAxes.position.set(cx, bounds.groundY, cz);
+        const gridScale = Math.min(
+          8,
+          Math.max(
+            0.25,
+            Math.max(bounds.size[0], bounds.size[2], bounds.radius) / 2.5
+          )
+        );
+        devGrid.scale.set(gridScale, 1, gridScale);
+        devViewportRange = computeViewportClipAndLightRange(bounds);
+      }
+      const pose = computeDeveloperCameraPose(bounds, camera.fov, camera.aspect);
+      cameraStates.developer.pos.set(...pose.pos);
+      cameraStates.developer.target.set(...pose.target);
+
+      if (currentWorkspace === 'developer') {
+        applyClipAndOrbitRange(devViewportRange);
+        fog.density = devViewportRange ? devViewportRange.fogDensity : 0.025;
+        _targetPos.set(...pose.pos);
+        _targetLook.set(...pose.target);
+        if (isSoftwareGl) {
+          camera.position.copy(_targetPos);
+          controls.target.copy(_targetLook);
+          transitionActive = false;
+        } else {
+          transitionActive = true;
+        }
+      }
+      requestRender();
     };
 
     const syncDeveloperPreview = () => {
@@ -1328,6 +1841,8 @@ export default function Viewport3D({
         }
         devGenerationGuard.begin(targetModelId ?? '');
         clearDeveloperPreviewParts();
+        disposeSavedDevDecoded();
+        mountedDevDecoded = null;
         currentDevDecoded = null;
         lastDevRequestKey = null;
         lastDevVisibleKey = null;
@@ -1352,6 +1867,8 @@ export default function Viewport3D({
         }
         devGenerationGuard.begin(targetModelId);
         clearDeveloperPreviewParts();
+        disposeSavedDevDecoded();
+        mountedDevDecoded = null;
         currentDevDecoded = null;
         lastDevRequestKey = null;
         lastDevVisibleKey = null;
@@ -1370,6 +1887,8 @@ export default function Viewport3D({
         setDeveloperPreviewError(props.previewComponentError);
         if (visibleIds.length === 0) {
           clearDeveloperPreviewParts();
+          disposeSavedDevDecoded();
+          mountedDevDecoded = null;
           currentDevDecoded = null;
           lastDevRequestKey = null;
           lastDevVisibleKey = null;
@@ -1389,6 +1908,41 @@ export default function Viewport3D({
           ? props.previewModelDetail
           : null;
       if (!matchingDetail) {
+        return;
+      }
+
+      // Mount active non-destructive candidate configuration preview while keeping savedDevDecoded intact
+      const overrideMesh =
+        props.previewOverrideMesh && props.previewOverrideMesh.modelId === targetModelId
+          ? props.previewOverrideMesh
+          : null;
+      if (overrideMesh) {
+        if (visibleIds.length === 0) {
+          if (lastDevVisibleKey !== '') {
+            lastDevVisibleKey = '';
+            updateDeveloperVisiblePresentation(false);
+          }
+          return;
+        }
+        if (mountedDevDecoded !== overrideMesh) {
+          const mounted = mountDeveloperDecodedMesh(
+            overrideMesh,
+            matchingDetail,
+            visibleIds,
+            false
+          );
+          if (mounted) {
+            setDeveloperPreviewError(null);
+            lastDevVisibleKey = visibleKey;
+            const hasCameraFrame = Boolean(lastDevFramedBounds?.valid);
+            updateDeveloperVisiblePresentation(!hasCameraFrame);
+          }
+        } else if (visibleKey !== lastDevVisibleKey) {
+          lastDevVisibleKey = visibleKey;
+          updateDeveloperVisiblePresentation(false);
+        } else {
+          updateDeveloperVisiblePresentation(false);
+        }
         return;
       }
 
@@ -1416,10 +1970,25 @@ export default function Viewport3D({
       }
 
       const requestKey = buildDeveloperPreviewCacheKey(request);
-      if (requestKey === lastDevRequestKey && currentDevDecoded) {
+      if (requestKey === lastDevRequestKey && savedDevDecoded) {
         lastDevDetail = matchingDetail;
+        if (mountedDevDecoded !== savedDevDecoded) {
+          // Instant restore of saved geometry after Discarding candidate preview (zero network call, camera preserved)
+          const restored = mountDeveloperDecodedMesh(
+            savedDevDecoded,
+            matchingDetail,
+            visibleIds,
+            true
+          );
+          if (restored) {
+            setDeveloperPreviewError(null);
+            lastDevVisibleKey = visibleKey;
+            updateDeveloperVisiblePresentation(false);
+          }
+          return;
+        }
         const presence = validateVisibleComponentsPresent(
-          currentDevDecoded,
+          savedDevDecoded,
           visibleIds,
           matchingDetail
         );
@@ -1438,10 +2007,10 @@ export default function Viewport3D({
       }
 
       // Skip Developer 3D mesh regeneration when an edited draft parameter definition
-      // did not change any output-affecting default value for the generated components.
+      // did not change any output-affecting default value or geometryConfigRevision.
       if (
         !devModelSwitched &&
-        currentDevDecoded &&
+        savedDevDecoded &&
         visibleKey === lastDevVisibleKey &&
         lastDevDetail &&
         lastDevDetail.modelId === targetModelId &&
@@ -1453,6 +2022,17 @@ export default function Viewport3D({
       ) {
         lastDevDetail = matchingDetail;
         lastDevRequestKey = requestKey;
+        if (mountedDevDecoded !== savedDevDecoded) {
+          const restored = mountDeveloperDecodedMesh(
+            savedDevDecoded,
+            matchingDetail,
+            visibleIds,
+            true
+          );
+          if (restored) {
+            updateDeveloperVisiblePresentation(false);
+          }
+        }
         return;
       }
 
@@ -1461,10 +2041,10 @@ export default function Viewport3D({
       }
 
       // Preserve the Developer camera pose when regenerating the same model with the
-      // same visible components after an output-affecting parameter default edit.
+      // same visible components after an output-affecting parameter or coefficient edit.
       if (
         !devModelSwitched &&
-        currentDevDecoded &&
+        savedDevDecoded &&
         visibleKey === lastDevVisibleKey &&
         lastDevFramedBounds?.valid
       ) {
@@ -1501,10 +2081,11 @@ export default function Viewport3D({
               : null;
           const latestVisibleIds = latestProps.previewVisibleComponentIds ?? [];
 
-          const applied = applyDecodedDeveloperPreview(
+          const applied = mountDeveloperDecodedMesh(
             decoded,
             latestMatchingDetail,
-            latestVisibleIds
+            latestVisibleIds,
+            true
           );
           if (!applied) {
             lastDevRequestKey = null;
@@ -1540,6 +2121,8 @@ export default function Viewport3D({
           lastDevVisibleKey = null;
           if (err instanceof ModelCompatibilityError) {
             clearDeveloperPreviewParts();
+            disposeSavedDevDecoded();
+            mountedDevDecoded = null;
             currentDevDecoded = null;
             requestRender();
           }
@@ -1655,6 +2238,7 @@ export default function Viewport3D({
     const applyViewportConfig = (cfg: ViewportConfiguration) => {
       const nextWorkspace = cfg.workspace;
       if (nextWorkspace !== currentWorkspace) {
+        pickPointerTracker.cancel();
         cameraStates[currentWorkspace].pos.copy(camera.position);
         cameraStates[currentWorkspace].target.copy(controls.target);
         currentWorkspace = nextWorkspace;
@@ -1664,10 +2248,23 @@ export default function Viewport3D({
         controls.update();
       }
       const isDev = nextWorkspace === 'developer';
+      const showImported =
+        isDev &&
+        latestPropsRef.current.previewSource === 'imported' &&
+        Boolean(mountedImportedPreview && !mountedImportedPreview.isDisposed());
       characterGroup.visible = !isDev;
       floorGroup.visible = !isDev;
       devHelpersGroup.visible = isDev;
-      developerPreviewGroup.visible = isDev;
+      developerPreviewGroup.visible = isDev && !showImported;
+      importedAssetPreviewGroup.visible = showImported;
+      importedSelectionOverlayGroup.visible =
+        showImported &&
+        Boolean(
+          mountedImportedPreview &&
+            !mountedImportedPreview.isPartial &&
+            mountedSelectionOverlayBundle &&
+            mountedSelectionOverlayBundle.status === 'ready'
+        );
       devGrid.visible = isDev && Boolean(cfg.showGrid);
       devAxes.visible = isDev && Boolean(cfg.showAxes);
       applyClipAndOrbitRange(isDev ? devViewportRange : sculptViewportRange);
@@ -1684,6 +2281,9 @@ export default function Viewport3D({
       syncDeveloperActiveHighlight,
       syncDeveloperVisualization,
       reframeDeveloperPreview,
+      syncImportedAssetPreview,
+      syncImportedSelectionOverlay,
+      reframeImportedAssetPreview,
       updateAppearance,
       setCameraPreset,
       setDockOffset,
@@ -1712,6 +2312,8 @@ export default function Viewport3D({
 
     const onContextLost = (e: Event) => {
       e.preventDefault();
+      pickPointerTracker.cancel();
+      clearImportedSelectionOverlay();
       setContextLost(true);
     };
     const onContextRestored = () => {
@@ -1721,8 +2323,72 @@ export default function Viewport3D({
     canvas.addEventListener('webglcontextlost', onContextLost);
     canvas.addEventListener('webglcontextrestored', onContextRestored);
 
+    // Non-blocking primary-click interactive picking for Developer Mode imported OBJ previews (ANAT-303B).
+    // Never calls preventDefault/stopPropagation so OrbitControls camera navigation stays unaffected.
+    const onCanvasPointerDown = (e: PointerEvent) => {
+      const ctxKey = getActivePickContextKey();
+      pickPointerTracker.handlePointerDown(e, canvas, canvas.getBoundingClientRect(), ctxKey);
+    };
+    const onCanvasPointerMove = (e: PointerEvent) => {
+      pickPointerTracker.handlePointerMove(e);
+    };
+    const onCanvasPointerUp = (e: PointerEvent) => {
+      const ctxKey = getActivePickContextKey();
+      const gesture = pickPointerTracker.handlePointerUp(
+        e,
+        canvas,
+        canvas.getBoundingClientRect(),
+        ctxKey
+      );
+      if (!gesture || isDisposed) return;
+
+      const props = latestPropsRef.current;
+      const preview = mountedImportedPreview;
+      const selection = props.geometrySelection;
+      if (!preview || preview.isDisposed() || !selection?.scope) {
+        return;
+      }
+
+      const vis = resolveVisualizationVisibility(
+        props.previewVisualizationMode,
+        props.previewShowVertices
+      );
+      const result = pickImportedMeshElement({
+        workspace: currentWorkspace,
+        previewSource: props.previewSource,
+        selectedModelId: props.previewModelId ?? null,
+        preview,
+        scope: selection.scope,
+        kind: selection.activeKind,
+        camera,
+        viewport: gesture.viewport,
+        options: {
+          occlusionMode: vis.showSolid ? 'surface' : 'through',
+          surfaceMesh: importedShadedMesh,
+        },
+      });
+      onGeometryPickResultRef.current?.(result, gesture.modifierMode);
+    };
+    const onCanvasPointerCancel = (e: PointerEvent) => {
+      pickPointerTracker.handlePointerCancel(e.pointerId);
+    };
+    const onCanvasWheel = () => {
+      pickPointerTracker.markOrbitInteraction();
+    };
+    const onWindowBlur = () => {
+      pickPointerTracker.cancel();
+    };
+
+    canvas.addEventListener('pointerdown', onCanvasPointerDown);
+    canvas.addEventListener('pointermove', onCanvasPointerMove);
+    canvas.addEventListener('pointerup', onCanvasPointerUp);
+    canvas.addEventListener('pointercancel', onCanvasPointerCancel);
+    canvas.addEventListener('wheel', onCanvasWheel, { passive: true });
+    window.addEventListener('blur', onWindowBlur);
+
     return () => {
       isDisposed = true;
+      pickPointerTracker.cancel();
       if (rebuildTimer !== null) {
         window.clearTimeout(rebuildTimer);
       }
@@ -1740,9 +2406,19 @@ export default function Viewport3D({
       controls.dispose();
       canvas.removeEventListener('webglcontextlost', onContextLost);
       canvas.removeEventListener('webglcontextrestored', onContextRestored);
+      canvas.removeEventListener('pointerdown', onCanvasPointerDown);
+      canvas.removeEventListener('pointermove', onCanvasPointerMove);
+      canvas.removeEventListener('pointerup', onCanvasPointerUp);
+      canvas.removeEventListener('pointercancel', onCanvasPointerCancel);
+      canvas.removeEventListener('wheel', onCanvasWheel);
+      window.removeEventListener('blur', onWindowBlur);
 
       clearRenderedParts();
       clearDeveloperPreviewParts();
+      clearImportedAssetObjects();
+      disposeSavedDevDecoded();
+      mountedDevDecoded = null;
+      currentDevDecoded = null;
       eyeBaseTopology.dispose();
       eyeBaseGeo.dispose();
 
@@ -1777,6 +2453,19 @@ export default function Viewport3D({
       devActiveEdgeMat.dispose();
       devPointsMat.dispose();
       devActivePointsMat.dispose();
+      importedSolidMat.dispose();
+      importedPolyFaceMat.dispose();
+      importedEdgeMat.dispose();
+      importedSolidEdgeMat.dispose();
+      importedBoundaryEdgeMat.dispose();
+      importedNonManifoldEdgeMat.dispose();
+      importedPointsMat.dispose();
+      selFaceActiveMat.dispose();
+      selFaceSubtleMat.dispose();
+      selEdgeActiveMat.dispose();
+      selEdgeSubtleMat.dispose();
+      selVertexActiveMat.dispose();
+      selVertexSubtleMat.dispose();
       devEyeTex.dispose();
       wireMat.dispose();
       currentEyeTex.dispose();
@@ -1857,6 +2546,7 @@ export default function Viewport3D({
     viewportConfig.workspace,
     previewModelId,
     previewModelDetail,
+    previewOverrideMesh,
     previewSelectionError,
     previewComponentError,
     previewVisibleKey,
@@ -1877,6 +2567,38 @@ export default function Viewport3D({
     if (previewFrameTrigger === 0) return;
     apiRef.current?.reframeDeveloperPreview();
   }, [previewFrameTrigger]);
+
+  // Synchronize Developer Mode's isolated read-only imported OBJ asset preview
+  useEffect(() => {
+    apiRef.current?.syncImportedAssetPreview();
+  }, [
+    viewportConfig.workspace,
+    previewSource,
+    importedAssetPreview,
+    importedVisualizationOptions.showSourcePolygons,
+    importedVisualizationOptions.highlightBoundaryEdges,
+    importedVisualizationOptions.highlightNonManifoldEdges,
+    previewVisualizationMode,
+    previewShowVertices,
+  ]);
+
+  // Deliberate Fit Imported Mesh camera framing (never triggered automatically)
+  useEffect(() => {
+    if (importedFrameTrigger === 0) return;
+    apiRef.current?.reframeImportedAssetPreview();
+  }, [importedFrameTrigger]);
+
+  // Update Developer Mode selection-owned overlay geometries without rebuilding base mesh
+  useEffect(() => {
+    apiRef.current?.syncImportedSelectionOverlay();
+  }, [
+    viewportConfig.workspace,
+    previewSource,
+    importedAssetPreview,
+    geometrySelection?.selectionRevision,
+    geometrySelection?.activeKind,
+    geometrySelection?.scope,
+  ]);
 
   return (
     <div className="relative h-full w-full overflow-hidden bg-[#141518]">

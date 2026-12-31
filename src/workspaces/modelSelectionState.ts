@@ -22,7 +22,11 @@ import type {
   ParameterSchema,
 } from '../api/backendClient';
 import type { MeshStats } from '../components/Viewport3D';
-import type { DeveloperWorkspaceState } from './developer/DeveloperWorkspaceState';
+import {
+  DEFAULT_DEVELOPER_SECTION,
+  type DeveloperWorkspaceState,
+} from './developer/DeveloperWorkspaceState';
+import { setGeometrySelectionScope } from './developer/geometrySelection';
 import {
   cloneParameterValues,
   initializeModelParameterValues,
@@ -439,13 +443,21 @@ export function selectDeveloperModel(
   catalogState: ModelCatalogState
 ): DeveloperWorkspaceState {
   if (rawModelId === null) {
+    const hasGeometrySelection = Boolean(
+      state.geometrySelection &&
+        (state.geometrySelection.scope !== null ||
+          state.geometrySelection.selectedVertexIds.length > 0 ||
+          state.geometrySelection.selectedEdgeIds.length > 0 ||
+          state.geometrySelection.selectedFaceIds.length > 0)
+    );
     if (
       state.selectedModelId === null &&
       state.selectionError === null &&
       !state.isDirty &&
       state.visibleComponentIds.length === 0 &&
       state.activeComponentId === null &&
-      state.componentError === null
+      state.componentError === null &&
+      !hasGeometrySelection
     ) {
       return state;
     }
@@ -457,6 +469,9 @@ export function selectDeveloperModel(
       visibleComponentIds: [],
       activeComponentId: null,
       componentError: null,
+      ...(state.geometrySelection !== undefined
+        ? { geometrySelection: setGeometrySelectionScope(state.geometrySelection, null) }
+        : {}),
     };
   }
 
@@ -491,12 +506,18 @@ export function selectDeveloperModel(
   const savedComponents = state.componentsByModelId[modelId];
   return {
     ...state,
+    ...(state.activeSection !== undefined
+      ? { activeSection: DEFAULT_DEVELOPER_SECTION }
+      : {}),
     selectedModelId: modelId,
     selectionError: null,
     isDirty: false,
     visibleComponentIds: savedComponents ? [...savedComponents.visibleComponentIds] : [],
     activeComponentId: savedComponents ? savedComponents.activeComponentId : null,
     componentError: savedComponents ? savedComponents.componentError : null,
+    ...(state.geometrySelection !== undefined
+      ? { geometrySelection: setGeometrySelectionScope(state.geometrySelection, null) }
+      : {}),
   };
 }
 

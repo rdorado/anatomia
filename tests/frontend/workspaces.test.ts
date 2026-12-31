@@ -394,11 +394,23 @@ describe('Workspace state preservation and isolation', () => {
     assert.match(toolbarHtml, /Developer Mode/);
     assert.match(toolbarHtml, /not implemented yet/i);
 
-    // Every planned editing tool button inside DeveloperToolbar must remain disabled
+    // Every remaining planned editing tool button inside DeveloperToolbar must remain disabled
+    // (Regions, Parameters, Deformers; Bindings is now wired to the Bindings workspace)
     const plannedButtons =
       toolbarHtml.match(/<button\b[^>]*data-planned-tool="true"[^>]*>/g) ?? [];
-    assert.ok(plannedButtons.length >= 6, 'expected planned tool slots in toolbar');
+    assert.equal(plannedButtons.length, 3, 'expected 3 remaining planned tool slots in toolbar');
     for (const btn of plannedButtons) {
+      assert.match(btn, /\bdisabled=""/);
+      assert.match(btn, /aria-disabled="true"/);
+    }
+    const bindingsBtn = toolbarHtml.match(/<button\b[^>]*data-toolbar-bindings="true"[^>]*>/);
+    assert.ok(bindingsBtn, 'expected connected toolbar Bindings button');
+    assert.match(bindingsBtn[0], /\bdisabled=""/);
+    // Selection tools (Vertices/Edges/Faces) are also disabled by default without an active imported preview
+    const selectionButtons =
+      toolbarHtml.match(/<button\b[^>]*data-selection-tool="(?:vertex|edge|face)"[^>]*>/g) ?? [];
+    assert.equal(selectionButtons.length, 3, 'expected 3 geometry selection tool buttons');
+    for (const btn of selectionButtons) {
       assert.match(btn, /\bdisabled=""/);
       assert.match(btn, /aria-disabled="true"/);
     }
@@ -412,14 +424,26 @@ describe('Workspace state preservation and isolation', () => {
     );
     assert.match(wsHtml, /Developer Mode workspace/);
     assert.match(wsHtml, /Developer Mode 3D viewport area/);
-    assert.match(wsHtml, /Planned Tools/);
     assert.match(wsHtml, /No authoring mesh document loaded/);
-    assert.match(wsHtml, /Mesh Import/);
-    assert.match(wsHtml, /Semantic Regions/);
-    assert.match(wsHtml, /Custom Bindings/);
-    assert.match(wsHtml, /Dynamic Parameters/);
-    assert.match(wsHtml, /Deformation Operators/);
-    assert.match(wsHtml, /Model Library/);
+    assert.match(wsHtml, /Import Mesh/);
+    assert.match(wsHtml, /role="tablist"/);
+    assert.match(wsHtml, /Overview/);
+    assert.match(wsHtml, /Mesh Assets/);
+    assert.match(wsHtml, /Components/);
+    assert.match(wsHtml, /Parameters/);
+    assert.match(wsHtml, /Configuration/);
+    assert.match(wsHtml, /Regions/);
+    assert.match(wsHtml, /Bindings/);
+    assert.match(wsHtml, /Validation/);
+    assert.match(wsHtml, /id="developer-semantic-regions-panel"/);
+    assert.match(wsHtml, /id="developer-geometry-bindings-panel"/);
+    assert.doesNotMatch(wsHtml, /Import Mesh — planned for a future milestone/);
+    // ANAT-302UX.1: Planned Tools placeholder cards are removed from active workspace
+    assert.doesNotMatch(wsHtml, /Planned Tools/);
+    assert.doesNotMatch(wsHtml, /Custom Bindings/);
+    assert.doesNotMatch(wsHtml, /Dynamic Parameters/);
+    assert.doesNotMatch(wsHtml, /Deformation Operators/);
+    assert.doesNotMatch(wsHtml, /Model Library/);
     assert.match(wsHtml, /clean/);
   });
 });

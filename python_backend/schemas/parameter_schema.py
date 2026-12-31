@@ -13,6 +13,7 @@ VALID_BINDING_STATUSES = {"bound", "unbound"}
 DEFAULT_BINDING_STATUS = "bound"
 
 _HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+_PARAM_ID_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 
 
 class SchemaValidationError(ValueError):
@@ -45,6 +46,8 @@ class ParameterDefinition:
     dependencies: Tuple[str, ...] = ()
     randomize: Optional[Dict[str, Any]] = None
     binding_status: str = DEFAULT_BINDING_STATUS
+    deprecated: bool = False
+    replacement_parameter: Optional[str] = None
 
     def sanitize(self, value: Any) -> Any:
         if self.type == "float":
@@ -193,6 +196,8 @@ class ParameterDefinition:
             "advanced": self.advanced,
             "affectsComponents": list(self.affects_components),
             "bindingStatus": self.binding_status,
+            "deprecated": self.deprecated,
+            "replacementParameter": self.replacement_parameter,
         }
         if self.component is not None:
             payload["component"] = self.component
@@ -455,6 +460,38 @@ def parse_parameter_definitions(raw: Any, source: str) -> Tuple[List[CategoryDef
                 f"Allowed: {sorted(VALID_BINDING_STATUSES)}."
             )
 
+        if "deprecated" in spec:
+            raw_deprecated = spec["deprecated"]
+            if not isinstance(raw_deprecated, bool):
+                raise SchemaValidationError(
+                    f"{source}: parameter '{pid}' 'deprecated' must be a boolean (got {raw_deprecated!r})."
+                )
+            parsed_deprecated = raw_deprecated
+        else:
+            parsed_deprecated = False
+
+        parsed_replacement: Optional[str] = None
+        if "replacementParameter" in spec:
+            raw_replacement = spec["replacementParameter"]
+            if raw_replacement is not None:
+                if (
+                    not isinstance(raw_replacement, str)
+                    or not raw_replacement
+                    or raw_replacement != raw_replacement.strip()
+                    or not _PARAM_ID_RE.match(raw_replacement)
+                    or not raw_replacement.isidentifier()
+                ):
+                    raise SchemaValidationError(
+                        f"{source}: parameter '{pid}' has invalid replacementParameter identifier {raw_replacement!r}."
+                    )
+                parsed_replacement = raw_replacement
+
+        if parsed_replacement is not None and not parsed_deprecated:
+            raise SchemaValidationError(
+                f"{source}: parameter '{pid}' cannot set replacementParameter '{parsed_replacement}' "
+                "unless deprecated is true."
+            )
+
         params[pid] = ParameterDefinition(
             id=pid,
             type=ptype,
@@ -480,6 +517,8 @@ def parse_parameter_definitions(raw: Any, source: str) -> Tuple[List[CategoryDef
             dependencies=tuple(deps_raw),
             randomize=spec.get("randomize") if isinstance(spec.get("randomize"), dict) else None,
             binding_status=raw_binding_status,
+            deprecated=parsed_deprecated,
+            replacement_parameter=parsed_replacement,
         )
 
     # Validate parameter dependency references
@@ -492,4 +531,154 @@ def parse_parameter_definitions(raw: Any, source: str) -> Tuple[List[CategoryDef
             if isinstance(ref, str) and ref not in params:
                 raise SchemaValidationError(f"{source}: parameter '{pid}' visibleWhen references unknown '{ref}'.")
 
+    # Validate parameter deprecation & replacement graph across the full model
+    validate_parameter_replacements(params, source)
+
     return sorted(categories, key=lambda c: c.order), params
+
+
+def _check_replacement_compatibility(
+    source_param: ParameterDefinition,
+    target_param: ParameterDefinition,
+    source: str,
+) -> None:
+    """Conservatively verify that `target_param` is a compatible replacement for `source_param`.
+
+    No automatic value conversion or migration is performed:
+    - Types must match exactly.
+    - Vector parameters must declare matching positive dimensions.
+    - Enum replacements must support every option value declared by the deprecated enum.
+    """
+    if source_param.type != target_param.type:
+        raise SchemaValidationError(
+            f"{source}: parameter '{source_param.id}' (type '{source_param.type}') "
+            f"cannot specify incompatible replacementParameter '{target_param.id}' "
+            f"(type '{target_param.type}')."
+        )
+
+    if source_param.type == "vector":
+        src_dim = source_param.vector_size or (
+            len(source_param.default) if isinstance(source_param.default, (list, tuple)) else 0
+        )
+        tgt_dim = target_param.vector_size or (
+            len(target_param.default) if isinstance(target_param.default, (list, tuple)) else 0
+        )
+        if src_dim <= 0 or tgt_dim <= 0 or src_dim != tgt_dim:
+            raise SchemaValidationError(
+                f"{source}: vector parameter '{source_param.id}' (dimension {src_dim}) "
+                f"cannot specify replacementParameter '{target_param.id}' with mismatched "
+                f"dimension ({tgt_dim})."
+            )
+
+    elif source_param.type == "enum":
+        src_values = {opt["value"] for opt in source_param.options if isinstance(opt, dict) and "value" in opt}
+        tgt_values = {opt["value"] for opt in target_param.options if isinstance(opt, dict) and "value" in opt}
+        if not src_values or not tgt_values:
+            raise SchemaValidationError(
+                f"{source}: enum parameter '{source_param.id}' replacement compatibility "
+                f"with '{target_param.id}' cannot be established without valid options."
+            )
+        missing_values = sorted(src_values - tgt_values)
+        if missing_values:
+            raise SchemaValidationError(
+                f"{source}: enum parameter '{source_param.id}' cannot specify replacementParameter "
+                f"'{target_param.id}' because option value(s) {', '.join(missing_values)} are not supported."
+            )
+
+
+def validate_parameter_replacements(
+    params: Dict[str, ParameterDefinition],
+    source: str,
+) -> None:
+    """Validate parameter lifecycle metadata and directed replacement graph across the model.
+
+    Detects:
+    - Invalid boolean `deprecated` values or invalid `replacementParameter` identifiers.
+    - `replacementParameter` set when `deprecated` is false.
+    - Missing replacement targets and self-references.
+    - Incompatible replacement types, mismatched vector dimensions, or incompatible enum options.
+    - Cycles (via iterative 3-color graph traversal with no unguarded recursion).
+    - Invalid replacement chains terminating at a deprecated parameter without an active target.
+    """
+    adj: Dict[str, Optional[str]] = {}
+
+    for pid in sorted(params.keys()):
+        pdef = params[pid]
+        if not isinstance(pdef.deprecated, bool):
+            raise SchemaValidationError(
+                f"{source}: parameter '{pid}' 'deprecated' must be a boolean (got {pdef.deprecated!r})."
+            )
+
+        target_id = pdef.replacement_parameter
+        if target_id is None:
+            adj[pid] = None
+            continue
+
+        if (
+            not isinstance(target_id, str)
+            or not target_id
+            or target_id != target_id.strip()
+            or not _PARAM_ID_RE.match(target_id)
+            or not target_id.isidentifier()
+        ):
+            raise SchemaValidationError(
+                f"{source}: parameter '{pid}' has invalid replacementParameter identifier {target_id!r}."
+            )
+
+        if not pdef.deprecated:
+            raise SchemaValidationError(
+                f"{source}: parameter '{pid}' cannot set replacementParameter '{target_id}' "
+                "unless deprecated is true."
+            )
+
+        if target_id == pid:
+            raise SchemaValidationError(
+                f"{source}: parameter '{pid}' cannot reference itself as replacementParameter."
+            )
+
+        if target_id not in params:
+            raise SchemaValidationError(
+                f"{source}: parameter '{pid}' replacementParameter references unknown parameter '{target_id}'."
+            )
+
+        _check_replacement_compatibility(pdef, params[target_id], source)
+        adj[pid] = target_id
+
+    # Iterative directed-graph traversal (0 = unvisited, 1 = visiting, 2 = verified)
+    # to detect cycles and invalid dead-end deprecated chains without recursion.
+    state: Dict[str, int] = {}
+    for start in sorted(params.keys()):
+        if adj.get(start) is None or state.get(start, 0) == 2:
+            continue
+
+        path: List[str] = []
+        path_index: Dict[str, int] = {}
+        curr: Optional[str] = start
+
+        while curr is not None:
+            st = state.get(curr, 0)
+            if st == 2:
+                break
+            if st == 1:
+                cycle = " -> ".join(path[path_index[curr] :] + [curr])
+                raise SchemaValidationError(
+                    f"{source}: circular parameter replacement chain detected: {cycle}"
+                )
+
+            state[curr] = 1
+            path_index[curr] = len(path)
+            path.append(curr)
+
+            nxt = adj.get(curr)
+            if nxt is None:
+                # Reached terminal node of replacement chain: must be an active (non-deprecated) parameter
+                if params[curr].deprecated:
+                    chain = " -> ".join(path)
+                    raise SchemaValidationError(
+                        f"{source}: invalid parameter replacement chain ({chain}): "
+                        f"terminal target '{curr}' is itself deprecated without an active replacement."
+                    )
+            curr = nxt
+
+        for node in path:
+            state[node] = 2

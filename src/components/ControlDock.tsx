@@ -192,6 +192,14 @@ export default function ControlDock({
     return allowHumanFallback ? STATIC_PARAM_SCHEMAS : [];
   }, [modelDetail, allowHumanFallback]);
 
+  const paramLabelById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const p of allParamSchemas) {
+      map.set(p.id, p.label || p.id);
+    }
+    return map;
+  }, [allParamSchemas]);
+
   const allValues = useMemo<Record<string, ModelParameterValue>>(() => {
     if (modelDetail) {
       const source =
@@ -682,6 +690,11 @@ export default function ControlDock({
                       key={def.id}
                       def={def}
                       value={allValues[def.id] ?? def.default}
+                      replacementLabel={
+                        def.replacementParameter
+                          ? paramLabelById.get(def.replacementParameter) ?? null
+                          : null
+                      }
                       onChange={(v) => handleParamChange(def, v)}
                       onReset={() => handleParamReset(def)}
                     />
@@ -700,6 +713,11 @@ export default function ControlDock({
                     key={def.id}
                     def={def}
                     value={allValues[def.id] ?? def.default}
+                    replacementLabel={
+                      def.replacementParameter
+                        ? paramLabelById.get(def.replacementParameter) ?? null
+                        : null
+                    }
                     onChange={(v) => handleParamChange(def, v)}
                     onReset={() => handleParamReset(def)}
                   />
@@ -789,6 +807,11 @@ export default function ControlDock({
                       key={def.id}
                       def={def}
                       value={allValues[def.id] ?? def.default}
+                      replacementLabel={
+                        def.replacementParameter
+                          ? paramLabelById.get(def.replacementParameter) ?? null
+                          : null
+                      }
                       onChange={(v) => handleParamChange(def, v)}
                       onReset={() => handleParamReset(def)}
                     />

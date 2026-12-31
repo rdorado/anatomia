@@ -9,6 +9,7 @@ automatically migrated on load without losing any user parameter values.
 from __future__ import annotations
 
 import json
+import os
 import re
 import threading
 import time
@@ -267,40 +268,191 @@ class PresetService:
                 self._write_raw_custom(out)
             return migrated_count
 
-    def list_presets_referencing_parameter(
+    def inspect_presets_for_parameter(
         self,
         model: ModelDefinition,
         parameter_id: str,
-    ) -> List[Dict[str, Any]]:
-        """Read-only inspection of user-saved presets referencing `parameter_id` for `model`.
+    ) -> Dict[str, Any]:
+        """Strictly read-only inspection of user-saved presets for `parameter_id` on `model`.
 
-        Never mutates `presets.json`. Checks both explicit raw keys (including
-        legacy `face`/`body` records for `human`) and keys produced after
-        applying declared model migrations.
+        Never mutates `presets.json`. Distinguishes:
+        - current-version vs older-version vs newer-version presets
+        - legacy `{face, body}` presets vs modern sparse `values` presets
+        - other-model presets (ignored cleanly and counted)
+        - corrupt, malformed, symlinked, or unreadable preset sources (flagged as incomplete)
         """
         matches: List[Dict[str, Any]] = []
+        issues: List[Dict[str, Any]] = []
+        other_model_count = 0
+        scanned_count = 0
+
         with self._lock:
-            raw_list = self._read_raw_custom()
+            if not os.path.lexists(self._file_path):
+                return {
+                    "matches": [],
+                    "complete": True,
+                    "issues": [],
+                    "otherModelPresetCount": 0,
+                    "scannedPresetCount": 0,
+                }
+            if self._file_path.is_symlink():
+                return {
+                    "matches": [],
+                    "complete": False,
+                    "issues": [
+                        {
+                            "code": "corrupt_user_presets",
+                            "source": "user_presets",
+                            "message": "User preset storage cannot be a symbolic link.",
+                        }
+                    ],
+                    "otherModelPresetCount": 0,
+                    "scannedPresetCount": 0,
+                }
+            try:
+                raw_text = self._file_path.read_text(encoding="utf-8")
+            except PermissionError:
+                return {
+                    "matches": [],
+                    "complete": False,
+                    "issues": [
+                        {
+                            "code": "unreadable_user_presets",
+                            "source": "user_presets",
+                            "message": "Permission denied while reading user presets storage.",
+                        }
+                    ],
+                    "otherModelPresetCount": 0,
+                    "scannedPresetCount": 0,
+                }
+            except (OSError, UnicodeDecodeError):
+                return {
+                    "matches": [],
+                    "complete": False,
+                    "issues": [
+                        {
+                            "code": "unreadable_user_presets",
+                            "source": "user_presets",
+                            "message": "Unable to read user presets storage.",
+                        }
+                    ],
+                    "otherModelPresetCount": 0,
+                    "scannedPresetCount": 0,
+                }
 
-        for rec in raw_list:
+        try:
+            payload = json.loads(raw_text)
+        except json.JSONDecodeError:
+            return {
+                "matches": [],
+                "complete": False,
+                "issues": [
+                    {
+                        "code": "corrupt_user_presets",
+                        "source": "user_presets",
+                        "message": "User presets storage contains malformed JSON.",
+                    }
+                ],
+                "otherModelPresetCount": 0,
+                "scannedPresetCount": 0,
+            }
+
+        raw_list: Optional[List[Any]] = None
+        if isinstance(payload, list):
+            raw_list = payload
+        elif isinstance(payload, dict) and isinstance(payload.get("presets"), list):
+            raw_list = payload["presets"]
+        else:
+            return {
+                "matches": [],
+                "complete": False,
+                "issues": [
+                    {
+                        "code": "corrupt_user_presets",
+                        "source": "user_presets",
+                        "message": "User presets storage has an unexpected root structure.",
+                    }
+                ],
+                "otherModelPresetCount": 0,
+                "scannedPresetCount": 0,
+            }
+
+        target_model_ids = {model.model_id}
+        if model.draft_id:
+            target_model_ids.add(model.draft_id)
+
+        for idx, rec in enumerate(raw_list):
             if not isinstance(rec, dict):
-                continue
-            rec_model_id = str(rec.get("modelId", "human"))
-            if rec_model_id != model.model_id:
+                issues.append(
+                    {
+                        "code": "corrupt_user_presets",
+                        "source": "user_presets",
+                        "message": f"User preset entry #{idx} is not a JSON object.",
+                    }
+                )
                 continue
 
-            rec_version = str(rec.get("modelVersion", "1.0.0"))
+            raw_model_id = rec.get("modelId")
+            if raw_model_id is not None and not isinstance(raw_model_id, str):
+                issues.append(
+                    {
+                        "code": "corrupt_user_presets",
+                        "source": "user_presets",
+                        "message": f"User preset entry #{idx} has an invalid modelId.",
+                    }
+                )
+                continue
+
+            rec_model_id = (
+                raw_model_id.strip()
+                if isinstance(raw_model_id, str) and raw_model_id.strip()
+                else "human"
+            )
+            if rec_model_id not in target_model_ids:
+                other_model_count += 1
+                continue
+
+            scanned_count += 1
             raw_values = rec.get("values")
+            face_raw = rec.get("face")
+            body_raw = rec.get("body")
+
+            entry_corrupt = False
+            if raw_values is not None and not isinstance(raw_values, dict):
+                entry_corrupt = True
+            if face_raw is not None and not isinstance(face_raw, dict):
+                entry_corrupt = True
+            if body_raw is not None and not isinstance(body_raw, dict):
+                entry_corrupt = True
+            if entry_corrupt:
+                issues.append(
+                    {
+                        "code": "corrupt_user_presets",
+                        "source": "user_presets",
+                        "message": f"User preset entry #{idx} has malformed parameter data.",
+                    }
+                )
+                continue
+
+            legacy_format = ("values" not in rec) or ("face" in rec) or ("body" in rec)
+            raw_version = rec.get("modelVersion")
+            if isinstance(raw_version, str) and raw_version.strip():
+                rec_version = raw_version.strip()
+            else:
+                rec_version = "0.9.0" if legacy_format else "1.0.0"
+
+            ver_cmp = _compare_versions(rec_version, model.model_version)
+            version_relation = (
+                "current" if ver_cmp == 0 else ("older" if ver_cmp < 0 else "newer")
+            )
+
             explicit_values: Dict[str, Any] = {}
+            if isinstance(face_raw, dict):
+                explicit_values.update(face_raw)
+            if isinstance(body_raw, dict):
+                explicit_values.update(body_raw)
             if isinstance(raw_values, dict):
                 explicit_values.update(raw_values)
-            elif rec_model_id == "human":
-                face_raw = rec.get("face")
-                body_raw = rec.get("body")
-                if isinstance(face_raw, dict):
-                    explicit_values.update(face_raw)
-                if isinstance(body_raw, dict):
-                    explicit_values.update(body_raw)
 
             matched_via_migration = False
             value: Any = None
@@ -320,11 +472,27 @@ class PresetService:
                     "name": str(rec.get("name", "Custom Preset")),
                     "source": "user",
                     "modelVersion": rec_version,
+                    "versionRelation": version_relation,
+                    "legacyFormat": legacy_format,
                     "value": value,
                     "matchedViaMigration": matched_via_migration,
                 }
             )
 
         matches.sort(key=lambda item: (item["presetId"], item["name"]))
-        return matches
+        return {
+            "matches": matches,
+            "complete": len(issues) == 0,
+            "issues": issues,
+            "otherModelPresetCount": other_model_count,
+            "scannedPresetCount": scanned_count,
+        }
+
+    def list_presets_referencing_parameter(
+        self,
+        model: ModelDefinition,
+        parameter_id: str,
+    ) -> List[Dict[str, Any]]:
+        """Read-only inspection of user-saved presets referencing `parameter_id` for `model`."""
+        return self.inspect_presets_for_parameter(model, parameter_id)["matches"]
 

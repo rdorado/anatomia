@@ -20,6 +20,7 @@ from ..models.composition import CompositionEngine
 from ..models.draft_storage import (
     REQUIRED_MODEL_YAML,
     REVISIONS_DIRNAME,
+    AssetIntegrityError,
     DraftStorage,
     DraftStorageError,
     PathEscapeError,
@@ -95,7 +96,7 @@ def write_staged_text_file(
     )
     try:
         parent.mkdir(parents=True, exist_ok=True)
-        with resolved.open("w", encoding="utf-8") as handle:
+        with resolved.open("w", encoding="utf-8", newline="") as handle:
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
@@ -114,15 +115,20 @@ def invalidate_model_caches(
     draft_id: Optional[str],
     model_id: str,
     composition_engine: Optional[CompositionEngine] = None,
+    include_geometry_caches: bool = True,
 ) -> Dict[str, int]:
     """Surgically evict caches for a single model/draft without disturbing unrelated models."""
     loader_evicted = loader.invalidate_model(draft_id=draft_id, model_id=model_id)
-    comp_evicted = (
-        composition_engine.invalidate_model(model_id)
-        if composition_engine is not None
-        else 0
-    )
-    graph_evicted = invalidate_model_graphs(model_id)
+    if include_geometry_caches:
+        comp_evicted = (
+            composition_engine.invalidate_model(model_id)
+            if composition_engine is not None
+            else 0
+        )
+        graph_evicted = invalidate_model_graphs(model_id)
+    else:
+        comp_evicted = 0
+        graph_evicted = 0
     return {
         "loader": loader_evicted,
         "composition": comp_evicted,
@@ -130,44 +136,11 @@ def invalidate_model_caches(
     }
 
 
-def execute_draft_file_transaction(
-    *,
-    draft_id: str,
-    expected_revision: Any,
+def _prepare_raw_changes(
     changes: Mapping[str, Union[str, Dict[str, Any], None]],
-    loader: ModelLoader,
-    registry: PluginRegistry,
-    draft_storage: DraftStorage,
-    service_lock: threading.Lock,
-    composition_engine: Optional[CompositionEngine],
-    read_only_error_cls: type[Exception],
-    immutable_error_cls: type[Exception],
+    *,
     validation_error_cls: type[Exception],
-    conflict_error_cls: type[Exception],
-    filesystem_error_cls: type[Exception],
-    now_iso_fn: Callable[[], str] = utc_now_iso,
-) -> Dict[str, Any]:
-    """Atomically apply multi-file YAML updates to a user-defined draft.
-
-    Workflow:
-    1. Validate identifier, expectedRevision token, and changes payload shape.
-    2. Acquire unified locks in canonical order: `service_lock` -> `draft_storage.draft_lock`.
-    3. Verify target is a user-defined editable draft (never packaged/published/deprecated).
-    4. Compute live model-wide revision from active snapshot inside lock and verify match
-       (raising `conflict_error_cls` -> HTTP 409 on stale revision).
-    5. Validate all target relative paths against strict allow-list and verify immutable
-       manifest identity/lifecycle invariants.
-    6. Stage complete updated draft into `<draft_root>/revisions/.staging-<snap>.tmp`.
-    7. Validate complete staged model via `load_model_definition` + `PluginRegistry`.
-    8. Promote staged snapshot and atomically flip `<draft_root>/CURRENT`.
-    9. Surgically invalidate ONLY the affected model's caches on commit success.
-    """
-    clean_target_id = validate_safe_identifier(draft_id, "draft_id")
-    try:
-        expected_rev = validate_revision_token(expected_revision, "expectedRevision")
-    except DraftStorageError as exc:
-        raise validation_error_cls(str(exc)) from exc
-
+) -> List[Tuple[str, Optional[str]]]:
     if not isinstance(changes, Mapping) or not changes:
         raise validation_error_cls(
             "Transactional draft update requires a non-empty mapping of file changes."
@@ -177,7 +150,6 @@ def execute_draft_file_transaction(
             f"At most {MAX_TRANSACTION_FILES} files may be modified in a single transaction."
         )
 
-    # Pre-validate payload types and sizes before acquiring locks or touching disk
     prepared_raw: List[Tuple[str, Optional[str]]] = []
     for raw_rel, raw_val in changes.items():
         if not isinstance(raw_rel, str):
@@ -202,6 +174,74 @@ def execute_draft_file_transaction(
             raise validation_error_cls(
                 f"Change value for '{raw_rel}' must be a YAML string, mapping, or None (delete)."
             )
+    return prepared_raw
+
+
+def execute_draft_file_transaction(
+    *,
+    draft_id: str,
+    expected_revision: Any,
+    changes: Optional[Mapping[str, Union[str, Dict[str, Any], None]]] = None,
+    changes_builder: Optional[
+        Callable[
+            [ModelDefinition, Mapping[str, str]],
+            Mapping[str, Union[str, Dict[str, Any], None]],
+        ]
+    ] = None,
+    loader: ModelLoader,
+    registry: PluginRegistry,
+    draft_storage: DraftStorage,
+    service_lock: threading.Lock,
+    composition_engine: Optional[CompositionEngine],
+    read_only_error_cls: type[Exception],
+    immutable_error_cls: type[Exception],
+    validation_error_cls: type[Exception],
+    conflict_error_cls: type[Exception],
+    filesystem_error_cls: type[Exception],
+    now_iso_fn: Callable[[], str] = utc_now_iso,
+    allow_noop: bool = False,
+    invalidate_geometry_caches: bool = True,
+    preset_service: Optional[Any] = None,
+    validate_geometry: bool = False,
+) -> Dict[str, Any]:
+    """Atomically apply multi-file YAML updates to a user-defined draft.
+
+    Workflow:
+    1. Validate identifier, expectedRevision token, and changes payload shape.
+    2. Acquire unified locks in canonical order: `service_lock` -> `draft_storage.draft_lock`.
+    3. Verify target is a user-defined editable draft (never packaged/published/deprecated).
+    4. Compute live model-wide revision from active snapshot inside lock and verify match
+       (raising `conflict_error_cls` -> HTTP 409 on stale revision).
+    5. Optionally run `changes_builder(live_model, staged_files)` inside the lock to prevent
+       TOCTOU races (e.g. dependency revalidation before parameter deletion).
+    6. Validate all target relative paths against strict allow-list and verify immutable
+       manifest identity/lifecycle invariants.
+    7. Stage complete updated draft into `<draft_root>/revisions/.staging-<snap>.tmp`.
+    8. Validate complete staged model via `load_model_definition` + `PluginRegistry`.
+    9. Promote staged snapshot and atomically flip `<draft_root>/CURRENT`.
+    10. Surgically invalidate ONLY the affected model's caches on commit success.
+    """
+    clean_target_id = validate_safe_identifier(draft_id, "draft_id")
+    try:
+        expected_rev = validate_revision_token(expected_revision, "expectedRevision")
+    except DraftStorageError as exc:
+        raise validation_error_cls(str(exc)) from exc
+
+    if changes is None and changes_builder is None:
+        raise validation_error_cls(
+            "Transactional draft update requires a non-empty mapping of file changes."
+        )
+    if changes is not None and changes_builder is not None:
+        raise validation_error_cls(
+            "Transactional draft update accepts either 'changes' or 'changes_builder', not both."
+        )
+
+    # Pre-validate static payload types and sizes before acquiring locks or touching disk
+    prepared_raw: List[Tuple[str, Optional[str]]] = (
+        _prepare_raw_changes(changes, validation_error_cls=validation_error_cls)
+        if changes is not None
+        else []
+    )
 
     with service_lock:
         current_model = loader.load(clean_target_id, force_reload=True)
@@ -239,6 +279,8 @@ def execute_draft_file_transaction(
                     origin=ORIGIN_USER_DEFINED,
                     expected_draft_id=target_draft_id,
                     root_boundary=draft_storage.drafts_dir,
+                    registry=registry,
+                    draft_storage=draft_storage,
                 )
                 latest_summary = latest_model.to_summary_json()
                 latest_summary["available"] = True
@@ -266,6 +308,37 @@ def execute_draft_file_transaction(
                     staged_files[rel_posix] = raw_bytes.decode("utf-8")
                 except UnicodeDecodeError as exc:
                     raise YAMLLoadError(f"Tracked model file '{rel_posix}' is not valid UTF-8.") from exc
+
+            if changes_builder is not None:
+                live_model = load_model_definition(
+                    content_dir,
+                    origin=ORIGIN_USER_DEFINED,
+                    expected_draft_id=target_draft_id,
+                    root_boundary=draft_storage.drafts_dir,
+                    registry=registry,
+                    draft_storage=draft_storage,
+                )
+                built_changes = changes_builder(live_model, dict(staged_files))
+                if allow_noop and isinstance(built_changes, Mapping) and len(built_changes) == 0:
+                    summary = live_model.to_summary_json()
+                    summary["available"] = True
+                    return {
+                        "draftId": live_model.draft_id,
+                        "modelId": live_model.model_id,
+                        "modelVersion": live_model.model_version,
+                        "revision": live_model.manifest_revision,
+                        "manifestRevision": live_model.manifest_revision,
+                        "modelRevision": live_model.model_revision,
+                        "snapshotId": None,
+                        "updatedAt": live_model.updated_at,
+                        "changedFiles": [],
+                        "invalidatedCaches": {"loader": 0, "composition": 0, "metricGraphs": 0},
+                        "noOp": True,
+                        "metadata": summary,
+                    }
+                prepared_raw = _prepare_raw_changes(
+                    built_changes, validation_error_cls=validation_error_cls
+                )
 
             original_manifest = load_yaml_string(staged_files["manifest.yaml"], source="manifest.yaml")
             if not isinstance(original_manifest, dict):
@@ -322,7 +395,10 @@ def execute_draft_file_transaction(
 
             # 5. Stage complete draft snapshot, validate completely before commit, then flip CURRENT
             validated_holder: List[ModelDefinition] = []
+            validation_report_holder: List[Dict[str, Any]] = []
             revisions_root = draft_root / REVISIONS_DIRNAME
+
+            from .draft_validator import validate_model_definition_complete
 
             def _populate_and_validate(stage_dir: Path) -> None:
                 for rel_posix in sorted(staged_files.keys()):
@@ -339,6 +415,8 @@ def execute_draft_file_transaction(
                     origin=ORIGIN_USER_DEFINED,
                     expected_draft_id=target_draft_id,
                     root_boundary=revisions_root,
+                    registry=registry,
+                    draft_storage=draft_storage,
                 )
                 registry.get_family(staged_model.plugin)
                 for comp in staged_model.components.values():
@@ -357,7 +435,27 @@ def execute_draft_file_transaction(
                 if not staged_model.model_revision:
                     raise SchemaValidationError("Staged draft failed model revision calculation.")
 
+                # Complete-draft validation on the final staged candidate (ANAT-225B):
+                # runs schema, plugin, config, expression, profile, and dependency checks
+                # (plus isolated geometry validation when requested) without weakening
+                # per-patch validation or regenerating geometry for metadata/lifecycle edits.
+                complete_report = validate_model_definition_complete(
+                    staged_model,
+                    registry=registry,
+                    preset_service=preset_service,
+                    draft_storage=draft_storage,
+                    include_geometry=validate_geometry,
+                )
+                if not complete_report.get("valid", False):
+                    first_err = (
+                        complete_report["errors"][0].get("message")
+                        if complete_report.get("errors")
+                        else "Staged draft failed complete validation."
+                    )
+                    raise SchemaValidationError(str(first_err))
+
                 validated_holder.append(staged_model)
+                validation_report_holder.append(complete_report)
 
             try:
                 _, snap_id = draft_storage.commit_draft_snapshot(
@@ -367,6 +465,7 @@ def execute_draft_file_transaction(
                 PermissionError,
                 PathEscapeError,
                 UnsafeIdentifierError,
+                AssetIntegrityError,
                 SchemaValidationError,
                 YAMLLoadError,
                 read_only_error_cls,
@@ -391,6 +490,7 @@ def execute_draft_file_transaction(
             draft_id=target_draft_id,
             model_id=target_model_id,
             composition_engine=composition_engine,
+            include_geometry_caches=invalidate_geometry_caches,
         )
 
         committed = validated_holder[0]
@@ -407,5 +507,7 @@ def execute_draft_file_transaction(
             "updatedAt": committed.updated_at,
             "changedFiles": sorted(normalized_changes.keys()),
             "invalidatedCaches": invalidated,
+            "noOp": False,
+            "validation": validation_report_holder[0] if validation_report_holder else None,
             "metadata": summary,
         }

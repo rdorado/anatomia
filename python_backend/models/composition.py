@@ -19,7 +19,11 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ..core.mesh import MeshData
-from ..schemas.model_schema import ModelDefinition, validate_component_graph
+from ..schemas.model_schema import (
+    ModelDefinition,
+    compute_geometry_config_revision,
+    validate_component_graph,
+)
 from .attachments import AttachmentError, AttachmentPoint, validate_attachment_compatibility
 from .base import ComponentOutput, GenerationOptions
 from .registry import PluginRegistry
@@ -125,21 +129,9 @@ class CompositionEngine:
         return subset
 
     def _data_fingerprint(self, model: ModelDefinition) -> str:
-        payload: Dict[str, Any] = {
-            "id": model.model_id,
-            "ver": model.model_version,
-            "anatomy": model.anatomy,
-            "profiles": model.profiles,
-            "res": model.resolutions,
-        }
-        if model.model_revision is not None:
-            payload["rev"] = model.model_revision
-        raw = json.dumps(
-            payload,
-            sort_keys=True,
-            separators=(",", ":"),
-        )
-        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+        geom_rev = compute_geometry_config_revision(model)
+        digest = geom_rev.split(":", 1)[1] if ":" in geom_rev else geom_rev
+        return digest[:16]
 
     def _cache_key(
         self,

@@ -748,7 +748,8 @@ test('ANAT-224B: Schema refresh updates DeveloperWorkspace & ModelInspector whil
   );
   assert.match(wsHtml, /Parameter Definitions/);
   assert.match(wsHtml, /Optics \(sensor\) — 3/);
-  assert.match(wsHtml, /Planned Tools/);
+  assert.match(wsHtml, /data-developer-nav-tab="parameters"/);
+  assert.doesNotMatch(wsHtml, /Planned Tools/);
 
   const movedEditorHtml = renderToStaticMarkup(
     React.createElement(DraftParameterEditor, {

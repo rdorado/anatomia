@@ -68,6 +68,8 @@ IMMUTABLE_PARAMETER_FIELDS: FrozenSet[str] = frozenset(
         "leftLabel",
         "rightLabel",
         "bindingStatus",
+        "deprecated",
+        "replacementParameter",
     }
 )
 

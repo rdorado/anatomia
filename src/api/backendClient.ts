@@ -48,6 +48,8 @@ export interface ParameterSchema {
   uiHint?: string;
   advanced?: boolean;
   bindingStatus?: 'bound' | 'unbound';
+  deprecated?: boolean;
+  replacementParameter?: string | null;
 }
 
 export interface AttachmentDeclSchema {
@@ -122,6 +124,71 @@ export interface ModelCatalogError {
   code: string;
   error: string;
   origin?: 'packaged' | 'user-defined' | string;
+  recoveryCode?: string;
+  guidance?: string[];
+  availableSnapshots?: string[];
+  orphanedStaging?: string[];
+}
+
+export type DraftValidationStatus =
+  | 'valid'
+  | 'valid_with_warnings'
+  | 'invalid'
+  | 'validation_failed';
+
+export interface DraftValidationDiagnostic {
+  severity: 'error' | 'warning' | 'info';
+  code: string;
+  category: string;
+  message: string;
+  path?: string;
+  componentId?: string;
+  meshName?: string;
+  details?: Record<string, unknown>;
+}
+
+export interface DraftValidationReadiness {
+  readyToSave: boolean;
+  saveStatus: 'ready' | 'ready_with_warnings' | 'blocked';
+  publishingEvaluated: false;
+  publishingNote: string;
+}
+
+export interface DraftValidationRecoveryInfo {
+  corrupted: boolean;
+  code: string;
+  autoRepaired: boolean;
+  availableSnapshots: string[];
+  orphanedStaging: string[];
+  guidance: string[];
+}
+
+export interface DraftValidationReport {
+  modelId: string;
+  draftId: string | null;
+  origin: string | null;
+  modelStatus: string | null;
+  modelRevision: string | null;
+  geometryConfigRevision: string | null;
+  status: DraftValidationStatus;
+  valid: boolean;
+  readiness: DraftValidationReadiness;
+  diagnostics: DraftValidationDiagnostic[];
+  errors: DraftValidationDiagnostic[];
+  warnings: DraftValidationDiagnostic[];
+  info: DraftValidationDiagnostic[];
+  stages: Record<string, string>;
+  summary: {
+    errorCount: number;
+    warningCount: number;
+    infoCount: number;
+    resolution?: string;
+    componentCount?: number;
+    meshCount?: number;
+    vertexCount?: number;
+    triangleCount?: number;
+  };
+  recovery?: DraftValidationRecoveryInfo;
 }
 
 export interface ModelCatalogFilter {
@@ -155,6 +222,7 @@ export interface ModelSummary {
   revision?: string | null;
   manifestRevision?: string | null;
   modelRevision?: string | null;
+  geometryConfigRevision?: string | null;
   derivedFrom?: DerivedFromProvenance | null;
   sourceModelId?: string | null;
   sourceModelVersion?: string | null;
@@ -180,12 +248,87 @@ export interface ModelCatalogResponse {
   errors: ModelCatalogError[];
 }
 
+export interface ConfigurationFieldSchema {
+  key: string;
+  path: string;
+  stationIndex?: number | null;
+  label: string;
+  description?: string;
+  type: 'float' | 'integer' | 'expression' | 'symbol' | 'structure' | string;
+  min?: number;
+  max?: number;
+  step?: number;
+  strictlyPositive?: boolean;
+  unit?: string | null;
+  default?: number | string | boolean | null;
+  value?: number | string | boolean | null;
+  effect: 'geometry' | 'appearance' | 'structural' | 'metadata' | string;
+  editable: boolean;
+  readOnlyReason?: string;
+  requiredOutput?: boolean;
+  referencedParameters?: string[];
+  referencedMetrics?: string[];
+}
+
+export interface ConfigurationProfileStationMeta {
+  index: number;
+  s: number | null;
+  label: string;
+  readOnlyIdentifiers?: Record<string, number | string | boolean | null>;
+}
+
+export interface ConfigurationMonotonicSequence {
+  keys: string[];
+  strictMin?: number | null;
+  maxInclusive?: number | null;
+}
+
+export interface ConfigurationExpressionConstraints {
+  maxExpressionLength?: number;
+  maxAstNodes?: number;
+  maxAstDepth?: number;
+  maxDependencyDepth?: number;
+  maxExponentAbs?: number;
+}
+
+export interface ConfigurationSectionSchema {
+  id: string;
+  targetFile: string;
+  sectionKey: string;
+  profilePath?: string;
+  kind?: 'numeric' | 'expressions' | 'profile' | string;
+  label: string;
+  description?: string;
+  effect: 'geometry' | 'appearance' | 'structural' | 'metadata' | string;
+  editable: boolean;
+  readOnlyReason?: string;
+  allowAddRemoveKeys?: boolean;
+  stationCount?: number | null;
+  stationCountLocked?: boolean;
+  stations?: ConfigurationProfileStationMeta[];
+  monotonicSequences?: ConfigurationMonotonicSequence[];
+  allowedFunctions?: string[];
+  allowedInputParameters?: string[];
+  constraints?: ConfigurationExpressionConstraints;
+  fields: ConfigurationFieldSchema[];
+}
+
+export interface ModelConfigurationSchema {
+  schemaVersion: string;
+  family: string;
+  modelId: string;
+  editable: boolean;
+  unknownFieldsPolicy?: string;
+  sections: ConfigurationSectionSchema[];
+}
+
 export interface ModelDetail extends ModelSummary {
   categories: CategorySchema[];
   parameters: ParameterSchema[];
   components: ComponentDescriptorSchema[];
   materials: ModelMaterialsSchema;
   presets: ModelPresetDTO[];
+  configurationSchema?: ModelConfigurationSchema;
 }
 
 export interface CreateDraftResponse {
@@ -204,6 +347,7 @@ export interface CreateDraftResponse {
   revision?: string | null;
   manifestRevision?: string | null;
   modelRevision?: string | null;
+  geometryConfigRevision?: string | null;
   derivedFrom?: DerivedFromProvenance;
   sourceModelId?: string;
   sourceModelVersion?: string;
@@ -335,14 +479,145 @@ export interface CreateDraftParameterResponse {
   model: ModelDetail;
 }
 
+export interface ParameterDependencyReason {
+  code: string;
+  category: string;
+  message: string;
+  count: number;
+}
+
+export interface ParameterDependencyIncompleteSource {
+  code: string;
+  source: string;
+  message: string;
+}
+
+export interface ParameterDependencySafety {
+  potentiallySafeToDelete: boolean;
+  deletable?: boolean;
+  safetyStatus: 'potentially_safe' | 'caution' | 'blocked';
+  blockingReasons: ParameterDependencyReason[];
+  warnings: ParameterDependencyReason[];
+}
+
+export interface ParameterDependencyReport {
+  readOnlyAnalysis: boolean;
+  analysisComplete?: boolean;
+  analyzedSources?: string[];
+  incompleteSources?: ParameterDependencyIncompleteSource[];
+  model: {
+    modelId: string;
+    modelVersion: string;
+    origin: string;
+    status: ModelStatus;
+    isDraft: boolean;
+    plugin: string;
+    manifestRevision?: string | null;
+    modelRevision?: string | null;
+  };
+  parameter: {
+    id: string;
+    label: string;
+    type: ParameterSchema['type'];
+    scope: ParameterSchema['scope'];
+    group: string;
+    category: string;
+    component?: string | null;
+    order: number;
+    affectsComponents: string[];
+  };
+  bindingStatus: 'bound' | 'unbound';
+  referencingDefinitions: Array<Record<string, unknown>>;
+  referencingExpressions: Array<Record<string, unknown>>;
+  visibilityDependencies: Array<Record<string, unknown>>;
+  presetReferences: Array<Record<string, unknown>>;
+  componentDependencies: Array<Record<string, unknown>>;
+  bindingReferences?: Array<Record<string, unknown>>;
+  replacementReferences?: Array<Record<string, unknown>>;
+  counts: {
+    referencingDefinitions: number;
+    parameterDependencies: number;
+    migrationReferences: number;
+    replacementReferences?: number;
+    referencingExpressions: number;
+    directExpressions: number;
+    transitiveExpressions: number;
+    visibilityDependencies: number;
+    presetReferences: number;
+    builtInPresets: number;
+    userPresets: number;
+    otherModelPresetsIgnored?: number;
+    componentDependencies: number;
+    bindingReferences?: number;
+    incompleteSources?: number;
+    totalReferences: number;
+    blockingReasons: number;
+    warnings: number;
+  };
+  deletionSafety: ParameterDependencySafety;
+}
+
+export interface UpdateDraftParameterLifecycleChanges {
+  deprecated?: boolean;
+  replacementParameter?: string | null;
+}
+
+export interface UpdateDraftParameterLifecycleRequest {
+  expectedModelRevision: string;
+  changes: UpdateDraftParameterLifecycleChanges;
+}
+
+export interface UpdateDraftParameterLifecycleResponse {
+  draftId?: string | null;
+  modelId: string;
+  modelVersion: string;
+  parameterId: string;
+  deprecated: boolean;
+  replacementParameter: string | null;
+  noOp?: boolean;
+  revision?: string | null;
+  manifestRevision?: string | null;
+  modelRevision: string;
+  updatedAt?: string | null;
+  parameter: ParameterSchema;
+  model: ModelDetail;
+}
+
+export interface DeleteDraftParameterRequest {
+  expectedModelRevision: string;
+}
+
+export interface DeleteDraftParameterResponse {
+  draftId?: string | null;
+  modelId: string;
+  modelVersion: string;
+  parameterId: string;
+  deleted: true;
+  revision?: string | null;
+  manifestRevision?: string | null;
+  modelRevision: string;
+  updatedAt?: string | null;
+  model: ModelDetail;
+}
+
 export interface DraftParameterApiErrorOptions extends DraftMetadataApiErrorOptions {
   currentParameter?: ParameterSchema;
   parameterId?: string;
+  safetyStatus?: string;
+  blockingReasons?: ParameterDependencyReason[];
+  warnings?: ParameterDependencyReason[];
+  incompleteSources?: ParameterDependencyIncompleteSource[];
+  dependencyReport?: ParameterDependencyReport;
 }
 
 export class DraftParameterApiError extends DraftMetadataApiError {
   currentParameter?: ParameterSchema;
   parameterId?: string;
+  safetyStatus?: string;
+  blockingReasons?: ParameterDependencyReason[];
+  warnings?: ParameterDependencyReason[];
+  incompleteSources?: ParameterDependencyIncompleteSource[];
+  dependencyReport?: ParameterDependencyReport;
 
   constructor(
     message: string,
@@ -353,6 +628,11 @@ export class DraftParameterApiError extends DraftMetadataApiError {
     this.name = 'DraftParameterApiError';
     this.currentParameter = options?.currentParameter;
     this.parameterId = options?.parameterId;
+    this.safetyStatus = options?.safetyStatus;
+    this.blockingReasons = options?.blockingReasons;
+    this.warnings = options?.warnings;
+    this.incompleteSources = options?.incompleteSources;
+    this.dependencyReport = options?.dependencyReport;
   }
 }
 
@@ -408,7 +688,8 @@ async function apiRequest<T>(
 }
 
 export async function fetchModelCatalog(
-  filter?: ModelCatalogFilter
+  filter?: ModelCatalogFilter,
+  signal?: AbortSignal
 ): Promise<ModelCatalogResponse> {
   const params = new URLSearchParams();
   if (filter?.publishedOnly) {
@@ -420,6 +701,7 @@ export async function fetchModelCatalog(
   const path = qs ? `/api/models?${qs}` : '/api/models';
   const res = await apiRequest<Partial<ModelCatalogResponse>>(path, {
     method: 'GET',
+    signal,
   });
   return {
     models: Array.isArray(res.models) ? res.models : [],
@@ -432,10 +714,29 @@ export async function fetchModels(filter?: ModelCatalogFilter): Promise<ModelSum
   return catalog.models;
 }
 
-export async function fetchModelDetail(modelId = 'human'): Promise<ModelDetail> {
+export async function fetchModelDetail(
+  modelId = 'human',
+  signal?: AbortSignal
+): Promise<ModelDetail> {
   return apiRequest<ModelDetail>(`/api/models/${encodeURIComponent(modelId)}`, {
     method: 'GET',
+    signal,
   });
+}
+
+export async function validateModelDraft(
+  modelId: string,
+  options?: { includeGeometry?: boolean; signal?: AbortSignal }
+): Promise<DraftValidationReport> {
+  const includeGeom = options?.includeGeometry ?? true;
+  const qs = includeGeom ? '' : '?includeGeometry=false';
+  return apiRequest<DraftValidationReport>(
+    `/api/models/${encodeURIComponent(modelId)}/validate${qs}`,
+    {
+      method: 'GET',
+      signal: options?.signal,
+    }
+  );
 }
 
 export async function fetchModelParameters(modelId = 'human'): Promise<{
@@ -686,6 +987,197 @@ export async function createDraftParameter(
   return (await res.json()) as CreateDraftParameterResponse;
 }
 
+export async function fetchParameterDependencies(
+  modelId: string,
+  parameterId: string,
+  signal?: AbortSignal
+): Promise<ParameterDependencyReport> {
+  return apiRequest<ParameterDependencyReport>(
+    `/api/models/${encodeURIComponent(modelId)}/parameters/${encodeURIComponent(parameterId)}/dependencies`,
+    {
+      method: 'GET',
+      signal,
+    }
+  );
+}
+
+export async function deleteDraftParameter(
+  modelId: string,
+  parameterId: string,
+  payload: DeleteDraftParameterRequest
+): Promise<DeleteDraftParameterResponse> {
+  const baseUrl = await getBackendBaseUrl();
+  const res = await fetch(
+    `${baseUrl}/api/models/${encodeURIComponent(modelId)}/parameters/${encodeURIComponent(parameterId)}`,
+    {
+      method: 'DELETE',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+    }
+  );
+
+  if (!res.ok) {
+    let message = `Failed to delete parameter definition (${res.status})`;
+    let fieldErrors: Record<string, string> | undefined;
+    let code: string | undefined;
+    let respParamId: string | undefined;
+    let currentRevision: string | undefined;
+    let currentManifestRevision: string | undefined;
+    let currentModelRevision: string | undefined;
+    let currentMetadata: ModelSummary | undefined;
+    let currentParameter: ParameterSchema | undefined;
+    let safetyStatus: string | undefined;
+    let blockingReasons: ParameterDependencyReason[] | undefined;
+    let warnings: ParameterDependencyReason[] | undefined;
+    let incompleteSources: ParameterDependencyIncompleteSource[] | undefined;
+    let dependencyReport: ParameterDependencyReport | undefined;
+
+    try {
+      const data = await res.json();
+      if (data && typeof data.error === 'string') {
+        message = data.error;
+      }
+      if (data && data.fieldErrors && typeof data.fieldErrors === 'object') {
+        fieldErrors = data.fieldErrors as Record<string, string>;
+      }
+      if (data && typeof data.code === 'string') {
+        code = data.code;
+      }
+      if (data && typeof data.parameterId === 'string') {
+        respParamId = data.parameterId;
+      }
+      if (data && typeof data.currentRevision === 'string') {
+        currentRevision = data.currentRevision;
+      }
+      if (data && typeof data.currentManifestRevision === 'string') {
+        currentManifestRevision = data.currentManifestRevision;
+      }
+      if (data && typeof data.currentModelRevision === 'string') {
+        currentModelRevision = data.currentModelRevision;
+      }
+      if (data && data.currentMetadata && typeof data.currentMetadata === 'object') {
+        currentMetadata = data.currentMetadata as ModelSummary;
+      }
+      if (data && data.currentParameter && typeof data.currentParameter === 'object') {
+        currentParameter = data.currentParameter as ParameterSchema;
+      }
+      if (data && typeof data.safetyStatus === 'string') {
+        safetyStatus = data.safetyStatus;
+      }
+      if (data && Array.isArray(data.blockingReasons)) {
+        blockingReasons = data.blockingReasons as ParameterDependencyReason[];
+      }
+      if (data && Array.isArray(data.warnings)) {
+        warnings = data.warnings as ParameterDependencyReason[];
+      }
+      if (data && Array.isArray(data.incompleteSources)) {
+        incompleteSources = data.incompleteSources as ParameterDependencyIncompleteSource[];
+      }
+      if (data && data.dependencyReport && typeof data.dependencyReport === 'object') {
+        dependencyReport = data.dependencyReport as ParameterDependencyReport;
+      }
+    } catch {
+      // ignore non-json error body
+    }
+
+    throw new DraftParameterApiError(message, res.status, {
+      fieldErrors,
+      code,
+      parameterId: respParamId,
+      currentRevision,
+      currentManifestRevision,
+      currentModelRevision,
+      currentMetadata,
+      currentParameter,
+      safetyStatus,
+      blockingReasons,
+      warnings,
+      incompleteSources,
+      dependencyReport,
+    });
+  }
+
+  return (await res.json()) as DeleteDraftParameterResponse;
+}
+
+export async function updateDraftParameterLifecycle(
+  modelId: string,
+  parameterId: string,
+  payload: UpdateDraftParameterLifecycleRequest
+): Promise<UpdateDraftParameterLifecycleResponse> {
+  const baseUrl = await getBackendBaseUrl();
+  const res = await fetch(
+    `${baseUrl}/api/models/${encodeURIComponent(modelId)}/parameters/${encodeURIComponent(parameterId)}/lifecycle`,
+    {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+    }
+  );
+
+  if (!res.ok) {
+    let message = `Failed to update parameter lifecycle (${res.status})`;
+    let fieldErrors: Record<string, string> | undefined;
+    let code: string | undefined;
+    let respParamId: string | undefined;
+    let currentRevision: string | undefined;
+    let currentManifestRevision: string | undefined;
+    let currentModelRevision: string | undefined;
+    let currentMetadata: ModelSummary | undefined;
+    let currentParameter: ParameterSchema | undefined;
+
+    try {
+      const data = await res.json();
+      if (data && typeof data.error === 'string') {
+        message = data.error;
+      }
+      if (data && data.fieldErrors && typeof data.fieldErrors === 'object') {
+        fieldErrors = data.fieldErrors as Record<string, string>;
+      }
+      if (data && typeof data.code === 'string') {
+        code = data.code;
+      }
+      if (data && typeof data.parameterId === 'string') {
+        respParamId = data.parameterId;
+      }
+      if (data && typeof data.currentRevision === 'string') {
+        currentRevision = data.currentRevision;
+      }
+      if (data && typeof data.currentManifestRevision === 'string') {
+        currentManifestRevision = data.currentManifestRevision;
+      }
+      if (data && typeof data.currentModelRevision === 'string') {
+        currentModelRevision = data.currentModelRevision;
+      }
+      if (data && data.currentMetadata && typeof data.currentMetadata === 'object') {
+        currentMetadata = data.currentMetadata as ModelSummary;
+      }
+      if (data && data.currentParameter && typeof data.currentParameter === 'object') {
+        currentParameter = data.currentParameter as ParameterSchema;
+      }
+    } catch {
+      // ignore non-json error body
+    }
+
+    throw new DraftParameterApiError(message, res.status, {
+      fieldErrors,
+      code,
+      parameterId: respParamId,
+      currentRevision,
+      currentManifestRevision,
+      currentModelRevision,
+      currentMetadata,
+      currentParameter,
+    });
+  }
+
+  return (await res.json()) as UpdateDraftParameterLifecycleResponse;
+}
+
 export interface RawMeshPayload {
   vertexCount: number;
   triangleCount: number;
@@ -843,6 +1335,7 @@ export class ModelCompatibilityError extends Error {
 export interface ModelGenerationRequest {
   modelId: string;
   modelVersion?: string;
+  geometryConfigRevision?: string | null;
   resolution: MeshResolution;
   values: Record<string, ModelParameterValue>;
   components?: string[];
@@ -852,6 +1345,124 @@ export interface ModelGenerationRequest {
   lipColor?: string;
   lipIntensity?: number;
   skinTone?: string;
+}
+
+export interface ConfigurationValidationIssue {
+  severity: 'error' | 'warning' | 'info' | string;
+  code: string;
+  message: string;
+  path?: string;
+  componentId?: string;
+  meshName?: string;
+  details?: Record<string, unknown>;
+}
+
+export interface GeometryValidationSummary {
+  resolution?: string;
+  componentCount: number;
+  meshCount: number;
+  vertexCount: number;
+  triangleCount: number;
+  groundY?: number;
+  errorCount: number;
+  warningCount: number;
+  infoCount: number;
+}
+
+export interface GeometryValidationReport {
+  valid: boolean;
+  errors: ConfigurationValidationIssue[];
+  warnings: ConfigurationValidationIssue[];
+  info: ConfigurationValidationIssue[];
+  summary: GeometryValidationSummary;
+}
+
+export interface ConfigurationPreviewRequest {
+  expectedModelRevision: string;
+  changes: Record<string, Record<string, unknown>>;
+  requestSeq?: number | string | null;
+  components?: string[];
+  includeBody?: boolean;
+}
+
+export interface UpdateDraftConfigurationRequest {
+  expectedModelRevision: string;
+  changes: Record<string, Record<string, unknown>>;
+}
+
+export interface UpdateDraftConfigurationResponse {
+  draftId?: string | null;
+  modelId: string;
+  modelVersion?: string;
+  revision?: string | null;
+  manifestRevision?: string | null;
+  modelRevision: string;
+  geometryConfigRevision: string;
+  updatedAt?: string | null;
+  noOp?: boolean;
+  validation?: GeometryValidationReport | null;
+  model: ModelDetail;
+}
+
+export interface RawConfigurationPreviewResponse {
+  readOnlyPreview: true;
+  modelId: string;
+  draftId?: string | null;
+  expectedModelRevision: string;
+  modelRevision: string;
+  baseGeometryConfigRevision: string;
+  candidateGeometryConfigRevision: string;
+  requestSeq?: number | string | null;
+  valid: boolean;
+  validation: GeometryValidationReport;
+  preview: RawGenerateModelResponse | null;
+}
+
+export interface DecodedConfigurationPreviewResult {
+  readOnlyPreview: true;
+  modelId: string;
+  draftId: string | null;
+  expectedModelRevision: string;
+  modelRevision: string;
+  baseGeometryConfigRevision: string;
+  candidateGeometryConfigRevision: string;
+  requestSeq: number | string | null;
+  valid: true;
+  validation: GeometryValidationReport;
+  mesh: DecodedModelMesh;
+}
+
+export interface ConfigurationPreviewApiErrorOptions extends DraftMetadataApiErrorOptions {
+  currentGeometryConfigRevision?: string;
+  currentConfigurationSchema?: ModelConfigurationSchema;
+  validation?: GeometryValidationReport;
+  requestSeq?: number | string | null;
+  baseGeometryConfigRevision?: string;
+  candidateGeometryConfigRevision?: string;
+}
+
+export class ConfigurationPreviewApiError extends DraftMetadataApiError {
+  currentGeometryConfigRevision?: string;
+  currentConfigurationSchema?: ModelConfigurationSchema;
+  validation?: GeometryValidationReport;
+  requestSeq?: number | string | null;
+  baseGeometryConfigRevision?: string;
+  candidateGeometryConfigRevision?: string;
+
+  constructor(
+    message: string,
+    status: number,
+    options?: ConfigurationPreviewApiErrorOptions
+  ) {
+    super(message, status, options);
+    this.name = 'ConfigurationPreviewApiError';
+    this.currentGeometryConfigRevision = options?.currentGeometryConfigRevision;
+    this.currentConfigurationSchema = options?.currentConfigurationSchema;
+    this.validation = options?.validation;
+    this.requestSeq = options?.requestSeq;
+    this.baseGeometryConfigRevision = options?.baseGeometryConfigRevision;
+    this.candidateGeometryConfigRevision = options?.candidateGeometryConfigRevision;
+  }
 }
 
 function decodeBase64ToBytes(b64: string): Uint8Array {
@@ -1560,4 +2171,1635 @@ export async function saveExportResult(
     }, 200);
   }
   return { canceled: false, savedPath: result.filename };
+}
+
+export async function previewDraftConfiguration(
+  modelId: string,
+  payload: ConfigurationPreviewRequest,
+  signal?: AbortSignal
+): Promise<DecodedConfigurationPreviewResult> {
+  const baseUrl = await getBackendBaseUrl();
+  const res = await fetch(
+    `${baseUrl}/api/models/${encodeURIComponent(modelId)}/configuration/preview`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+      signal,
+    }
+  );
+
+  if (!res.ok) {
+    let message = `Failed to preview configuration (${res.status})`;
+    let fieldErrors: Record<string, string> | undefined;
+    let code: string | undefined;
+    let currentRevision: string | undefined;
+    let currentManifestRevision: string | undefined;
+    let currentModelRevision: string | undefined;
+    let currentGeometryConfigRevision: string | undefined;
+    let currentConfigurationSchema: ModelConfigurationSchema | undefined;
+    let currentMetadata: ModelSummary | undefined;
+    let validation: GeometryValidationReport | undefined;
+    let requestSeq: number | string | null | undefined = payload.requestSeq;
+    let baseGeometryConfigRevision: string | undefined;
+    let candidateGeometryConfigRevision: string | undefined;
+
+    try {
+      const data = await res.json();
+      if (data && typeof data.error === 'string') {
+        message = data.error;
+      }
+      if (data && data.fieldErrors && typeof data.fieldErrors === 'object') {
+        fieldErrors = data.fieldErrors as Record<string, string>;
+      }
+      if (data && typeof data.code === 'string') {
+        code = data.code;
+      }
+      if (data && typeof data.currentRevision === 'string') {
+        currentRevision = data.currentRevision;
+      }
+      if (data && typeof data.currentManifestRevision === 'string') {
+        currentManifestRevision = data.currentManifestRevision;
+      }
+      if (data && typeof data.currentModelRevision === 'string') {
+        currentModelRevision = data.currentModelRevision;
+      }
+      if (data && typeof data.currentGeometryConfigRevision === 'string') {
+        currentGeometryConfigRevision = data.currentGeometryConfigRevision;
+      }
+      if (
+        data &&
+        data.currentConfigurationSchema &&
+        typeof data.currentConfigurationSchema === 'object'
+      ) {
+        currentConfigurationSchema =
+          data.currentConfigurationSchema as ModelConfigurationSchema;
+      }
+      if (data && data.currentMetadata && typeof data.currentMetadata === 'object') {
+        currentMetadata = data.currentMetadata as ModelSummary;
+      }
+      if (data && data.validation && typeof data.validation === 'object') {
+        validation = data.validation as GeometryValidationReport;
+      }
+      if (data && 'requestSeq' in data) {
+        requestSeq = data.requestSeq as number | string | null;
+      }
+      if (data && typeof data.baseGeometryConfigRevision === 'string') {
+        baseGeometryConfigRevision = data.baseGeometryConfigRevision;
+      }
+      if (data && typeof data.candidateGeometryConfigRevision === 'string') {
+        candidateGeometryConfigRevision = data.candidateGeometryConfigRevision;
+      }
+    } catch {
+      // ignore non-json error body
+    }
+
+    throw new ConfigurationPreviewApiError(message, res.status, {
+      fieldErrors,
+      code,
+      currentRevision,
+      currentManifestRevision,
+      currentModelRevision,
+      currentGeometryConfigRevision,
+      currentConfigurationSchema,
+      currentMetadata,
+      validation,
+      requestSeq,
+      baseGeometryConfigRevision,
+      candidateGeometryConfigRevision,
+    });
+  }
+
+  const raw = (await res.json()) as RawConfigurationPreviewResponse;
+  if (!raw || !raw.valid || !raw.preview) {
+    throw new ConfigurationPreviewApiError(
+      'Preview did not return valid geometry.',
+      422,
+      {
+        code: 'geometry_validation_failed',
+        validation: raw?.validation,
+        requestSeq: raw?.requestSeq ?? payload.requestSeq,
+        baseGeometryConfigRevision: raw?.baseGeometryConfigRevision,
+        candidateGeometryConfigRevision: raw?.candidateGeometryConfigRevision,
+      }
+    );
+  }
+
+  const mesh = decodeGeneratedModelResponse(raw.preview, modelId);
+  return {
+    readOnlyPreview: true,
+    modelId: raw.modelId,
+    draftId: raw.draftId ?? null,
+    expectedModelRevision: raw.expectedModelRevision,
+    modelRevision: raw.modelRevision,
+    baseGeometryConfigRevision: raw.baseGeometryConfigRevision,
+    candidateGeometryConfigRevision: raw.candidateGeometryConfigRevision,
+    requestSeq: raw.requestSeq ?? null,
+    valid: true,
+    validation: raw.validation,
+    mesh,
+  };
+}
+
+export async function updateDraftConfiguration(
+  modelId: string,
+  payload: UpdateDraftConfigurationRequest
+): Promise<UpdateDraftConfigurationResponse> {
+  const baseUrl = await getBackendBaseUrl();
+  const res = await fetch(
+    `${baseUrl}/api/models/${encodeURIComponent(modelId)}/configuration`,
+    {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+    }
+  );
+
+  if (!res.ok) {
+    let message = `Failed to save configuration (${res.status})`;
+    let fieldErrors: Record<string, string> | undefined;
+    let code: string | undefined;
+    let currentRevision: string | undefined;
+    let currentManifestRevision: string | undefined;
+    let currentModelRevision: string | undefined;
+    let currentGeometryConfigRevision: string | undefined;
+    let currentConfigurationSchema: ModelConfigurationSchema | undefined;
+    let currentMetadata: ModelSummary | undefined;
+    let validation: GeometryValidationReport | undefined;
+    let baseGeometryConfigRevision: string | undefined;
+    let candidateGeometryConfigRevision: string | undefined;
+
+    try {
+      const data = await res.json();
+      if (data && typeof data.error === 'string') {
+        message = data.error;
+      }
+      if (data && data.fieldErrors && typeof data.fieldErrors === 'object') {
+        fieldErrors = data.fieldErrors as Record<string, string>;
+      }
+      if (data && typeof data.code === 'string') {
+        code = data.code;
+      }
+      if (data && typeof data.currentRevision === 'string') {
+        currentRevision = data.currentRevision;
+      }
+      if (data && typeof data.currentManifestRevision === 'string') {
+        currentManifestRevision = data.currentManifestRevision;
+      }
+      if (data && typeof data.currentModelRevision === 'string') {
+        currentModelRevision = data.currentModelRevision;
+      }
+      if (data && typeof data.currentGeometryConfigRevision === 'string') {
+        currentGeometryConfigRevision = data.currentGeometryConfigRevision;
+      }
+      if (
+        data &&
+        data.currentConfigurationSchema &&
+        typeof data.currentConfigurationSchema === 'object'
+      ) {
+        currentConfigurationSchema =
+          data.currentConfigurationSchema as ModelConfigurationSchema;
+      }
+      if (data && data.currentMetadata && typeof data.currentMetadata === 'object') {
+        currentMetadata = data.currentMetadata as ModelSummary;
+      }
+      if (data && data.validation && typeof data.validation === 'object') {
+        validation = data.validation as GeometryValidationReport;
+      }
+      if (data && typeof data.baseGeometryConfigRevision === 'string') {
+        baseGeometryConfigRevision = data.baseGeometryConfigRevision;
+      }
+      if (data && typeof data.candidateGeometryConfigRevision === 'string') {
+        candidateGeometryConfigRevision = data.candidateGeometryConfigRevision;
+      }
+    } catch {
+      // ignore non-json error body
+    }
+
+    throw new ConfigurationPreviewApiError(message, res.status, {
+      fieldErrors,
+      code,
+      currentRevision,
+      currentManifestRevision,
+      currentModelRevision,
+      currentGeometryConfigRevision,
+      currentConfigurationSchema,
+      currentMetadata,
+      validation,
+      baseGeometryConfigRevision,
+      candidateGeometryConfigRevision,
+    });
+  }
+
+  return (await res.json()) as UpdateDraftConfigurationResponse;
+}
+
+// ============================================================================
+// ANAT-302B: Binary Mesh Asset Import, Listing, Metadata & Topology Summary API
+// ============================================================================
+
+export const MAX_MESH_ASSET_UPLOAD_BYTES = 10 * 1024 * 1024; // 10 MiB raw payload cap
+
+export interface MeshAssetMetadata {
+  vertexCount: number;
+  texcoordCount: number;
+  normalCount: number;
+  faceCount: number;
+  triangleCount: number;
+  quadCount: number;
+  ngonCount: number;
+  degenerateFaceCount: number;
+  duplicateVertexCount: number;
+  triangulationPolicy: string;
+  bboxMin?: number[];
+  bboxMax?: number[];
+  objectNames?: string[];
+  groupNames?: string[];
+  ignoredMaterialReferences?: string[];
+  warningCodes?: string[];
+}
+
+export interface MeshAssetRecord {
+  assetId: string;
+  contentSha256: string;
+  storagePath: string;
+  originalFilename: string;
+  format: string;
+  byteLength: number;
+  importedAt: string;
+  validationStatus: string;
+  metadataSchemaVersion: string;
+  bindingStatus: 'unbound' | string;
+  metadata: MeshAssetMetadata;
+}
+
+export interface MeshAssetValidationDiagnostic {
+  severity: 'error' | 'warning' | 'info';
+  code: string;
+  message: string;
+  line?: number;
+}
+
+export interface MeshAssetValidationReport {
+  valid: boolean;
+  errors: MeshAssetValidationDiagnostic[];
+  warnings: MeshAssetValidationDiagnostic[];
+  info: MeshAssetValidationDiagnostic[];
+  summary: {
+    errorCount: number;
+    warningCount: number;
+    infoCount: number;
+  };
+}
+
+export interface MeshAssetListResponse {
+  modelId: string;
+  draftId: string | null;
+  modelVersion: string;
+  modelRevision: string | null;
+  geometryConfigRevision: string | null;
+  assets: MeshAssetRecord[];
+}
+
+export interface MeshAssetDetailResponse {
+  modelId: string;
+  draftId: string | null;
+  modelRevision: string | null;
+  integrityVerified: boolean;
+  asset: MeshAssetRecord;
+  contentBase64?: string;
+}
+
+export interface MeshAssetImportResponse {
+  draftId: string | null;
+  modelId: string;
+  modelVersion: string;
+  asset: MeshAssetRecord;
+  imported: boolean;
+  noOp: boolean;
+  alreadyImported: boolean;
+  revision: string | null;
+  manifestRevision: string | null;
+  modelRevision: string | null;
+  geometryConfigRevision: string | null;
+  updatedAt: string | null;
+  validation: MeshAssetValidationReport;
+}
+
+export interface MeshTopologyDiagnostic {
+  severity: 'error' | 'warning' | 'info';
+  code: string;
+  message: string;
+  count?: number;
+  elementIds?: string[];
+  sampleTruncated?: boolean;
+}
+
+export interface MeshTopologySummaryResponse {
+  modelId: string;
+  draftId: string | null;
+  modelRevision: string | null;
+  integrityVerified: boolean;
+  assetId: string;
+  contentSha256: string;
+  topologySchemaVersion: string;
+  identityScope: string;
+  identityContract: {
+    vertexPrefix: string;
+    edgePrefix: string;
+    facePrefix: string;
+    indexBase: number;
+    stableAcrossModifications: boolean;
+    usesGpuBufferIndices: boolean;
+  };
+  assetSummary?: {
+    originalFilename: string;
+    format: string;
+    byteLength: number;
+    bindingStatus: string;
+  };
+  summaryOnly: boolean;
+  includeAdjacency: boolean;
+  includeTriangles: boolean;
+  counts: {
+    vertices: number;
+    faces: number;
+    edges: number;
+    triangles: number;
+    quads: number;
+    ngons: number;
+  };
+  metrics: {
+    boundaryEdges: number;
+    manifoldInteriorEdges: number;
+    nonManifoldEdges: number;
+    inconsistentWindingEdges: number;
+    isolatedVertices: number;
+    degeneratePolygons: number;
+    degenerateTriangles: number;
+    duplicateVertexPositions: number;
+    connectedComponents: number;
+    surfaceConnectedComponents: number;
+    eulerCharacteristic: number;
+    eulerApplicable: boolean;
+    eulerAssumptions: string;
+  };
+  diagnostics: MeshTopologyDiagnostic[];
+  diagnosticSummary: {
+    errorCount: number;
+    warningCount: number;
+    infoCount: number;
+  };
+  triangulation: {
+    policy: string;
+    totalTriangles: number;
+    identityNote: string;
+    triangles: unknown[];
+  };
+  pagination: {
+    offset: number;
+    limit: number;
+    maxLimit: number;
+    elementKind: string;
+    truncated: boolean;
+  };
+}
+
+export interface ImportMeshAssetRequest {
+  file: Blob | ArrayBuffer | Uint8Array;
+  filename?: string;
+  format?: string;
+  expectedModelRevision: string;
+}
+
+export interface MeshAssetApiErrorOptions {
+  code?: string;
+  fieldErrors?: Record<string, string>;
+  maxBytes?: number;
+  assetId?: string;
+  currentRevision?: string;
+  currentManifestRevision?: string;
+  currentModelRevision?: string;
+  currentMetadata?: ModelSummary;
+  validation?: MeshAssetValidationReport;
+  diagnostics?: Record<string, unknown>;
+}
+
+export class MeshAssetApiError extends Error {
+  status: number;
+  code?: string;
+  fieldErrors?: Record<string, string>;
+  maxBytes?: number;
+  assetId?: string;
+  currentRevision?: string;
+  currentManifestRevision?: string;
+  currentModelRevision?: string;
+  currentMetadata?: ModelSummary;
+  validation?: MeshAssetValidationReport;
+  diagnostics?: Record<string, unknown>;
+
+  constructor(
+    message: string,
+    status: number,
+    options?: MeshAssetApiErrorOptions
+  ) {
+    super(message);
+    this.name = 'MeshAssetApiError';
+    this.status = status;
+    this.code = options?.code;
+    this.fieldErrors = options?.fieldErrors;
+    this.maxBytes = options?.maxBytes;
+    this.assetId = options?.assetId;
+    this.currentRevision = options?.currentRevision;
+    this.currentManifestRevision = options?.currentManifestRevision;
+    this.currentModelRevision = options?.currentModelRevision;
+    this.currentMetadata = options?.currentMetadata;
+    this.validation = options?.validation;
+    this.diagnostics = options?.diagnostics;
+  }
+}
+
+export interface LocalMeshFileValidationResult {
+  valid: boolean;
+  error?: string;
+  code?: string;
+}
+
+/**
+ * Early client-side UX guard for OBJ mesh selection prior to upload.
+ * Backend parsing, format checks, size limits, and filename sanitization remain authoritative.
+ */
+export function validateLocalMeshAssetFile(file: {
+  name?: string;
+  size: number;
+  type?: string;
+}): LocalMeshFileValidationResult {
+  if (!Number.isFinite(file.size) || file.size <= 0) {
+    return {
+      valid: false,
+      code: 'empty_asset_payload',
+      error: 'Selected file is empty (0 bytes). Choose a valid Wavefront OBJ file.',
+    };
+  }
+  if (file.size > MAX_MESH_ASSET_UPLOAD_BYTES) {
+    return {
+      valid: false,
+      code: 'asset_size_exceeded',
+      error: `Selected file (${file.size.toLocaleString()} bytes) exceeds the 10 MiB (${MAX_MESH_ASSET_UPLOAD_BYTES.toLocaleString()} bytes) upload limit.`,
+    };
+  }
+  const name = typeof file.name === 'string' ? file.name.trim() : '';
+  if (name && !name.toLowerCase().endsWith('.obj')) {
+    return {
+      valid: false,
+      code: 'unsupported_asset_format',
+      error: 'Only Wavefront OBJ (.obj) files are supported.',
+    };
+  }
+  return { valid: true };
+}
+
+async function parseMeshAssetErrorResponse(
+  res: Response,
+  fallbackMessage: string
+): Promise<MeshAssetApiError> {
+  let message = fallbackMessage;
+  let code: string | undefined;
+  let fieldErrors: Record<string, string> | undefined;
+  let maxBytes: number | undefined;
+  let assetId: string | undefined;
+  let currentRevision: string | undefined;
+  let currentManifestRevision: string | undefined;
+  let currentModelRevision: string | undefined;
+  let currentMetadata: ModelSummary | undefined;
+  let validation: MeshAssetValidationReport | undefined;
+  let diagnostics: Record<string, unknown> | undefined;
+
+  try {
+    const data = await res.json();
+    if (data && typeof data.error === 'string') {
+      message = data.error;
+    }
+    if (data && typeof data.code === 'string') {
+      code = data.code;
+    }
+    if (data && data.fieldErrors && typeof data.fieldErrors === 'object') {
+      fieldErrors = data.fieldErrors as Record<string, string>;
+    }
+    if (data && typeof data.maxBytes === 'number') {
+      maxBytes = data.maxBytes;
+    }
+    if (data && typeof data.assetId === 'string') {
+      assetId = data.assetId;
+    }
+    if (data && typeof data.currentRevision === 'string') {
+      currentRevision = data.currentRevision;
+    }
+    if (data && typeof data.currentManifestRevision === 'string') {
+      currentManifestRevision = data.currentManifestRevision;
+    }
+    if (data && typeof data.currentModelRevision === 'string') {
+      currentModelRevision = data.currentModelRevision;
+    }
+    if (data && data.currentMetadata && typeof data.currentMetadata === 'object') {
+      currentMetadata = data.currentMetadata as ModelSummary;
+    }
+    if (data && data.validation && typeof data.validation === 'object') {
+      validation = data.validation as MeshAssetValidationReport;
+    }
+    if (data && data.diagnostics && typeof data.diagnostics === 'object') {
+      diagnostics = data.diagnostics as Record<string, unknown>;
+    }
+  } catch {
+    // ignore non-json error body
+  }
+
+  return new MeshAssetApiError(message, res.status, {
+    code,
+    fieldErrors,
+    maxBytes,
+    assetId,
+    currentRevision,
+    currentManifestRevision,
+    currentModelRevision,
+    currentMetadata,
+    validation,
+    diagnostics,
+  });
+}
+
+function isHeaderSafeAscii(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code > 0x7e) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export async function importDraftMeshAsset(
+  modelId: string,
+  request: ImportMeshAssetRequest,
+  signal?: AbortSignal
+): Promise<MeshAssetImportResponse> {
+  const rawFile = request.file;
+  const byteLength =
+    typeof Blob !== 'undefined' && rawFile instanceof Blob
+      ? rawFile.size
+      : rawFile instanceof Uint8Array
+        ? rawFile.byteLength
+        : rawFile instanceof ArrayBuffer
+          ? rawFile.byteLength
+          : 0;
+
+  const resolvedFilename =
+    typeof request.filename === 'string' && request.filename.trim()
+      ? request.filename.trim()
+      : typeof File !== 'undefined' && rawFile instanceof File
+        ? rawFile.name
+        : undefined;
+
+  const localCheck = validateLocalMeshAssetFile({
+    name: resolvedFilename,
+    size: byteLength,
+  });
+  if (!localCheck.valid) {
+    const status = localCheck.code === 'asset_size_exceeded' ? 413 : 400;
+    throw new MeshAssetApiError(
+      localCheck.error || 'Invalid mesh asset file.',
+      status,
+      {
+        code: localCheck.code,
+        maxBytes:
+          localCheck.code === 'asset_size_exceeded'
+            ? MAX_MESH_ASSET_UPLOAD_BYTES
+            : undefined,
+      }
+    );
+  }
+
+  const expectedRevision = (request.expectedModelRevision || '').trim();
+  if (!expectedRevision) {
+    throw new MeshAssetApiError(
+      'Missing expectedModelRevision for mesh asset import.',
+      400,
+      { code: 'invalid_revision' }
+    );
+  }
+
+  const declaredFormat = (request.format || 'obj').trim().toLowerCase();
+  const baseUrl = await getBackendBaseUrl();
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/octet-stream',
+    'X-Expected-Model-Revision': expectedRevision,
+    'X-Asset-Format': declaredFormat,
+  };
+
+  let url = `${baseUrl}/api/models/${encodeURIComponent(modelId)}/assets/import`;
+  if (resolvedFilename) {
+    if (isHeaderSafeAscii(resolvedFilename)) {
+      headers['X-Original-Filename'] = resolvedFilename;
+    } else {
+      url += `?filename=${encodeURIComponent(resolvedFilename)}`;
+    }
+  }
+
+  let body: BodyInit;
+  if (typeof Blob !== 'undefined' && rawFile instanceof Blob) {
+    body = rawFile;
+  } else if (rawFile instanceof Uint8Array) {
+    body = rawFile.buffer.slice(
+      rawFile.byteOffset,
+      rawFile.byteOffset + rawFile.byteLength
+    ) as ArrayBuffer;
+  } else {
+    body = rawFile;
+  }
+
+  const res = await fetch(url, {
+    method: 'POST',
+    headers,
+    body,
+    signal,
+  });
+
+  if (!res.ok) {
+    throw await parseMeshAssetErrorResponse(
+      res,
+      `Failed to import mesh asset (${res.status})`
+    );
+  }
+
+  return (await res.json()) as MeshAssetImportResponse;
+}
+
+export async function listDraftMeshAssets(
+  modelId: string,
+  signal?: AbortSignal
+): Promise<MeshAssetListResponse> {
+  const baseUrl = await getBackendBaseUrl();
+  const res = await fetch(
+    `${baseUrl}/api/models/${encodeURIComponent(modelId)}/assets`,
+    {
+      method: 'GET',
+      signal,
+    }
+  );
+  if (!res.ok) {
+    throw await parseMeshAssetErrorResponse(
+      res,
+      `Failed to list mesh assets (${res.status})`
+    );
+  }
+  return (await res.json()) as MeshAssetListResponse;
+}
+
+export async function fetchDraftMeshAssetMetadata(
+  modelId: string,
+  assetId: string,
+  signal?: AbortSignal
+): Promise<MeshAssetDetailResponse> {
+  const baseUrl = await getBackendBaseUrl();
+  const res = await fetch(
+    `${baseUrl}/api/models/${encodeURIComponent(modelId)}/assets/${encodeURIComponent(assetId)}`,
+    {
+      method: 'GET',
+      signal,
+    }
+  );
+  if (!res.ok) {
+    throw await parseMeshAssetErrorResponse(
+      res,
+      `Failed to load mesh asset metadata (${res.status})`
+    );
+  }
+  return (await res.json()) as MeshAssetDetailResponse;
+}
+
+export interface MeshTopologyPageOptions {
+  elementKind?: 'all' | 'vertices' | 'edges' | 'faces' | 'triangles';
+  offset?: number;
+  limit?: number;
+  includeAdjacency?: boolean;
+  includeTriangles?: boolean;
+}
+
+export interface MeshTopologyVertexItem {
+  id: string;
+  index: number;
+  position: [number, number, number];
+  isolated: boolean;
+  edgeIndices?: number[];
+  edgeIds?: string[];
+  faceIndices?: number[];
+  faceIds?: string[];
+}
+
+export interface MeshTopologyEdgeItem {
+  id: string;
+  index: number;
+  vertexIndices: [number, number];
+  vertexIds: [string, string];
+  faceCount: number;
+  isBoundary: boolean;
+  isNonManifold: boolean;
+  hasInconsistentWinding: boolean;
+  faceIndices?: number[];
+  faceIds?: string[];
+}
+
+export interface MeshTopologyFaceItem {
+  id: string;
+  index: number;
+  vertexIndices: number[];
+  vertexIds: string[];
+  vertexCount: number;
+  triangleCount: number;
+  degenerate: boolean;
+  edgeIndices?: number[];
+  edgeIds?: string[];
+}
+
+export interface MeshTopologyTriangleItem {
+  triangleIndex: number;
+  sourceFaceIndex: number;
+  sourceFaceId: string;
+  faceTriangleIndex: number;
+  vertexIndices: [number, number, number];
+  vertexIds: [string, string, string];
+  degenerate: boolean;
+}
+
+export interface MeshTopologyCollectionPageMeta {
+  total: number;
+  returned: number;
+  hasMore: boolean;
+  nextOffset: number | null;
+}
+
+export interface MeshTopologyPageResponse extends Omit<MeshTopologySummaryResponse, 'pagination' | 'triangulation'> {
+  elements?: {
+    vertices: MeshTopologyVertexItem[];
+    edges: MeshTopologyEdgeItem[];
+    faces: MeshTopologyFaceItem[];
+  };
+  triangulation: {
+    policy: string;
+    totalTriangles: number;
+    identityNote: string;
+    triangles: MeshTopologyTriangleItem[];
+  };
+  pagination: {
+    offset: number;
+    limit: number;
+    maxLimit: number;
+    elementKind: string;
+    vertices?: MeshTopologyCollectionPageMeta;
+    edges?: MeshTopologyCollectionPageMeta;
+    faces?: MeshTopologyCollectionPageMeta;
+    triangles?: MeshTopologyCollectionPageMeta;
+    truncated: boolean;
+  };
+}
+
+export const MAX_TOPOLOGY_PAGE_LIMIT = 5000;
+
+export async function fetchDraftMeshAssetTopologySummary(
+  modelId: string,
+  assetId: string,
+  signal?: AbortSignal
+): Promise<MeshTopologySummaryResponse> {
+  const baseUrl = await getBackendBaseUrl();
+  const res = await fetch(
+    `${baseUrl}/api/models/${encodeURIComponent(modelId)}/assets/${encodeURIComponent(assetId)}/topology?summaryOnly=true`,
+    {
+      method: 'GET',
+      signal,
+    }
+  );
+  if (!res.ok) {
+    throw await parseMeshAssetErrorResponse(
+      res,
+      `Failed to inspect mesh asset topology (${res.status})`
+    );
+  }
+  return (await res.json()) as MeshTopologySummaryResponse;
+}
+
+export async function fetchDraftMeshAssetTopologyPage(
+  modelId: string,
+  assetId: string,
+  options: MeshTopologyPageOptions = {},
+  signal?: AbortSignal
+): Promise<MeshTopologyPageResponse> {
+  const offset = options.offset ?? 0;
+  const limit = options.limit ?? 1000;
+  if (!Number.isInteger(offset) || offset < 0) {
+    throw new MeshAssetApiError(
+      "'offset' must be a non-negative integer.",
+      400,
+      { code: 'invalid_request' }
+    );
+  }
+  if (!Number.isInteger(limit) || limit < 1 || limit > MAX_TOPOLOGY_PAGE_LIMIT) {
+    throw new MeshAssetApiError(
+      `'limit' must be an integer between 1 and ${MAX_TOPOLOGY_PAGE_LIMIT}.`,
+      400,
+      { code: 'invalid_request' }
+    );
+  }
+
+  const params = new URLSearchParams();
+  params.set('summaryOnly', 'false');
+  params.set('offset', String(offset));
+  params.set('limit', String(limit));
+  if (options.elementKind) {
+    params.set('elementKind', options.elementKind);
+  }
+  if (options.includeAdjacency) {
+    params.set('includeAdjacency', 'true');
+  }
+  if (options.includeTriangles) {
+    params.set('includeTriangles', 'true');
+  }
+
+  const baseUrl = await getBackendBaseUrl();
+  const res = await fetch(
+    `${baseUrl}/api/models/${encodeURIComponent(modelId)}/assets/${encodeURIComponent(assetId)}/topology?${params.toString()}`,
+    {
+      method: 'GET',
+      signal,
+    }
+  );
+  if (!res.ok) {
+    throw await parseMeshAssetErrorResponse(
+      res,
+      `Failed to load mesh topology page (${res.status})`
+    );
+  }
+  return (await res.json()) as MeshTopologyPageResponse;
+}
+
+export async function fetchDraftMeshAssetContent(
+  modelId: string,
+  assetId: string,
+  signal?: AbortSignal
+): Promise<Uint8Array> {
+  const baseUrl = await getBackendBaseUrl();
+  const res = await fetch(
+    `${baseUrl}/api/models/${encodeURIComponent(modelId)}/assets/${encodeURIComponent(assetId)}/content`,
+    {
+      method: 'GET',
+      signal,
+    }
+  );
+  if (!res.ok) {
+    throw await parseMeshAssetErrorResponse(
+      res,
+      `Failed to download verified mesh asset content (${res.status})`
+    );
+  }
+  const buf = await res.arrayBuffer();
+  if (buf.byteLength <= 0) {
+    throw new MeshAssetApiError(
+      'Downloaded mesh asset content is empty.',
+      500,
+      { code: 'asset_integrity_error', assetId }
+    );
+  }
+  if (buf.byteLength > MAX_MESH_ASSET_UPLOAD_BYTES) {
+    throw new MeshAssetApiError(
+      `Downloaded mesh asset (${buf.byteLength} bytes) exceeds client safety limit (${MAX_MESH_ASSET_UPLOAD_BYTES} bytes).`,
+      413,
+      { code: 'asset_size_exceeded', maxBytes: MAX_MESH_ASSET_UPLOAD_BYTES, assetId }
+    );
+  }
+  return new Uint8Array(buf);
+}
+
+// ---------------------------------------------------------------------------
+// Semantic Region Hierarchy API (ANAT-304A / ANAT-304B / ANAT-304C)
+// ---------------------------------------------------------------------------
+
+export interface SemanticRegionDiagnostic {
+  severity: 'error' | 'warning' | 'info' | string;
+  code: string;
+  path: string;
+  message: string;
+}
+
+export interface SemanticRegionRecord {
+  regionId: string;
+  name: string;
+  parentRegionId: string | null;
+  description: string;
+  order: number;
+}
+
+export interface SemanticRegionDocumentResponse {
+  modelId: string;
+  modelVersion?: string;
+  modelRevision: string | null;
+  schemaVersion: string;
+  regions: SemanticRegionRecord[];
+  count: number;
+}
+
+export interface CreateSemanticRegionRequest {
+  expectedModelRevision: string;
+  regionId: string;
+  name: string;
+  parentRegionId: string | null;
+  description?: string;
+  order: number;
+}
+
+export interface UpdateSemanticRegionRequest {
+  expectedModelRevision: string;
+  name?: string;
+  description?: string;
+}
+
+export interface ReparentSemanticRegionRequest {
+  expectedModelRevision: string;
+  parentRegionId: string | null;
+  order?: number;
+}
+
+export interface ReorderSemanticRegionsRequest {
+  expectedModelRevision: string;
+  parentRegionId: string | null;
+  regionIds: string[];
+}
+
+export interface DeleteSemanticRegionRequest {
+  expectedModelRevision: string;
+}
+
+export interface SemanticRegionMutationResponse {
+  draftId?: string | null;
+  modelId: string;
+  modelVersion?: string;
+  revision?: string | null;
+  manifestRevision?: string | null;
+  modelRevision: string;
+  geometryConfigRevision?: string | null;
+  updatedAt?: string | null;
+  noOp: boolean;
+  schemaVersion: string;
+  regions: SemanticRegionRecord[];
+  count: number;
+  region?: SemanticRegionRecord;
+  parentRegionId?: string | null;
+  deleted?: boolean;
+  deletedRegionId?: string;
+}
+
+export interface SemanticRegionApiErrorOptions extends DraftMetadataApiErrorOptions {
+  regionId?: string;
+  diagnostics?: SemanticRegionDiagnostic[];
+  childRegionIds?: string[];
+}
+
+export class SemanticRegionApiError extends DraftMetadataApiError {
+  regionId?: string;
+  diagnostics?: SemanticRegionDiagnostic[];
+  childRegionIds?: string[];
+
+  constructor(
+    message: string,
+    status: number,
+    options?: SemanticRegionApiErrorOptions
+  ) {
+    super(message, status, options);
+    this.name = 'SemanticRegionApiError';
+    this.regionId = options?.regionId;
+    this.diagnostics = options?.diagnostics;
+    this.childRegionIds = options?.childRegionIds;
+  }
+}
+
+async function parseSemanticRegionErrorResponse(
+  res: Response,
+  fallbackMessage: string
+): Promise<SemanticRegionApiError> {
+  const errBody = await res.json().catch(() => null);
+  const msg =
+    errBody && typeof errBody.error === 'string' && errBody.error.trim()
+      ? errBody.error
+      : fallbackMessage;
+  const fieldErrors =
+    errBody &&
+    typeof errBody.fieldErrors === 'object' &&
+    errBody.fieldErrors !== null &&
+    !Array.isArray(errBody.fieldErrors)
+      ? (errBody.fieldErrors as Record<string, string>)
+      : undefined;
+  const diagnostics =
+    errBody && Array.isArray(errBody.diagnostics)
+      ? (errBody.diagnostics as SemanticRegionDiagnostic[])
+      : undefined;
+  const childRegionIds =
+    errBody && Array.isArray(errBody.childRegionIds)
+      ? (errBody.childRegionIds as unknown[]).filter(
+          (v): v is string => typeof v === 'string'
+        )
+      : undefined;
+
+  return new SemanticRegionApiError(msg, res.status, {
+    code:
+      errBody && typeof errBody.code === 'string' ? errBody.code : undefined,
+    regionId:
+      errBody && typeof errBody.regionId === 'string'
+        ? errBody.regionId
+        : undefined,
+    fieldErrors,
+    diagnostics,
+    childRegionIds,
+    currentRevision:
+      errBody && typeof errBody.currentRevision === 'string'
+        ? errBody.currentRevision
+        : undefined,
+    currentManifestRevision:
+      errBody && typeof errBody.currentManifestRevision === 'string'
+        ? errBody.currentManifestRevision
+        : undefined,
+    currentModelRevision:
+      errBody && typeof errBody.currentModelRevision === 'string'
+        ? errBody.currentModelRevision
+        : undefined,
+    currentMetadata:
+      errBody &&
+      typeof errBody.currentMetadata === 'object' &&
+      errBody.currentMetadata !== null
+        ? (errBody.currentMetadata as ModelSummary)
+        : undefined,
+  });
+}
+
+export async function fetchSemanticRegions(
+  modelId: string,
+  signal?: AbortSignal
+): Promise<SemanticRegionDocumentResponse> {
+  const baseUrl = await getBackendBaseUrl();
+  const res = await fetch(
+    `${baseUrl}/api/models/${encodeURIComponent(modelId)}/semantic-regions`,
+    {
+      method: 'GET',
+      signal,
+    }
+  );
+  if (!res.ok) {
+    throw await parseSemanticRegionErrorResponse(
+      res,
+      `Failed to load semantic regions (${res.status})`
+    );
+  }
+  return (await res.json()) as SemanticRegionDocumentResponse;
+}
+
+export async function createSemanticRegion(
+  modelId: string,
+  payload: CreateSemanticRegionRequest,
+  signal?: AbortSignal
+): Promise<SemanticRegionMutationResponse> {
+  const baseUrl = await getBackendBaseUrl();
+  const res = await fetch(
+    `${baseUrl}/api/models/${encodeURIComponent(modelId)}/semantic-regions`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    }
+  );
+  if (!res.ok) {
+    throw await parseSemanticRegionErrorResponse(
+      res,
+      `Failed to create semantic region (${res.status})`
+    );
+  }
+  return (await res.json()) as SemanticRegionMutationResponse;
+}
+
+export async function updateSemanticRegion(
+  modelId: string,
+  regionId: string,
+  payload: UpdateSemanticRegionRequest,
+  signal?: AbortSignal
+): Promise<SemanticRegionMutationResponse> {
+  const baseUrl = await getBackendBaseUrl();
+  const res = await fetch(
+    `${baseUrl}/api/models/${encodeURIComponent(modelId)}/semantic-regions/${encodeURIComponent(regionId)}`,
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    }
+  );
+  if (!res.ok) {
+    throw await parseSemanticRegionErrorResponse(
+      res,
+      `Failed to update semantic region (${res.status})`
+    );
+  }
+  return (await res.json()) as SemanticRegionMutationResponse;
+}
+
+export async function reparentSemanticRegion(
+  modelId: string,
+  regionId: string,
+  payload: ReparentSemanticRegionRequest,
+  signal?: AbortSignal
+): Promise<SemanticRegionMutationResponse> {
+  const baseUrl = await getBackendBaseUrl();
+  const res = await fetch(
+    `${baseUrl}/api/models/${encodeURIComponent(modelId)}/semantic-regions/${encodeURIComponent(regionId)}/reparent`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    }
+  );
+  if (!res.ok) {
+    throw await parseSemanticRegionErrorResponse(
+      res,
+      `Failed to move semantic region (${res.status})`
+    );
+  }
+  return (await res.json()) as SemanticRegionMutationResponse;
+}
+
+export async function reorderSemanticRegions(
+  modelId: string,
+  payload: ReorderSemanticRegionsRequest,
+  signal?: AbortSignal
+): Promise<SemanticRegionMutationResponse> {
+  const baseUrl = await getBackendBaseUrl();
+  const res = await fetch(
+    `${baseUrl}/api/models/${encodeURIComponent(modelId)}/semantic-regions/reorder`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    }
+  );
+  if (!res.ok) {
+    throw await parseSemanticRegionErrorResponse(
+      res,
+      `Failed to reorder semantic regions (${res.status})`
+    );
+  }
+  return (await res.json()) as SemanticRegionMutationResponse;
+}
+
+export async function deleteSemanticRegion(
+  modelId: string,
+  regionId: string,
+  payload: DeleteSemanticRegionRequest,
+  signal?: AbortSignal
+): Promise<SemanticRegionMutationResponse> {
+  const baseUrl = await getBackendBaseUrl();
+  const res = await fetch(
+    `${baseUrl}/api/models/${encodeURIComponent(modelId)}/semantic-regions/${encodeURIComponent(regionId)}`,
+    {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    }
+  );
+  if (!res.ok) {
+    throw await parseSemanticRegionErrorResponse(
+      res,
+      `Failed to delete semantic region (${res.status})`
+    );
+  }
+  return (await res.json()) as SemanticRegionMutationResponse;
+}
+
+// ---------------------------------------------------------------------------
+// Geometry Binding API (ANAT-305A / ANAT-305B / ANAT-305C)
+// ---------------------------------------------------------------------------
+
+export type GeometryBindingElementKind = 'vertex' | 'edge' | 'face';
+
+export type GeometryBindingMembershipOperation = 'replace' | 'add' | 'remove';
+
+export interface GeometryBindingDiagnostic {
+  severity: 'error' | 'warning' | 'info' | string;
+  code: string;
+  path: string;
+  message: string;
+}
+
+export interface GeometryBindingRecord {
+  bindingId: string;
+  regionId: string;
+  assetId: string;
+  contentSha256: string;
+  topologySchemaVersion: string;
+  elementKind: GeometryBindingElementKind;
+  elementCount: number;
+  elementIds?: string[];
+}
+
+export interface GeometryBindingElementCounts {
+  vertex: number;
+  edge: number;
+  face: number;
+  total: number;
+}
+
+export interface GeometryBindingRegionDependency {
+  regionId: string;
+  bindingIds: string[];
+  assetIds: string[];
+  bindingCount: number;
+  elementCounts: GeometryBindingElementCounts;
+  deletable: boolean;
+  blockingReason: string | null;
+}
+
+export interface GeometryBindingAssetDependency {
+  assetId: string;
+  bindingIds: string[];
+  regionIds: string[];
+  bindingCount: number;
+  elementCounts: GeometryBindingElementCounts;
+  deletable: boolean;
+  blockingReason: string | null;
+}
+
+export interface GeometryBindingSummaryDependency {
+  bindingId: string;
+  regionId: string;
+  assetId: string;
+  contentSha256: string;
+  topologySchemaVersion: string;
+  elementKind: GeometryBindingElementKind;
+  elementCount: number;
+}
+
+export interface GeometryBindingDependencyIndex {
+  summary: {
+    totalBindings: number;
+    totalElementReferences: number;
+    boundRegionCount: number;
+    boundAssetCount: number;
+    countsByKind: {
+      vertex: number;
+      edge: number;
+      face: number;
+    };
+    protectedRegionIds: string[];
+    protectedAssetIds: string[];
+  };
+  byRegion: Record<string, GeometryBindingRegionDependency>;
+  byAsset: Record<string, GeometryBindingAssetDependency>;
+  byBinding: Record<string, GeometryBindingSummaryDependency>;
+}
+
+export interface GeometryBindingPagination {
+  offset: number;
+  limit: number;
+  total: number;
+  returned: number;
+  hasMore: boolean;
+  nextOffset: number | null;
+}
+
+export interface GeometryBindingDocumentResponse {
+  modelId: string;
+  draftId?: string | null;
+  modelVersion?: string;
+  modelRevision: string | null;
+  geometryConfigRevision?: string | null;
+  schemaVersion: string;
+  hasDocument: boolean;
+  bindings: GeometryBindingRecord[];
+  count: number;
+  totalCount: number;
+  filteredCount: number;
+  pagination: GeometryBindingPagination;
+  dependencies: GeometryBindingDependencyIndex;
+  validation: {
+    valid: boolean;
+    diagnostics: GeometryBindingDiagnostic[];
+  };
+}
+
+export interface FetchGeometryBindingsOptions {
+  summaryOnly?: boolean;
+  offset?: number;
+  limit?: number;
+  regionId?: string;
+  assetId?: string;
+  elementKind?: GeometryBindingElementKind;
+  signal?: AbortSignal;
+}
+
+export interface CreateGeometryBindingRequest {
+  expectedModelRevision: string;
+  bindingId: string;
+  regionId: string;
+  assetId: string;
+  contentSha256: string;
+  topologySchemaVersion: string;
+  elementKind: GeometryBindingElementKind;
+  elementIds: string[];
+}
+
+export interface UpdateGeometryBindingRequest {
+  expectedModelRevision: string;
+  operation: GeometryBindingMembershipOperation;
+  elementIds: string[];
+}
+
+export interface DeleteGeometryBindingRequest {
+  expectedModelRevision: string;
+}
+
+export type BulkGeometryBindingOperation =
+  | {
+      operation: 'create';
+      bindingId: string;
+      regionId: string;
+      assetId: string;
+      contentSha256: string;
+      topologySchemaVersion: string;
+      elementKind: GeometryBindingElementKind;
+      elementIds: string[];
+    }
+  | {
+      operation: GeometryBindingMembershipOperation;
+      bindingId: string;
+      elementIds: string[];
+    }
+  | {
+      operation: 'delete';
+      bindingId: string;
+    };
+
+export interface BulkGeometryBindingsRequest {
+  expectedModelRevision: string;
+  operations: BulkGeometryBindingOperation[];
+}
+
+export interface BulkGeometryBindingOperationResult {
+  operation: string;
+  bindingId: string;
+  changed: boolean;
+}
+
+export interface GeometryBindingMutationResponse {
+  draftId?: string | null;
+  modelId: string;
+  modelVersion?: string;
+  revision?: string | null;
+  manifestRevision?: string | null;
+  modelRevision: string;
+  geometryConfigRevision?: string | null;
+  updatedAt?: string | null;
+  noOp: boolean;
+  schemaVersion: string;
+  hasDocument: boolean;
+  bindings: GeometryBindingRecord[];
+  count: number;
+  totalCount: number;
+  dependencies: GeometryBindingDependencyIndex;
+  validation: {
+    valid: boolean;
+    diagnostics: GeometryBindingDiagnostic[];
+  };
+  binding?: GeometryBindingRecord;
+  deleted?: boolean;
+  deletedBindingId?: string;
+  operations?: BulkGeometryBindingOperationResult[];
+}
+
+export interface GeometryBindingApiErrorOptions extends DraftMetadataApiErrorOptions {
+  bindingId?: string;
+  diagnostics?: GeometryBindingDiagnostic[];
+  currentGeometryConfigRevision?: string;
+}
+
+export class GeometryBindingApiError extends DraftMetadataApiError {
+  bindingId?: string;
+  diagnostics?: GeometryBindingDiagnostic[];
+  currentGeometryConfigRevision?: string;
+
+  constructor(
+    message: string,
+    status: number,
+    options?: GeometryBindingApiErrorOptions
+  ) {
+    super(message, status, options);
+    this.name = 'GeometryBindingApiError';
+    this.bindingId = options?.bindingId;
+    this.diagnostics = options?.diagnostics;
+    this.currentGeometryConfigRevision = options?.currentGeometryConfigRevision;
+  }
+}
+
+async function parseGeometryBindingErrorResponse(
+  res: Response,
+  fallbackMessage: string
+): Promise<GeometryBindingApiError> {
+  const errBody = await res.json().catch(() => null);
+  const msg =
+    errBody && typeof errBody.error === 'string' && errBody.error.trim()
+      ? errBody.error
+      : fallbackMessage;
+  const fieldErrors =
+    errBody &&
+    typeof errBody.fieldErrors === 'object' &&
+    errBody.fieldErrors !== null &&
+    !Array.isArray(errBody.fieldErrors)
+      ? (errBody.fieldErrors as Record<string, string>)
+      : undefined;
+  const diagnostics =
+    errBody && Array.isArray(errBody.diagnostics)
+      ? (errBody.diagnostics as GeometryBindingDiagnostic[])
+      : undefined;
+
+  return new GeometryBindingApiError(msg, res.status, {
+    code:
+      errBody && typeof errBody.code === 'string' ? errBody.code : undefined,
+    bindingId:
+      errBody && typeof errBody.bindingId === 'string'
+        ? errBody.bindingId
+        : undefined,
+    fieldErrors,
+    diagnostics,
+    currentRevision:
+      errBody && typeof errBody.currentRevision === 'string'
+        ? errBody.currentRevision
+        : undefined,
+    currentManifestRevision:
+      errBody && typeof errBody.currentManifestRevision === 'string'
+        ? errBody.currentManifestRevision
+        : undefined,
+    currentModelRevision:
+      errBody && typeof errBody.currentModelRevision === 'string'
+        ? errBody.currentModelRevision
+        : undefined,
+    currentGeometryConfigRevision:
+      errBody && typeof errBody.currentGeometryConfigRevision === 'string'
+        ? errBody.currentGeometryConfigRevision
+        : undefined,
+    currentMetadata:
+      errBody &&
+      typeof errBody.currentMetadata === 'object' &&
+      errBody.currentMetadata !== null
+        ? (errBody.currentMetadata as ModelSummary)
+        : undefined,
+  });
+}
+
+export async function fetchGeometryBindings(
+  modelId: string,
+  options: FetchGeometryBindingsOptions = {}
+): Promise<GeometryBindingDocumentResponse> {
+  const params = new URLSearchParams();
+  if (typeof options.summaryOnly === 'boolean') {
+    params.set('summaryOnly', options.summaryOnly ? 'true' : 'false');
+  }
+  if (typeof options.offset === 'number') {
+    params.set('offset', String(options.offset));
+  }
+  if (typeof options.limit === 'number') {
+    params.set('limit', String(options.limit));
+  }
+  if (options.regionId) {
+    params.set('regionId', options.regionId);
+  }
+  if (options.assetId) {
+    params.set('assetId', options.assetId);
+  }
+  if (options.elementKind) {
+    params.set('elementKind', options.elementKind);
+  }
+  const qs = params.toString();
+  const baseUrl = await getBackendBaseUrl();
+  const res = await fetch(
+    `${baseUrl}/api/models/${encodeURIComponent(modelId)}/geometry-bindings${qs ? `?${qs}` : ''}`,
+    {
+      method: 'GET',
+      signal: options.signal,
+    }
+  );
+  if (!res.ok) {
+    throw await parseGeometryBindingErrorResponse(
+      res,
+      `Failed to load geometry bindings (${res.status})`
+    );
+  }
+  return (await res.json()) as GeometryBindingDocumentResponse;
+}
+
+export async function createGeometryBinding(
+  modelId: string,
+  payload: CreateGeometryBindingRequest,
+  signal?: AbortSignal
+): Promise<GeometryBindingMutationResponse> {
+  const baseUrl = await getBackendBaseUrl();
+  const res = await fetch(
+    `${baseUrl}/api/models/${encodeURIComponent(modelId)}/geometry-bindings`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    }
+  );
+  if (!res.ok) {
+    throw await parseGeometryBindingErrorResponse(
+      res,
+      `Failed to create geometry binding (${res.status})`
+    );
+  }
+  return (await res.json()) as GeometryBindingMutationResponse;
+}
+
+export async function updateGeometryBinding(
+  modelId: string,
+  bindingId: string,
+  payload: UpdateGeometryBindingRequest,
+  signal?: AbortSignal
+): Promise<GeometryBindingMutationResponse> {
+  const baseUrl = await getBackendBaseUrl();
+  const res = await fetch(
+    `${baseUrl}/api/models/${encodeURIComponent(modelId)}/geometry-bindings/${encodeURIComponent(bindingId)}`,
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    }
+  );
+  if (!res.ok) {
+    throw await parseGeometryBindingErrorResponse(
+      res,
+      `Failed to update geometry binding (${res.status})`
+    );
+  }
+  return (await res.json()) as GeometryBindingMutationResponse;
+}
+
+export async function deleteGeometryBinding(
+  modelId: string,
+  bindingId: string,
+  payload: DeleteGeometryBindingRequest,
+  signal?: AbortSignal
+): Promise<GeometryBindingMutationResponse> {
+  const baseUrl = await getBackendBaseUrl();
+  const res = await fetch(
+    `${baseUrl}/api/models/${encodeURIComponent(modelId)}/geometry-bindings/${encodeURIComponent(bindingId)}`,
+    {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    }
+  );
+  if (!res.ok) {
+    throw await parseGeometryBindingErrorResponse(
+      res,
+      `Failed to delete geometry binding (${res.status})`
+    );
+  }
+  return (await res.json()) as GeometryBindingMutationResponse;
+}
+
+export async function bulkUpdateGeometryBindings(
+  modelId: string,
+  payload: BulkGeometryBindingsRequest,
+  signal?: AbortSignal
+): Promise<GeometryBindingMutationResponse> {
+  const baseUrl = await getBackendBaseUrl();
+  const res = await fetch(
+    `${baseUrl}/api/models/${encodeURIComponent(modelId)}/geometry-bindings/bulk`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    }
+  );
+  if (!res.ok) {
+    throw await parseGeometryBindingErrorResponse(
+      res,
+      `Failed to apply bulk geometry binding operations (${res.status})`
+    );
+  }
+  return (await res.json()) as GeometryBindingMutationResponse;
 }

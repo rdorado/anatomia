@@ -1,4 +1,5 @@
 import type {
+  DecodedConfigurationPreviewResult,
   DecodedModelMesh,
   ModelDetail,
   ModelGenerationRequest,
@@ -84,6 +85,12 @@ export function buildDeveloperPreviewRequest(
     values: defaultValues,
     components: plan.generationComponentIds,
   };
+  if (
+    typeof modelDetail.geometryConfigRevision === 'string' &&
+    modelDetail.geometryConfigRevision.trim().length > 0
+  ) {
+    req.geometryConfigRevision = modelDetail.geometryConfigRevision.trim();
+  }
 
   if (hasBodyComp) {
     req.includeBody = plan.generationComponentIds.includes('body');
@@ -245,5 +252,100 @@ export function shouldPreserveDeveloperCamera(
   const maxCenterDelta = Math.max(0.5, previousBounds.radius * 0.25);
 
   return centerDelta <= maxCenterDelta;
+}
+
+export interface ConfigurationPreviewScope {
+  modelId: string;
+  draftId: string | null;
+  expectedModelRevision: string;
+}
+
+export interface ConfigurationPreviewRequestHandle {
+  scope: ConfigurationPreviewScope;
+  requestSeq: number;
+  signal: AbortSignal;
+}
+
+export interface ConfigurationPreviewGuard {
+  begin: (scope: ConfigurationPreviewScope) => ConfigurationPreviewRequestHandle;
+  isCurrent: (scope: ConfigurationPreviewScope, requestSeq: number | string | null) => boolean;
+  acceptOrDispose: (
+    result: DecodedConfigurationPreviewResult
+  ) => DecodedConfigurationPreviewResult | null;
+  invalidate: () => void;
+}
+
+/**
+ * Scopes isolated configuration preview requests to `(modelId, draftId,
+ * expectedModelRevision, requestSeq)`, aborts superseded in-flight fetches via
+ * `AbortController`, rejects stale responses, and disposes discarded GPU
+ * `BufferGeometry` resources automatically.
+ */
+export function createConfigurationPreviewGuard(): ConfigurationPreviewGuard {
+  let seq = 0;
+  let activeScope: ConfigurationPreviewScope | null = null;
+  let activeController: AbortController | null = null;
+
+  const matchesScope = (
+    a: ConfigurationPreviewScope | null,
+    b: ConfigurationPreviewScope
+  ): boolean =>
+    Boolean(
+      a &&
+        a.modelId === b.modelId &&
+        a.draftId === b.draftId &&
+        a.expectedModelRevision === b.expectedModelRevision
+    );
+
+  return {
+    begin(scope: ConfigurationPreviewScope): ConfigurationPreviewRequestHandle {
+      if (activeController) {
+        activeController.abort();
+      }
+      seq += 1;
+      const controller = new AbortController();
+      activeController = controller;
+      activeScope = {
+        modelId: scope.modelId,
+        draftId: scope.draftId ?? null,
+        expectedModelRevision: scope.expectedModelRevision,
+      };
+      return {
+        scope: activeScope,
+        requestSeq: seq,
+        signal: controller.signal,
+      };
+    },
+    isCurrent(scope: ConfigurationPreviewScope, requestSeq: number | string | null): boolean {
+      if (activeScope === null) return false;
+      return requestSeq === seq && matchesScope(activeScope, scope);
+    },
+    acceptOrDispose(
+      result: DecodedConfigurationPreviewResult
+    ): DecodedConfigurationPreviewResult | null {
+      const resultScope: ConfigurationPreviewScope = {
+        modelId: result.modelId,
+        draftId: result.draftId ?? null,
+        expectedModelRevision: result.expectedModelRevision,
+      };
+      if (
+        activeScope !== null &&
+        result.requestSeq === seq &&
+        matchesScope(activeScope, resultScope)
+      ) {
+        return result;
+      }
+      result.mesh.dispose();
+      return null;
+    },
+    invalidate(): void {
+      seq += 1;
+      activeScope = null;
+      if (activeController) {
+        activeController.abort();
+        activeController = null;
+      }
+    },
+  };
 }
 

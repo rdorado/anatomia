@@ -11,6 +11,8 @@ from ..models.loader import ModelLoader, ModelNotFoundError
 from ..models.registry import PluginNotFoundError, PluginRegistry
 from ..schemas.model_schema import ModelDefinition, VALID_MODEL_STATUSES
 from ..schemas.parameter_schema import SchemaValidationError
+from .expression_validator import validate_model_expressions
+from .profile_validator import validate_model_profiles
 
 
 class ModelService:
@@ -21,10 +23,13 @@ class ModelService:
         self._registry = registry
 
     def _check_plugin_availability(self, model: ModelDefinition) -> None:
-        """Ensure the model's family and component plugins are registered."""
+        """Ensure the model's family and component plugins are registered and plugin expression rules pass."""
         self._registry.get_family(model.plugin)
         for comp in model.components.values():
             self._registry.get_component(comp.plugin)
+        if getattr(self._loader, "_registry", None) is None:
+            validate_model_expressions(model, registry=self._registry)
+            validate_model_profiles(model, registry=self._registry)
 
     def _normalize_status_filter(self, status: Optional[str]) -> Optional[str]:
         if status is None:
@@ -74,7 +79,12 @@ class ModelService:
                     {
                         "modelId": entry.identifier,
                         "code": "plugin_unavailable",
+                        "recoveryCode": "plugin_unavailable",
                         "error": msg,
+                        "guidance": [
+                            "Verify that the family and component plugins declared by this model are installed and registered.",
+                            "Reload the catalog once the required plugin is available.",
+                        ],
                         "origin": entry.origin,
                     }
                 )
@@ -87,11 +97,16 @@ class ModelService:
                 DraftStorageError,
                 OSError,
             ) as exc:
+                from .draft_validator import _classify_load_exception
+
+                rec_code, _, _, guidance = _classify_load_exception(exc)
                 errors.append(
                     {
                         "modelId": entry.identifier,
                         "code": "invalid_model",
+                        "recoveryCode": rec_code,
                         "error": str(exc),
+                        "guidance": guidance,
                         "origin": entry.origin,
                     }
                 )
@@ -121,7 +136,21 @@ class ModelService:
         return self._loader.load(model_id)
 
     def get_model_detail(self, model_id: str) -> Dict[str, Any]:
-        return self._loader.load(model_id).to_detail_json()
+        model = self._loader.load(model_id)
+        detail = model.to_detail_json()
+        try:
+            family_plugin = self._registry.get_family(model.plugin)
+            detail["configurationSchema"] = family_plugin.get_configuration_schema(model)
+        except PluginNotFoundError:
+            detail["configurationSchema"] = {
+                "schemaVersion": "1.0",
+                "family": model.plugin,
+                "modelId": model.model_id,
+                "editable": False,
+                "unknownFieldsPolicy": "read_only_preserve",
+                "sections": [],
+            }
+        return detail
 
     def get_parameters(self, model_id: str) -> Dict[str, Any]:
         model = self._loader.load(model_id)
@@ -153,3 +182,17 @@ class ModelService:
             "resolutions": list(model.resolutions.keys()),
             "modes": [dict(m) for m in model.modes],
         }
+
+    def get_semantic_regions(self, model_id: str) -> Dict[str, Any]:
+        """Return read-only validated semantic regions for a model or draft.
+
+        Strictly read-only: never creates `semantic_regions.yaml`, mutates
+        snapshots, or alters revisions. Models without `semantic_regions.yaml`
+        return schemaVersion '1.0' with an empty list.
+        """
+        model = self._loader.load(model_id)
+        return model.semantic_regions.to_api_json(
+            model_id=model.model_id,
+            model_revision=model.model_revision,
+            model_version=model.model_version,
+        )

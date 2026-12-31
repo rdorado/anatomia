@@ -52,11 +52,53 @@ function valuesEqual(a: ModelParameterValue, b: ModelParameterValue): boolean {
   return a === b;
 }
 
+export interface ParameterDeprecationNotice {
+  badgeText: string;
+  replacementId: string | null;
+  replacementDisplay: string | null;
+  shortText: string;
+  helpText: string;
+}
+
+export function getParameterDeprecationNotice(
+  def: Pick<ParameterSchema, 'deprecated' | 'replacementParameter'>,
+  replacementLabel?: string | null
+): ParameterDeprecationNotice | null {
+  if (!def.deprecated) return null;
+  const replacementId =
+    typeof def.replacementParameter === 'string' && def.replacementParameter.trim().length > 0
+      ? def.replacementParameter.trim()
+      : null;
+  const cleanLabel =
+    typeof replacementLabel === 'string' && replacementLabel.trim().length > 0
+      ? replacementLabel.trim()
+      : null;
+  const replacementDisplay = replacementId
+    ? cleanLabel && cleanLabel !== replacementId
+      ? `${cleanLabel} (${replacementId})`
+      : replacementId
+    : null;
+  const shortText = replacementDisplay
+    ? `Use ${replacementDisplay}`
+    : 'Deprecated · kept for compatibility';
+  const helpText = replacementDisplay
+    ? `Deprecated parameter. Recommended replacement: ${replacementDisplay}. Current value, presets, and undo history remain active.`
+    : 'Deprecated parameter. Current value, presets, and undo history remain active.';
+  return {
+    badgeText: 'Deprecated',
+    replacementId,
+    replacementDisplay,
+    shortText,
+    helpText,
+  };
+}
+
 interface SchemaParameterControlProps {
   def: ParameterSchema;
   value: ModelParameterValue;
   onChange: (value: ModelParameterValue) => void;
   onReset: () => void;
+  replacementLabel?: string | null;
 }
 
 export default function SchemaParameterControl({
@@ -64,27 +106,55 @@ export default function SchemaParameterControl({
   value,
   onChange,
   onReset,
+  replacementLabel = null,
 }: SchemaParameterControlProps) {
   const isModified = !valuesEqual(value, def.default);
-  const tooltip = def.description
+  const deprecationNotice = getParameterDeprecationNotice(def, replacementLabel);
+  const baseTooltip = def.description
     ? `${def.description} (double-click to reset)`
     : 'Double-click to reset';
+  const tooltip = deprecationNotice
+    ? `${deprecationNotice.helpText} ${baseTooltip}`
+    : baseTooltip;
+
+  const deprecationBadge = deprecationNotice ? (
+    <span
+      data-deprecated-indicator="true"
+      title={deprecationNotice.helpText}
+      className="shrink-0 rounded border border-amber-400/35 bg-amber-500/15 px-1 py-0 text-[9px] font-medium leading-tight text-amber-200"
+    >
+      {deprecationNotice.badgeText}
+    </span>
+  ) : null;
+
+  const deprecationHelpLine = deprecationNotice ? (
+    <span
+      data-deprecated-help="true"
+      title={deprecationNotice.helpText}
+      className="text-[10px] leading-tight text-amber-200/80 truncate"
+    >
+      {deprecationNotice.shortText}
+    </span>
+  ) : null;
 
   if (def.type === 'boolean') {
     const checked = Boolean(value);
     return (
       <div className="flex flex-col gap-1 min-w-0 justify-end">
         <div className="flex items-center justify-between gap-2">
-          <button
-            type="button"
-            onDoubleClick={onReset}
-            title={tooltip}
-            className={`text-xs truncate text-left transition-colors ${
-              isModified ? 'text-[#eceef2]' : 'text-[#9ea4b0] hover:text-[#dce0e8]'
-            }`}
-          >
-            {def.label}
-          </button>
+          <div className="flex items-center gap-1.5 min-w-0">
+            <button
+              type="button"
+              onDoubleClick={onReset}
+              title={tooltip}
+              className={`text-xs truncate text-left transition-colors ${
+                isModified ? 'text-[#eceef2]' : 'text-[#9ea4b0] hover:text-[#dce0e8]'
+              }`}
+            >
+              {def.label}
+            </button>
+            {deprecationBadge}
+          </div>
           <button
             type="button"
             role="switch"
@@ -100,6 +170,7 @@ export default function SchemaParameterControl({
             {checked ? 'On' : 'Off'}
           </button>
         </div>
+        {deprecationHelpLine}
       </div>
     );
   }
@@ -109,13 +180,16 @@ export default function SchemaParameterControl({
     if (def.options.length <= 3) {
       return (
         <div className="flex flex-col gap-1 min-w-0">
-          <span
-            onDoubleClick={onReset}
-            title={tooltip}
-            className={`text-xs truncate ${isModified ? 'text-[#eceef2]' : 'text-[#9ea4b0]'}`}
-          >
-            {def.label}
-          </span>
+          <div className="flex items-center gap-1.5 min-w-0">
+            <span
+              onDoubleClick={onReset}
+              title={tooltip}
+              className={`text-xs truncate ${isModified ? 'text-[#eceef2]' : 'text-[#9ea4b0]'}`}
+            >
+              {def.label}
+            </span>
+            {deprecationBadge}
+          </div>
           <div className="flex items-center gap-0.5 rounded-md bg-[#111216] p-0.5 border border-white/[0.07]">
             {def.options.map((opt) => (
               <button
@@ -132,19 +206,23 @@ export default function SchemaParameterControl({
               </button>
             ))}
           </div>
+          {deprecationHelpLine}
         </div>
       );
     }
     return (
       <div className="flex flex-col gap-1 min-w-0">
-        <label
-          htmlFor={`param-${def.id}`}
-          title={tooltip}
-          onDoubleClick={onReset}
-          className={`text-xs truncate ${isModified ? 'text-[#eceef2]' : 'text-[#9ea4b0]'}`}
-        >
-          {def.label}
-        </label>
+        <div className="flex items-center gap-1.5 min-w-0">
+          <label
+            htmlFor={`param-${def.id}`}
+            title={tooltip}
+            onDoubleClick={onReset}
+            className={`text-xs truncate ${isModified ? 'text-[#eceef2]' : 'text-[#9ea4b0]'}`}
+          >
+            {def.label}
+          </label>
+          {deprecationBadge}
+        </div>
         <select
           id={`param-${def.id}`}
           value={current}
@@ -157,6 +235,7 @@ export default function SchemaParameterControl({
             </option>
           ))}
         </select>
+        {deprecationHelpLine}
       </div>
     );
   }
@@ -166,13 +245,16 @@ export default function SchemaParameterControl({
     return (
       <div className="flex flex-col gap-1 min-w-0 justify-end">
         <div className="flex items-center justify-between gap-2">
-          <span
-            onDoubleClick={onReset}
-            title={tooltip}
-            className={`text-xs truncate ${isModified ? 'text-[#eceef2]' : 'text-[#9ea4b0]'}`}
-          >
-            {def.label}
-          </span>
+          <div className="flex items-center gap-1.5 min-w-0">
+            <span
+              onDoubleClick={onReset}
+              title={tooltip}
+              className={`text-xs truncate ${isModified ? 'text-[#eceef2]' : 'text-[#9ea4b0]'}`}
+            >
+              {def.label}
+            </span>
+            {deprecationBadge}
+          </div>
           <label className="flex items-center gap-1.5 cursor-pointer">
             <span className="font-mono text-[10px] text-[#7c8391]">{colorVal}</span>
             <input
@@ -184,6 +266,7 @@ export default function SchemaParameterControl({
             />
           </label>
         </div>
+        {deprecationHelpLine}
       </div>
     );
   }
@@ -206,13 +289,16 @@ export default function SchemaParameterControl({
       targetSize === 2 ? 'grid-cols-2' : targetSize >= 4 ? 'grid-cols-4' : 'grid-cols-3';
     return (
       <div className="flex flex-col gap-1 min-w-0">
-        <span
-          onDoubleClick={onReset}
-          title={tooltip}
-          className={`text-xs truncate ${isModified ? 'text-[#eceef2]' : 'text-[#9ea4b0]'}`}
-        >
-          {def.label}
-        </span>
+        <div className="flex items-center gap-1.5 min-w-0">
+          <span
+            onDoubleClick={onReset}
+            title={tooltip}
+            className={`text-xs truncate ${isModified ? 'text-[#eceef2]' : 'text-[#9ea4b0]'}`}
+          >
+            {def.label}
+          </span>
+          {deprecationBadge}
+        </div>
         <div className={`grid ${gridColsClass} gap-1`}>
           {arr.map((comp, i) => (
             <label
@@ -241,6 +327,7 @@ export default function SchemaParameterControl({
             </label>
           ))}
         </div>
+        {deprecationHelpLine}
       </div>
     );
   }
@@ -248,14 +335,17 @@ export default function SchemaParameterControl({
   if (def.type === 'string') {
     return (
       <div className="flex flex-col gap-1 min-w-0">
-        <label
-          htmlFor={`param-${def.id}`}
-          title={tooltip}
-          onDoubleClick={onReset}
-          className={`text-xs truncate ${isModified ? 'text-[#eceef2]' : 'text-[#9ea4b0]'}`}
-        >
-          {def.label}
-        </label>
+        <div className="flex items-center gap-1.5 min-w-0">
+          <label
+            htmlFor={`param-${def.id}`}
+            title={tooltip}
+            onDoubleClick={onReset}
+            className={`text-xs truncate ${isModified ? 'text-[#eceef2]' : 'text-[#9ea4b0]'}`}
+          >
+            {def.label}
+          </label>
+          {deprecationBadge}
+        </div>
         <input
           id={`param-${def.id}`}
           type="text"
@@ -263,6 +353,7 @@ export default function SchemaParameterControl({
           onChange={(e) => onChange(e.target.value)}
           className="rounded-md border border-white/12 bg-[#111216] px-2 py-1 text-[11px] text-[#eceef2] focus:border-[#d98a5c] focus:outline-none"
         />
+        {deprecationHelpLine}
       </div>
     );
   }
@@ -276,16 +367,19 @@ export default function SchemaParameterControl({
   return (
     <div className="flex flex-col gap-0.5 min-w-0">
       <div className="flex items-center justify-between gap-2">
-        <button
-          type="button"
-          onDoubleClick={onReset}
-          title={tooltip}
-          className={`text-xs truncate text-left transition-colors ${
-            isModified ? 'text-[#eceef2]' : 'text-[#9ea4b0] hover:text-[#dce0e8]'
-          }`}
-        >
-          {def.label}
-        </button>
+        <div className="flex items-center gap-1.5 min-w-0">
+          <button
+            type="button"
+            onDoubleClick={onReset}
+            title={tooltip}
+            className={`text-xs truncate text-left transition-colors ${
+              isModified ? 'text-[#eceef2]' : 'text-[#9ea4b0] hover:text-[#dce0e8]'
+            }`}
+          >
+            {def.label}
+          </button>
+          {deprecationBadge}
+        </div>
         <span
           className={`font-mono text-[11px] tabular-nums shrink-0 ${
             isModified ? 'text-[#d98a5c]' : 'text-[#737985]'
@@ -313,6 +407,7 @@ export default function SchemaParameterControl({
           <span>{def.rightLabel}</span>
         </div>
       )}
+      {deprecationHelpLine}
     </div>
   );
 }

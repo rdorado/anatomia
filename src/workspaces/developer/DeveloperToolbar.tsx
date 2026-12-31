@@ -17,6 +17,42 @@ import {
   normalizeDeveloperVisualizationMode,
   type DeveloperVisualizationMode,
 } from './developerTopology';
+import {
+  DEFAULT_GEOMETRY_ELEMENT_KIND,
+  type GeometryElementKind,
+} from './geometrySelection';
+
+interface SelectionToolItem {
+  id: string;
+  kind: GeometryElementKind;
+  label: string;
+  icon: ComponentType<{ className?: string }>;
+  enabledTitle: string;
+}
+
+const SELECTION_TOOLS: readonly SelectionToolItem[] = [
+  {
+    id: 'select-vertex',
+    kind: 'vertex',
+    label: 'Vertices',
+    icon: MousePointer2,
+    enabledTitle: 'Pick canonical source vertices (v:<index>) on the active imported OBJ preview',
+  },
+  {
+    id: 'select-edge',
+    kind: 'edge',
+    label: 'Edges',
+    icon: GitBranch,
+    enabledTitle: 'Pick canonical source polygon edges (e:<index>) on the active imported OBJ preview',
+  },
+  {
+    id: 'select-face',
+    kind: 'face',
+    label: 'Faces',
+    icon: Box,
+    enabledTitle: 'Pick canonical source polygon faces (f:<index>) on the active imported OBJ preview',
+  },
+] as const;
 
 interface PlannedToolItem {
   id: string;
@@ -25,12 +61,7 @@ interface PlannedToolItem {
 }
 
 const PLANNED_TOOLS: readonly PlannedToolItem[] = [
-  { id: 'import', label: 'Import Mesh', icon: Upload },
-  { id: 'select-vertex', label: 'Vertices', icon: MousePointer2 },
-  { id: 'select-edge', label: 'Edges', icon: GitBranch },
-  { id: 'select-face', label: 'Faces', icon: Box },
   { id: 'regions', label: 'Regions', icon: Layers },
-  { id: 'bindings', label: 'Bindings', icon: FolderGit2 },
   { id: 'parameters', label: 'Parameters', icon: Sliders },
   { id: 'deformers', label: 'Deformers', icon: Move },
 ] as const;
@@ -38,6 +69,17 @@ const PLANNED_TOOLS: readonly PlannedToolItem[] = [
 export interface DeveloperToolbarProps {
   visualizationMode?: DeveloperVisualizationMode;
   showVertices?: boolean;
+  importMeshEnabled?: boolean;
+  importMeshTitle?: string;
+  onImportMeshClick?: () => void;
+  bindingsEnabled?: boolean;
+  bindingsActive?: boolean;
+  bindingsTitle?: string;
+  onBindingsClick?: () => void;
+  selectionToolsEnabled?: boolean;
+  selectionToolsDisabledReason?: string;
+  activeSelectionKind?: GeometryElementKind;
+  onSelectGeometryElementKind?: (kind: GeometryElementKind) => void;
   onChangeVisualizationMode?: (mode: DeveloperVisualizationMode) => void;
   onToggleShowVertices?: () => void;
 }
@@ -45,6 +87,17 @@ export interface DeveloperToolbarProps {
 export default function DeveloperToolbar({
   visualizationMode = DEFAULT_DEVELOPER_VISUALIZATION_MODE,
   showVertices = true,
+  importMeshEnabled = false,
+  importMeshTitle = 'Select or create an editable user-defined draft to import a Wavefront OBJ mesh.',
+  onImportMeshClick,
+  bindingsEnabled = false,
+  bindingsActive = false,
+  bindingsTitle = 'Select a model or editable draft to open Geometry Bindings.',
+  onBindingsClick,
+  selectionToolsEnabled = false,
+  selectionToolsDisabledReason = 'Switch to Preview Imported Mesh in Mesh Assets to pick source vertices, edges, or faces.',
+  activeSelectionKind = DEFAULT_GEOMETRY_ELEMENT_KIND,
+  onSelectGeometryElementKind,
   onChangeVisualizationMode,
   onToggleShowVertices,
 }: DeveloperToolbarProps) {
@@ -62,7 +115,7 @@ export default function DeveloperToolbar({
             Developer Mode
           </h1>
           <span className="hidden lg:inline text-[11px] font-medium text-[#8c93a0]">
-            Workspace shell · Editing tools not implemented yet
+            Workspace shell · Mesh editing tools not implemented yet
           </span>
         </div>
 
@@ -128,6 +181,82 @@ export default function DeveloperToolbar({
       </div>
 
       <div className="flex flex-wrap items-center gap-1.5">
+        <button
+          type="button"
+          data-toolbar-import-mesh="true"
+          disabled={!importMeshEnabled}
+          aria-disabled={!importMeshEnabled}
+          onClick={() => {
+            if (importMeshEnabled) {
+              onImportMeshClick?.();
+            }
+          }}
+          title={importMeshTitle}
+          className={
+            importMeshEnabled
+              ? 'flex items-center gap-1.5 rounded-md border border-[#d98a5c]/45 bg-[#d98a5c]/15 px-2.5 py-1.5 text-[11px] font-medium text-[#f4cab0] hover:bg-[#d98a5c]/25 hover:text-[#eceef2] transition-colors cursor-pointer'
+              : 'flex items-center gap-1.5 rounded-md border border-white/5 bg-white/[0.03] px-2.5 py-1.5 text-[11px] font-medium text-[#6f7682] cursor-not-allowed'
+          }
+        >
+          <Upload className={`h-3.5 w-3.5 ${importMeshEnabled ? '' : 'opacity-60'}`} />
+          <span>Import Mesh</span>
+        </button>
+
+        {SELECTION_TOOLS.map((tool) => {
+          const Icon = tool.icon;
+          const isSelected = selectionToolsEnabled && activeSelectionKind === tool.kind;
+          return (
+            <button
+              key={tool.id}
+              type="button"
+              data-selection-tool={tool.kind}
+              disabled={!selectionToolsEnabled}
+              aria-disabled={!selectionToolsEnabled}
+              aria-pressed={isSelected}
+              onClick={() => {
+                if (selectionToolsEnabled) {
+                  onSelectGeometryElementKind?.(tool.kind);
+                }
+              }}
+              title={selectionToolsEnabled ? tool.enabledTitle : selectionToolsDisabledReason}
+              className={
+                !selectionToolsEnabled
+                  ? 'flex items-center gap-1.5 rounded-md border border-white/5 bg-white/[0.03] px-2.5 py-1.5 text-[11px] font-medium text-[#6f7682] cursor-not-allowed'
+                  : isSelected
+                    ? 'flex items-center gap-1.5 rounded-md border border-sky-400/60 bg-sky-500/20 px-2.5 py-1.5 text-[11px] font-semibold text-sky-100 hover:bg-sky-500/28 transition-colors cursor-pointer'
+                    : 'flex items-center gap-1.5 rounded-md border border-white/12 bg-white/[0.05] px-2.5 py-1.5 text-[11px] font-medium text-[#cfd4de] hover:bg-white/[0.1] hover:text-[#eceef2] transition-colors cursor-pointer'
+              }
+            >
+              <Icon className={`h-3.5 w-3.5 ${selectionToolsEnabled ? '' : 'opacity-60'}`} />
+              <span>{tool.label}</span>
+            </button>
+          );
+        })}
+
+        <button
+          type="button"
+          data-toolbar-bindings="true"
+          disabled={!bindingsEnabled}
+          aria-disabled={!bindingsEnabled}
+          aria-pressed={bindingsEnabled && bindingsActive}
+          onClick={() => {
+            if (bindingsEnabled) {
+              onBindingsClick?.();
+            }
+          }}
+          title={bindingsTitle}
+          className={
+            !bindingsEnabled
+              ? 'flex items-center gap-1.5 rounded-md border border-white/5 bg-white/[0.03] px-2.5 py-1.5 text-[11px] font-medium text-[#6f7682] cursor-not-allowed'
+              : bindingsActive
+                ? 'flex items-center gap-1.5 rounded-md border border-[#d98a5c]/60 bg-[#d98a5c]/22 px-2.5 py-1.5 text-[11px] font-semibold text-[#f5d5c0] hover:bg-[#d98a5c]/30 transition-colors cursor-pointer'
+                : 'flex items-center gap-1.5 rounded-md border border-white/12 bg-white/[0.05] px-2.5 py-1.5 text-[11px] font-medium text-[#cfd4de] hover:bg-white/[0.1] hover:text-[#eceef2] transition-colors cursor-pointer'
+          }
+        >
+          <FolderGit2 className={`h-3.5 w-3.5 ${bindingsEnabled ? '' : 'opacity-60'}`} />
+          <span>Bindings</span>
+        </button>
+
         {PLANNED_TOOLS.map((tool) => {
           const Icon = tool.icon;
           return (

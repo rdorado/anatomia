@@ -120,12 +120,12 @@ export default function ComponentSelectorPanel({
         </div>
       ) : (
         <>
-          <div className="mb-2.5 flex items-center gap-1.5">
+          <div className="mb-2.5 flex flex-wrap items-center gap-1.5">
             <button
               type="button"
               disabled={allVisible}
               onClick={() => onShowAll?.()}
-              className="flex flex-1 items-center justify-center gap-1 rounded-md border border-white/10 bg-white/[0.03] px-2 py-1.5 text-[11px] font-medium text-[#cfd4de] hover:bg-white/[0.08] hover:text-white disabled:cursor-not-allowed disabled:opacity-40 transition-colors cursor-pointer"
+              className="flex flex-1 min-w-[76px] items-center justify-center gap-1 rounded-md border border-white/10 bg-white/[0.03] px-2 py-1.5 text-[11px] font-medium text-[#cfd4de] hover:bg-white/[0.08] hover:text-white disabled:cursor-not-allowed disabled:opacity-40 transition-colors cursor-pointer"
             >
               <Eye className="h-3 w-3 shrink-0" />
               <span>Show All</span>
@@ -134,7 +134,7 @@ export default function ComponentSelectorPanel({
               type="button"
               disabled={noneVisible}
               onClick={() => onHideAll?.()}
-              className="flex flex-1 items-center justify-center gap-1 rounded-md border border-white/10 bg-white/[0.03] px-2 py-1.5 text-[11px] font-medium text-[#cfd4de] hover:bg-white/[0.08] hover:text-white disabled:cursor-not-allowed disabled:opacity-40 transition-colors cursor-pointer"
+              className="flex flex-1 min-w-[76px] items-center justify-center gap-1 rounded-md border border-white/10 bg-white/[0.03] px-2 py-1.5 text-[11px] font-medium text-[#cfd4de] hover:bg-white/[0.08] hover:text-white disabled:cursor-not-allowed disabled:opacity-40 transition-colors cursor-pointer"
             >
               <EyeOff className="h-3 w-3 shrink-0" />
               <span>Hide All</span>
@@ -145,7 +145,7 @@ export default function ComponentSelectorPanel({
               onClick={() => onReframePreview?.()}
               title="Frame visible components in the 3D viewport"
               aria-label="Frame visible components"
-              className="flex items-center justify-center gap-1 rounded-md border border-white/10 bg-white/[0.03] px-2.5 py-1.5 text-[11px] font-medium text-[#cfd4de] hover:bg-white/[0.08] hover:text-white disabled:cursor-not-allowed disabled:opacity-40 transition-colors cursor-pointer"
+              className="flex min-w-[72px] items-center justify-center gap-1 rounded-md border border-white/10 bg-white/[0.03] px-2.5 py-1.5 text-[11px] font-medium text-[#cfd4de] hover:bg-white/[0.08] hover:text-white disabled:cursor-not-allowed disabled:opacity-40 transition-colors cursor-pointer"
             >
               <Focus className="h-3 w-3 shrink-0" />
               <span>Frame</span>

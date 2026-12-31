@@ -15,12 +15,29 @@ import {
 import SculptWorkspace from './workspaces/sculpt/SculptWorkspace';
 import DeveloperWorkspace from './workspaces/developer/DeveloperWorkspace';
 import {
+  applyDeveloperGeometryPick,
+  clearDeveloperGeometrySelection,
+  clearDeveloperGeometrySelectionKind,
   createInitialDeveloperState,
+  getDeveloperGeometrySelection,
+  setDeveloperActiveSection,
   setDeveloperDirty,
+  setDeveloperGeometryElementKind,
+  setDeveloperGeometrySelectionScope,
   setDeveloperVisualizationMode,
   toggleDeveloperShowVertices,
+  type DeveloperSectionId,
   type DeveloperWorkspaceState,
 } from './workspaces/developer/DeveloperWorkspaceState';
+import type {
+  GeometryElementKind,
+  GeometrySelectionScope,
+} from './workspaces/developer/geometrySelection';
+import {
+  resolveGeometryPickingEligibility,
+  type GeometryPickResult,
+  type GeometrySelectionModifierMode,
+} from './workspaces/developer/geometryPicking';
 import type { DeveloperVisualizationMode } from './workspaces/developer/developerTopology';
 import {
   discoverModelComponents,
@@ -32,6 +49,21 @@ import {
   toggleDeveloperComponentVisibility,
 } from './workspaces/developer/developerComponents';
 import { selectCreatedDraftInDeveloper } from './workspaces/developer/createDraftWorkflow';
+import {
+  closeDeveloperDraft,
+  createDraftAsyncOperationGuard,
+  reopenDeveloperDraft,
+} from './workspaces/developer/draftLifecycle';
+import { createConfigurationPreviewGuard } from './workspaces/developer/developerPreview';
+import type { ActiveConfigurationPreviewInfo } from './workspaces/developer/DraftConfigurationEditor';
+import {
+  DEFAULT_IMPORTED_MESH_VIS_OPTIONS,
+  createImportedMeshPreviewGuard,
+  loadImportedMeshPreview,
+  type DecodedImportedMeshPreview,
+  type DeveloperPreviewSource,
+  type ImportedMeshVisualizationOptions,
+} from './workspaces/developer/importedMeshPreview';
 import {
   DEFAULT_SCULPT_MODEL_ID,
   type ModelCatalogState,
@@ -77,23 +109,44 @@ import {
   CreateDraftParameterRequest,
   CreateDraftParameterResponse,
   CreateDraftResponse,
+  DecodedModelMesh,
+  DeleteDraftParameterRequest,
+  DeleteDraftParameterResponse,
+  DraftValidationReport,
+  GeometryBindingMutationResponse,
+  ImportMeshAssetRequest,
+  MeshAssetImportResponse,
+  MeshAssetRecord,
+  MeshTopologySummaryResponse,
   ModelDetail,
   ModelParameterValue,
   ModelSummary,
   ParameterSchema,
+  SemanticRegionMutationResponse,
+  UpdateDraftConfigurationRequest,
+  UpdateDraftConfigurationResponse,
   UpdateDraftMetadataRequest,
+  UpdateDraftParameterLifecycleRequest,
+  UpdateDraftParameterLifecycleResponse,
   UpdateDraftParameterRequest,
   UpdateDraftParameterResponse,
   createCustomPreset,
   createDraftParameter,
   createModelDraft,
+  deleteDraftParameter,
   fetchCustomPresets,
   fetchModelCatalog,
   fetchModelDetail,
+  fetchParameterDependencies,
+  importDraftMeshAsset,
+  previewDraftConfiguration,
   randomizeOnBackend,
   removeCustomPreset,
+  updateDraftConfiguration,
   updateDraftMetadata,
   updateDraftParameter,
+  updateDraftParameterLifecycle,
+  validateModelDraft,
 } from './api/backendClient';
 
 const CAMERA_NAV_ITEMS: { id: CameraViewId; label: string; key: string }[] = [
@@ -305,10 +358,13 @@ export default function App() {
     });
   }, [activeModelId, modelDetail, catalogState]);
 
+  const developerDetailGuardRef = useRef(createDraftAsyncOperationGuard());
+
   // Load read-only model detail for Developer Mode inspector (strictly isolated from Sculpt)
   useEffect(() => {
     const targetModelId = developerModelId;
     if (!targetModelId) {
+      developerDetailGuardRef.current.invalidate();
       setDeveloperDetailLoading(false);
       setDeveloperDetailError(null);
       return;
@@ -324,24 +380,27 @@ export default function App() {
       (knownCatalogError.code === 'invalid_model' ||
         knownCatalogError.code === 'duplicate_model_id')
     ) {
+      developerDetailGuardRef.current.invalidate();
       setDeveloperDetailLoading(false);
       setDeveloperDetailError(null);
       return;
     }
 
-    let active = true;
+    const handle = developerDetailGuardRef.current.begin(targetModelId);
     setDeveloperDetailLoading(true);
     setDeveloperDetailError(null);
-    fetchModelDetail(targetModelId)
+    fetchModelDetail(targetModelId, handle.signal)
       .then((detail) => {
-        if (!active) return;
-        setDeveloperDetailsById((prev) =>
-          prev[targetModelId] ? prev : { ...prev, [targetModelId]: detail }
-        );
+        if (!developerDetailGuardRef.current.isCurrent(handle.seq, targetModelId)) {
+          return;
+        }
+        setDeveloperDetailsById((prev) => ({ ...prev, [targetModelId]: detail }));
         setDeveloperDetailLoading(false);
       })
       .catch((err: unknown) => {
-        if (!active) return;
+        if (!developerDetailGuardRef.current.isCurrent(handle.seq, targetModelId)) {
+          return;
+        }
         setDeveloperDetailError(
           err instanceof Error
             ? err.message
@@ -350,7 +409,9 @@ export default function App() {
         setDeveloperDetailLoading(false);
       });
     return () => {
-      active = false;
+      if (developerDetailGuardRef.current.isCurrent(handle.seq, targetModelId)) {
+        developerDetailGuardRef.current.invalidate();
+      }
     };
   }, [developerModelId, developerDetailsById, catalogState.errors]);
 
@@ -425,10 +486,69 @@ export default function App() {
 
   const handleSelectDeveloperModel = useCallback(
     (nextModelId: string | null) => {
+      const normalizedNext = nextModelId ? nextModelId.trim() : null;
+      developerDetailGuardRef.current.invalidate();
       setDevPreserveCameraModelId(null);
-      setDeveloperState((prev) => selectDeveloperModel(prev, nextModelId, catalogState));
+      if (!normalizedNext) {
+        if (developerModelId) {
+          setDeveloperDetailsById((prev) => {
+            if (!(developerModelId in prev)) return prev;
+            const copy = { ...prev };
+            delete copy[developerModelId];
+            return copy;
+          });
+        }
+        setDeveloperState((prev) => closeDeveloperDraft(prev));
+        return;
+      }
+      // Evict any cached detail for the newly opened target so reopen always reads
+      // authoritative committed state from the backend's CURRENT snapshot.
+      setDeveloperDetailsById((prev) => {
+        const needsEvictNext = normalizedNext in prev;
+        const needsEvictPrev = Boolean(developerModelId && developerModelId in prev && developerModelId !== normalizedNext);
+        if (!needsEvictNext && !needsEvictPrev) return prev;
+        const copy = { ...prev };
+        delete copy[normalizedNext];
+        if (developerModelId && developerModelId !== normalizedNext) {
+          delete copy[developerModelId];
+        }
+        return copy;
+      });
+      setDeveloperState((prev) => selectDeveloperModel(prev, normalizedNext, catalogState));
     },
-    [catalogState]
+    [catalogState, developerModelId]
+  );
+
+  const handleCloseDeveloperDraft = useCallback(() => {
+    developerDetailGuardRef.current.invalidate();
+    setDevPreserveCameraModelId(null);
+    if (developerModelId) {
+      setDeveloperDetailsById((prev) => {
+        if (!(developerModelId in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[developerModelId];
+        return copy;
+      });
+    }
+    setDeveloperState((prev) => closeDeveloperDraft(prev));
+  }, [developerModelId]);
+
+  const handleReopenDeveloperDraft = useCallback(
+    async (targetModelId: string) => {
+      const trimmed = targetModelId.trim();
+      if (!trimmed) return;
+      developerDetailGuardRef.current.invalidate();
+      setDeveloperDetailsById((prev) => {
+        if (!(trimmed in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[trimmed];
+        return copy;
+      });
+      const freshCatalog = await refreshModelCatalog();
+      setDevPreserveCameraModelId(trimmed);
+      setDeveloperState((prev) => reopenDeveloperDraft(prev, trimmed, freshCatalog));
+    },
+    [refreshModelCatalog]
   );
 
   // Isolated Developer Mode component visibility & active target handlers
@@ -492,6 +612,44 @@ export default function App() {
 
   const handleToggleDeveloperShowVertices = useCallback(() => {
     setDeveloperState((prev) => toggleDeveloperShowVertices(prev));
+  }, []);
+
+  const handleSelectDeveloperSection = useCallback((section: DeveloperSectionId) => {
+    setDeveloperState((prev) => setDeveloperActiveSection(prev, section));
+  }, []);
+
+  const handleSyncDeveloperGeometrySelectionScope = useCallback(
+    (scope: GeometrySelectionScope | null) => {
+      setDeveloperState((prev) => setDeveloperGeometrySelectionScope(prev, scope));
+    },
+    []
+  );
+
+  const handleSelectDeveloperGeometryElementKind = useCallback(
+    (kind: GeometryElementKind) => {
+      setDeveloperState((prev) => setDeveloperGeometryElementKind(prev, kind));
+    },
+    []
+  );
+
+  const handleDeveloperGeometryPickResult = useCallback(
+    (
+      result: GeometryPickResult,
+      modifierMode: GeometrySelectionModifierMode = 'replace'
+    ) => {
+      setDeveloperState((prev) =>
+        applyDeveloperGeometryPick(prev, result, modifierMode)
+      );
+    },
+    []
+  );
+
+  const handleClearDeveloperGeometrySelectionKind = useCallback(() => {
+    setDeveloperState((prev) => clearDeveloperGeometrySelectionKind(prev));
+  }, []);
+
+  const handleClearDeveloperGeometrySelectionAll = useCallback(() => {
+    setDeveloperState((prev) => clearDeveloperGeometrySelection(prev));
   }, []);
 
   // Create an independent user draft in Developer Mode, refresh catalog, and select it
@@ -575,23 +733,6 @@ export default function App() {
     [refreshModelCatalog]
   );
 
-  // Reload the latest draft metadata/schema and revision token from the backend after a conflict
-  // without altering Sculpt Mode or unnecessarily rebuilding 3D preview geometry.
-  const handleReloadDraftMetadata = useCallback(
-    async (modelId: string): Promise<ModelDetail | null> => {
-      const [freshDetail] = await Promise.all([
-        fetchModelDetail(modelId),
-        refreshModelCatalog(),
-      ]);
-      setDeveloperDetailsById((prev) => ({
-        ...prev,
-        [modelId]: freshDetail,
-      }));
-      return freshDetail;
-    },
-    [refreshModelCatalog]
-  );
-
   // Save an edited parameter definition for a user-defined draft transactionally.
   // Refreshes the Developer Mode schema and catalog revision tokens in place while
   // preserving Developer selection, component visibility, camera, visualization mode,
@@ -659,6 +800,596 @@ export default function App() {
       return created;
     },
     [refreshModelCatalog]
+  );
+
+  // Safely and transactionally delete an unused, unbound parameter from a user draft.
+  // Refreshes Developer Mode schema and catalog revision tokens in place while preserving
+  // Developer selection, component visibility, camera, visualization mode, avoiding
+  // unnecessary 3D regeneration, and keeping Sculpt Mode isolated.
+  const handleDeleteDraftParameter = useCallback(
+    async (
+      modelId: string,
+      parameterId: string,
+      payload: DeleteDraftParameterRequest
+    ): Promise<DeleteDraftParameterResponse> => {
+      const deleted = await deleteDraftParameter(modelId, parameterId, payload);
+      setDeveloperDetailsById((prev) => ({
+        ...prev,
+        [modelId]: deleted.model,
+      }));
+      setCatalogState((prev) => ({
+        ...prev,
+        models: prev.models.map((item) =>
+          item.modelId === modelId
+            ? {
+                ...item,
+                updatedAt: deleted.updatedAt ?? item.updatedAt,
+                revision: deleted.revision ?? item.revision,
+                manifestRevision: deleted.manifestRevision ?? item.manifestRevision,
+                modelRevision: deleted.modelRevision ?? item.modelRevision,
+              }
+            : item
+        ),
+      }));
+      await refreshModelCatalog();
+      return deleted;
+    },
+    [refreshModelCatalog]
+  );
+
+  // Transactionally update parameter lifecycle metadata (deprecated / replacementParameter)
+  // for a user-defined draft. Respects backend noOp responses without triggering unnecessary
+  // refreshes or geometry regeneration, preserves Developer selection/component visibility/
+  // camera/visualization mode, and keeps Sculpt Mode isolated.
+  const handleUpdateDraftParameterLifecycle = useCallback(
+    async (
+      modelId: string,
+      parameterId: string,
+      payload: UpdateDraftParameterLifecycleRequest
+    ): Promise<UpdateDraftParameterLifecycleResponse> => {
+      const updated = await updateDraftParameterLifecycle(modelId, parameterId, payload);
+      if (updated.noOp) {
+        return updated;
+      }
+      setDeveloperDetailsById((prev) => ({
+        ...prev,
+        [modelId]: updated.model,
+      }));
+      setCatalogState((prev) => ({
+        ...prev,
+        models: prev.models.map((item) =>
+          item.modelId === modelId
+            ? {
+                ...item,
+                updatedAt: updated.updatedAt ?? item.updatedAt,
+                revision: updated.revision ?? item.revision,
+                manifestRevision: updated.manifestRevision ?? item.manifestRevision,
+                modelRevision: updated.modelRevision ?? item.modelRevision,
+              }
+            : item
+        ),
+      }));
+      await refreshModelCatalog();
+      return updated;
+    },
+    [refreshModelCatalog]
+  );
+
+  // Transactionally import an unbound Wavefront OBJ asset into a user-defined draft.
+  // Refreshes authoritative model details and catalog modelRevision without altering
+  // geometryConfigRevision, camera, visualization mode, component visibility, dirty
+  // configuration edits, candidate preview meshes, or Sculpt Mode state.
+  const handleImportDraftMeshAsset = useCallback(
+    async (
+      modelId: string,
+      request: ImportMeshAssetRequest,
+      signal?: AbortSignal
+    ): Promise<MeshAssetImportResponse> => {
+      const imported = await importDraftMeshAsset(modelId, request, signal);
+      if (imported.noOp) {
+        return imported;
+      }
+
+      setCatalogState((prev) => ({
+        ...prev,
+        models: prev.models.map((item) =>
+          item.modelId === modelId
+            ? {
+                ...item,
+                updatedAt: imported.updatedAt ?? item.updatedAt,
+                revision: imported.revision ?? item.revision,
+                manifestRevision: imported.manifestRevision ?? item.manifestRevision,
+                modelRevision: imported.modelRevision ?? item.modelRevision,
+                geometryConfigRevision:
+                  imported.geometryConfigRevision ?? item.geometryConfigRevision,
+              }
+            : item
+        ),
+      }));
+
+      const handle = developerDetailGuardRef.current.begin(modelId);
+      const [detailRes] = await Promise.allSettled([
+        fetchModelDetail(modelId, handle.signal),
+        refreshModelCatalog(),
+      ]);
+      if (
+        detailRes.status === 'fulfilled' &&
+        developerDetailGuardRef.current.isCurrent(handle.seq, modelId)
+      ) {
+        setDeveloperDetailsById((prev) => ({
+          ...prev,
+          [modelId]: detailRes.value,
+        }));
+      } else {
+        setDeveloperDetailsById((prev) => {
+          const existing = prev[modelId];
+          if (!existing) return prev;
+          return {
+            ...prev,
+            [modelId]: {
+              ...existing,
+              updatedAt: imported.updatedAt ?? existing.updatedAt,
+              revision: imported.revision ?? existing.revision,
+              manifestRevision: imported.manifestRevision ?? existing.manifestRevision,
+              modelRevision: imported.modelRevision ?? existing.modelRevision,
+              geometryConfigRevision:
+                imported.geometryConfigRevision ?? existing.geometryConfigRevision,
+            },
+          };
+        });
+      }
+      return imported;
+    },
+    [refreshModelCatalog]
+  );
+
+  // Reload latest authoritative ModelDetail & catalog revision for Mesh Assets / Regions
+  // (e.g. after HTTP 409) without clearing unrelated dirty configuration edits or Sculpt state.
+  const handleReloadDraftForAssets = useCallback(
+    async (modelId: string): Promise<ModelDetail | null> => {
+      const handle = developerDetailGuardRef.current.begin(modelId);
+      const [detailRes] = await Promise.allSettled([
+        fetchModelDetail(modelId, handle.signal),
+        refreshModelCatalog(),
+      ]);
+      if (!developerDetailGuardRef.current.isCurrent(handle.seq, modelId)) {
+        return null;
+      }
+      if (detailRes.status === 'rejected') {
+        throw detailRes.reason;
+      }
+      const freshDetail = detailRes.value;
+      setDeveloperDetailsById((prev) => ({
+        ...prev,
+        [modelId]: freshDetail,
+      }));
+      return freshDetail;
+    },
+    [refreshModelCatalog]
+  );
+
+  // Synchronize modelRevision/manifestRevision/updatedAt after a semantic region mutation
+  // without touching geometryConfigRevision, procedural/imported previews, geometry selection,
+  // camera pose, or unrelated dirty editor state.
+  const handleSyncDraftRevisionForRegions = useCallback(
+    async (
+      modelId: string,
+      response: SemanticRegionMutationResponse
+    ): Promise<void> => {
+      if (response.noOp) return;
+      setCatalogState((prev) => ({
+        ...prev,
+        models: prev.models.map((item) =>
+          item.modelId === modelId
+            ? {
+                ...item,
+                updatedAt: response.updatedAt ?? item.updatedAt,
+                revision: response.revision ?? item.revision,
+                manifestRevision: response.manifestRevision ?? item.manifestRevision,
+                modelRevision: response.modelRevision ?? item.modelRevision,
+                geometryConfigRevision:
+                  response.geometryConfigRevision ?? item.geometryConfigRevision,
+              }
+            : item
+        ),
+      }));
+      setDeveloperDetailsById((prev) => {
+        const existing = prev[modelId];
+        if (!existing) return prev;
+        return {
+          ...prev,
+          [modelId]: {
+            ...existing,
+            updatedAt: response.updatedAt ?? existing.updatedAt,
+            revision: response.revision ?? existing.revision,
+            manifestRevision: response.manifestRevision ?? existing.manifestRevision,
+            modelRevision: response.modelRevision ?? existing.modelRevision,
+            geometryConfigRevision:
+              response.geometryConfigRevision ?? existing.geometryConfigRevision,
+          },
+        };
+      });
+    },
+    []
+  );
+
+  // Synchronize modelRevision/manifestRevision/updatedAt after a geometry binding mutation
+  // without touching geometryConfigRevision, procedural/imported previews, geometry selection,
+  // camera pose, or unrelated dirty editor state.
+  const handleSyncDraftRevisionForBindings = useCallback(
+    async (
+      modelId: string,
+      response: GeometryBindingMutationResponse
+    ): Promise<void> => {
+      if (response.noOp) return;
+      setCatalogState((prev) => ({
+        ...prev,
+        models: prev.models.map((item) =>
+          item.modelId === modelId
+            ? {
+                ...item,
+                updatedAt: response.updatedAt ?? item.updatedAt,
+                revision: response.revision ?? item.revision,
+                manifestRevision: response.manifestRevision ?? item.manifestRevision,
+                modelRevision: response.modelRevision ?? item.modelRevision,
+                geometryConfigRevision:
+                  response.geometryConfigRevision ?? item.geometryConfigRevision,
+              }
+            : item
+        ),
+      }));
+      setDeveloperDetailsById((prev) => {
+        const existing = prev[modelId];
+        if (!existing) return prev;
+        return {
+          ...prev,
+          [modelId]: {
+            ...existing,
+            updatedAt: response.updatedAt ?? existing.updatedAt,
+            revision: response.revision ?? existing.revision,
+            manifestRevision: response.manifestRevision ?? existing.manifestRevision,
+            modelRevision: response.modelRevision ?? existing.modelRevision,
+            geometryConfigRevision:
+              response.geometryConfigRevision ?? existing.geometryConfigRevision,
+          },
+        };
+      });
+    },
+    []
+  );
+
+  const [devCandidatePreview, setDevCandidatePreview] = useState<
+    (ActiveConfigurationPreviewInfo & { mesh: DecodedModelMesh }) | null
+  >(null);
+  const configPreviewGuardRef = useRef(createConfigurationPreviewGuard());
+
+  // Isolated read-only imported OBJ preview state & GPU lifecycle (ANAT-302C)
+  const [devPreviewSource, setDevPreviewSource] =
+    useState<DeveloperPreviewSource>('procedural');
+  const [devImportedPreview, setDevImportedPreview] =
+    useState<DecodedImportedMeshPreview | null>(null);
+  const [devImportedPreviewLoading, setDevImportedPreviewLoading] = useState(false);
+  const [devImportedPreviewError, setDevImportedPreviewError] = useState<string | null>(
+    null
+  );
+  const [devImportedVisOptions, setDevImportedVisOptions] =
+    useState<ImportedMeshVisualizationOptions>(DEFAULT_IMPORTED_MESH_VIS_OPTIONS);
+  const [devImportedFrameTrigger, setDevImportedFrameTrigger] = useState(0);
+  const importedPreviewGuardRef = useRef(createImportedMeshPreviewGuard());
+
+  const clearDevImportedPreview = useCallback(() => {
+    importedPreviewGuardRef.current.invalidate();
+    setDevPreviewSource('procedural');
+    setDevImportedPreviewLoading(false);
+    setDevImportedPreviewError(null);
+    setDevImportedPreview((prev) => {
+      if (prev) {
+        prev.dispose();
+      }
+      return null;
+    });
+  }, []);
+
+  // Dispose imported OBJ preview cleanly on Developer model switch or unmount
+  useEffect(() => {
+    clearDevImportedPreview();
+  }, [developerModelId, clearDevImportedPreview]);
+
+  useEffect(() => {
+    return () => {
+      importedPreviewGuardRef.current.invalidate();
+      setDevImportedPreview((prev) => {
+        if (prev) {
+          prev.dispose();
+        }
+        return null;
+      });
+    };
+  }, []);
+
+  const handlePreviewImportedAsset = useCallback(
+    async (
+      modelId: string,
+      asset: MeshAssetRecord,
+      existingSummary?: MeshTopologySummaryResponse | null
+    ): Promise<void> => {
+      const handle = importedPreviewGuardRef.current.begin(modelId, asset.assetId);
+      setDevImportedPreviewLoading(true);
+      setDevImportedPreviewError(null);
+      try {
+        const decoded = await loadImportedMeshPreview(modelId, asset.assetId, {
+          existingSummary,
+          originalFilename: asset.originalFilename,
+          signal: handle.signal,
+        });
+        if (
+          handle.signal.aborted ||
+          !importedPreviewGuardRef.current.isCurrent(handle.seq, modelId, asset.assetId)
+        ) {
+          decoded.dispose();
+          return;
+        }
+        setDevImportedPreview((prev) => {
+          if (prev && prev !== decoded) {
+            prev.dispose();
+          }
+          return decoded;
+        });
+        setDevPreviewSource('imported');
+        setDevImportedPreviewLoading(false);
+      } catch (err: unknown) {
+        if (
+          handle.signal.aborted ||
+          !importedPreviewGuardRef.current.isCurrent(handle.seq, modelId, asset.assetId)
+        ) {
+          return;
+        }
+        const msg =
+          err instanceof Error
+            ? err.message
+            : `Failed to preview imported mesh '${asset.assetId}'.`;
+        setDevImportedPreviewError(msg);
+        setDevImportedPreviewLoading(false);
+      }
+    },
+    []
+  );
+
+  const handleSwitchDevPreviewSource = useCallback((source: DeveloperPreviewSource) => {
+    setDevPreviewSource(source);
+  }, []);
+
+  const handleFitImportedMesh = useCallback(() => {
+    setDevImportedFrameTrigger((n) => n + 1);
+  }, []);
+
+  const handleChangeImportedVisOptions = useCallback(
+    (patch: Partial<ImportedMeshVisualizationOptions>) => {
+      setDevImportedVisOptions((prev) => ({ ...prev, ...patch }));
+    },
+    []
+  );
+
+  const [draftValidationReport, setDraftValidationReport] =
+    useState<DraftValidationReport | null>(null);
+  const [draftValidationLoading, setDraftValidationLoading] = useState(false);
+  const [draftValidationError, setDraftValidationError] = useState<string | null>(null);
+  const draftValidationGuardRef = useRef(createDraftAsyncOperationGuard());
+
+  const clearDraftValidation = useCallback(() => {
+    draftValidationGuardRef.current.invalidate();
+    setDraftValidationReport(null);
+    setDraftValidationLoading(false);
+    setDraftValidationError(null);
+  }, []);
+
+  useEffect(() => {
+    clearDraftValidation();
+  }, [developerModelId, clearDraftValidation]);
+
+  const handleValidateDraft = useCallback(
+    async (modelId: string): Promise<DraftValidationReport | null> => {
+      const handle = draftValidationGuardRef.current.begin(modelId);
+      setDraftValidationLoading(true);
+      setDraftValidationError(null);
+      try {
+        const report = await validateModelDraft(modelId, {
+          includeGeometry: true,
+          signal: handle.signal,
+        });
+        if (!draftValidationGuardRef.current.isCurrent(handle.seq, modelId)) {
+          return null;
+        }
+        setDraftValidationReport(report);
+        setDraftValidationLoading(false);
+        return report;
+      } catch (err: unknown) {
+        if (!draftValidationGuardRef.current.isCurrent(handle.seq, modelId)) {
+          return null;
+        }
+        const msg =
+          err instanceof Error
+            ? err.message
+            : `Failed to validate draft '${modelId}'.`;
+        setDraftValidationError(msg);
+        setDraftValidationLoading(false);
+        return null;
+      }
+    },
+    []
+  );
+
+  const clearDevCandidatePreviewForModel = useCallback((targetModelId?: string) => {
+    setDevCandidatePreview((prev) => {
+      if (!prev) return null;
+      if (targetModelId && prev.modelId !== targetModelId) {
+        return prev;
+      }
+      configPreviewGuardRef.current.invalidate();
+      prev.mesh.dispose();
+      return null;
+    });
+  }, []);
+
+  // Reload the latest draft metadata/schema and revision token from the backend after a conflict
+  // or external repair without altering Sculpt Mode or leaking stale preview meshes.
+  const handleReloadDraftMetadata = useCallback(
+    async (modelId: string): Promise<ModelDetail | null> => {
+      clearDevCandidatePreviewForModel(modelId);
+      const handle = developerDetailGuardRef.current.begin(modelId);
+      const [detailRes] = await Promise.allSettled([
+        fetchModelDetail(modelId, handle.signal),
+        refreshModelCatalog(),
+      ]);
+      if (!developerDetailGuardRef.current.isCurrent(handle.seq, modelId)) {
+        return null;
+      }
+      if (detailRes.status === 'rejected') {
+        throw detailRes.reason;
+      }
+      const freshDetail = detailRes.value;
+      setDeveloperDetailsById((prev) => ({
+        ...prev,
+        [modelId]: freshDetail,
+      }));
+      setDeveloperState((prev) =>
+        prev.selectedModelId === modelId ? setDeveloperDirty(prev, false) : prev
+      );
+      return freshDetail;
+    },
+    [clearDevCandidatePreviewForModel, refreshModelCatalog]
+  );
+
+  const clearDevCandidatePreview = useCallback(() => {
+    configPreviewGuardRef.current.invalidate();
+    setDevCandidatePreview((prev) => {
+      if (prev) {
+        prev.mesh.dispose();
+      }
+      return null;
+    });
+  }, []);
+
+  // Dispose any active candidate preview mesh when switching Developer models or unmounting
+  useEffect(() => {
+    clearDevCandidatePreview();
+  }, [developerModelId, clearDevCandidatePreview]);
+
+  useEffect(() => {
+    return () => {
+      configPreviewGuardRef.current.invalidate();
+      setDevCandidatePreview((prev) => {
+        if (prev) {
+          prev.mesh.dispose();
+        }
+        return null;
+      });
+    };
+  }, []);
+
+  const handlePreviewDraftConfiguration = useCallback(
+    async (
+      modelId: string,
+      payload: {
+        expectedModelRevision: string;
+        changes: Record<string, Record<string, unknown>>;
+      }
+    ): Promise<ActiveConfigurationPreviewInfo | null> => {
+      const detail = developerDetailsById[modelId] ?? null;
+      const scope = {
+        modelId,
+        draftId: detail?.draftId ?? null,
+        expectedModelRevision: payload.expectedModelRevision,
+      };
+      const handle = configPreviewGuardRef.current.begin(scope);
+      const visibleComponents =
+        developerState.selectedModelId === modelId &&
+        developerState.visibleComponentIds.length > 0
+          ? [...developerState.visibleComponentIds]
+          : undefined;
+
+      const decoded = await previewDraftConfiguration(
+        modelId,
+        {
+          expectedModelRevision: payload.expectedModelRevision,
+          changes: payload.changes,
+          requestSeq: handle.requestSeq,
+          components: visibleComponents,
+        },
+        handle.signal
+      );
+
+      const accepted = configPreviewGuardRef.current.acceptOrDispose(decoded);
+      if (!accepted) {
+        return null;
+      }
+
+      const nextInfo: ActiveConfigurationPreviewInfo & { mesh: DecodedModelMesh } = {
+        modelId: accepted.modelId,
+        draftId: accepted.draftId,
+        expectedModelRevision: accepted.expectedModelRevision,
+        candidateGeometryConfigRevision: accepted.candidateGeometryConfigRevision,
+        validation: accepted.validation,
+        mesh: accepted.mesh,
+      };
+
+      setDevCandidatePreview((prev) => {
+        if (prev && prev.mesh !== accepted.mesh) {
+          prev.mesh.dispose();
+        }
+        return nextInfo;
+      });
+
+      return {
+        modelId: nextInfo.modelId,
+        draftId: nextInfo.draftId,
+        expectedModelRevision: nextInfo.expectedModelRevision,
+        candidateGeometryConfigRevision: nextInfo.candidateGeometryConfigRevision,
+        validation: nextInfo.validation,
+      };
+    },
+    [developerDetailsById, developerState.selectedModelId, developerState.visibleComponentIds]
+  );
+
+  // Transactionally save bounded numeric anatomical coefficients on a user-defined draft.
+  // Clears any ephemeral candidate preview, refreshes Developer Mode model detail and
+  // catalog revisions (including geometryConfigRevision so Viewport3D mounts the committed
+  // geometry while preserving camera/component visibility/visualization mode), and keeps
+  // Sculpt Mode completely isolated.
+  const handleSaveDraftConfiguration = useCallback(
+    async (
+      modelId: string,
+      payload: UpdateDraftConfigurationRequest
+    ): Promise<UpdateDraftConfigurationResponse> => {
+      const saved = await updateDraftConfiguration(modelId, payload);
+      clearDevCandidatePreviewForModel(modelId);
+      if (saved.noOp) {
+        return saved;
+      }
+      setDeveloperDetailsById((prev) => ({
+        ...prev,
+        [modelId]: saved.model,
+      }));
+      setCatalogState((prev) => ({
+        ...prev,
+        models: prev.models.map((item) =>
+          item.modelId === modelId
+            ? {
+                ...item,
+                updatedAt: saved.updatedAt ?? item.updatedAt,
+                revision: saved.revision ?? item.revision,
+                manifestRevision: saved.manifestRevision ?? item.manifestRevision,
+                modelRevision: saved.modelRevision ?? item.modelRevision,
+                geometryConfigRevision:
+                  saved.geometryConfigRevision ?? item.geometryConfigRevision,
+              }
+            : item
+        ),
+      }));
+      await refreshModelCatalog();
+      return saved;
+    },
+    [clearDevCandidatePreviewForModel, refreshModelCatalog]
   );
 
   const handleChangeParam = useCallback(
@@ -1120,6 +1851,18 @@ export default function App() {
     sculptSelection.error && sculptSelection.error.modelId === activeModelId
       ? sculptSelection.error
       : null;
+  const activeDevImportedPreview =
+    devImportedPreview && devImportedPreview.modelId === developerModelId
+      ? devImportedPreview
+      : null;
+  const devGeometrySelection = getDeveloperGeometrySelection(developerState);
+  const devGeometryPickingEligibility = resolveGeometryPickingEligibility({
+    workspace: activeWorkspace,
+    previewSource: devPreviewSource,
+    selectedModelId: developerModelId,
+    importedAssetPreview: activeDevImportedPreview,
+    selectionScope: devGeometrySelection.scope,
+  });
 
   return (
     <div className="relative h-screen w-screen overflow-hidden bg-[#141518] text-[#eceef2]">
@@ -1131,6 +1874,11 @@ export default function App() {
           selectionError={activeModelSelectionError}
           previewModelId={developerModelId}
           previewModelDetail={developerModelDetail}
+          previewOverrideMesh={
+            devCandidatePreview && devCandidatePreview.modelId === developerModelId
+              ? devCandidatePreview.mesh
+              : null
+          }
           previewSelectionError={developerState.selectionError}
           previewVisibleComponentIds={developerState.visibleComponentIds}
           previewActiveComponentId={developerState.activeComponentId}
@@ -1139,6 +1887,13 @@ export default function App() {
           previewPreserveCameraModelId={devPreserveCameraModelId}
           previewVisualizationMode={developerState.visualizationMode}
           previewShowVertices={developerState.showVertices}
+          previewSource={devPreviewSource}
+          importedAssetPreview={activeDevImportedPreview}
+          importedVisualizationOptions={devImportedVisOptions}
+          importedFrameTrigger={devImportedFrameTrigger}
+          geometrySelection={devGeometrySelection}
+          geometryPickingEnabled={devGeometryPickingEligibility.enabled}
+          onGeometryPickResult={handleDeveloperGeometryPickResult}
           face={face}
           body={body}
           extraValues={extraValues}
@@ -1270,7 +2025,50 @@ export default function App() {
             onSaveDraftMetadata={handleSaveDraftMetadata}
             onSaveDraftParameter={handleSaveDraftParameter}
             onCreateDraftParameter={handleCreateDraftParameter}
+            onDeleteDraftParameter={handleDeleteDraftParameter}
+            onUpdateDraftParameterLifecycle={handleUpdateDraftParameterLifecycle}
+            onFetchParameterDependencies={fetchParameterDependencies}
+            activeConfigurationPreview={
+              devCandidatePreview && devCandidatePreview.modelId === developerModelId
+                ? {
+                    modelId: devCandidatePreview.modelId,
+                    draftId: devCandidatePreview.draftId,
+                    expectedModelRevision: devCandidatePreview.expectedModelRevision,
+                    candidateGeometryConfigRevision:
+                      devCandidatePreview.candidateGeometryConfigRevision,
+                    validation: devCandidatePreview.validation,
+                  }
+                : null
+            }
+            onPreviewDraftConfiguration={handlePreviewDraftConfiguration}
+            onClearDraftConfigurationPreview={clearDevCandidatePreview}
+            onSaveDraftConfiguration={handleSaveDraftConfiguration}
+            onImportMeshAsset={handleImportDraftMeshAsset}
+            onReloadDraftForAssets={handleReloadDraftForAssets}
+            onSemanticRegionCommitted={handleSyncDraftRevisionForRegions}
+            onReloadDraftForRegions={handleReloadDraftForAssets}
+            onGeometryBindingCommitted={handleSyncDraftRevisionForBindings}
+            onReloadDraftForBindings={handleReloadDraftForAssets}
+            previewSource={devPreviewSource}
+            activeImportedPreview={
+              devImportedPreview && devImportedPreview.modelId === developerModelId
+                ? devImportedPreview
+                : null
+            }
+            importedPreviewLoading={devImportedPreviewLoading}
+            importedPreviewError={devImportedPreviewError}
+            importedVisualizationOptions={devImportedVisOptions}
+            onPreviewImportedAsset={handlePreviewImportedAsset}
+            onSwitchPreviewSource={handleSwitchDevPreviewSource}
+            onFitImportedMesh={handleFitImportedMesh}
+            onChangeImportedVisualizationOptions={handleChangeImportedVisOptions}
             onReloadDraftMetadata={handleReloadDraftMetadata}
+            draftValidationReport={draftValidationReport}
+            draftValidationLoading={draftValidationLoading}
+            draftValidationError={draftValidationError}
+            onValidateDraft={handleValidateDraft}
+            onCloseDraft={handleCloseDeveloperDraft}
+            onReopenDraft={handleReopenDeveloperDraft}
             onMetadataDirtyChange={handleDeveloperDirtyChange}
             onToggleComponentVisibility={handleToggleDeveloperComponentVisibility}
             onShowAllComponents={handleShowAllDeveloperComponents}
@@ -1280,6 +2078,11 @@ export default function App() {
             onReframePreview={handleReframeDeveloperPreview}
             onChangeVisualizationMode={handleChangeDeveloperVisualizationMode}
             onToggleShowVertices={handleToggleDeveloperShowVertices}
+            onSelectSection={handleSelectDeveloperSection}
+            onSyncGeometrySelectionScope={handleSyncDeveloperGeometrySelectionScope}
+            onSelectGeometryElementKind={handleSelectDeveloperGeometryElementKind}
+            onClearActiveGeometrySelection={handleClearDeveloperGeometrySelectionKind}
+            onClearAllGeometrySelection={handleClearDeveloperGeometrySelectionAll}
             onUpdateState={setDeveloperState}
           />
         }

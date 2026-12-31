@@ -31,7 +31,11 @@ import json
 import os
 import re
 import shutil
+import stat
+import threading
+import time
 import uuid
+import weakref
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -56,6 +60,126 @@ SAFE_PATH_SEGMENT_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$")
 
 CURRENT_POINTER_FILENAME = "CURRENT"
 REVISIONS_DIRNAME = "revisions"
+ASSETS_DIRNAME = "assets"
+ASSET_BLOBS_REL = Path(ASSETS_DIRNAME) / "blobs" / "sha256"
+ASSET_STAGING_REL = Path(ASSETS_DIRNAME) / ".staging"
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+_WIN_TRANSIENT_SHARING_ERRORS = frozenset({5, 32})  # ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION
+_WIN_ATOMIC_MAX_ATTEMPTS = 8
+_WIN_ATOMIC_BASE_DELAY_S = 0.001
+
+
+class _PathLock:
+    """Weak-referenceable lock wrapper for per-path in-process synchronization."""
+
+    __slots__ = ("lock", "__weakref__")
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+
+
+_PATH_LOCKS_GUARD = threading.Lock()
+_PATH_LOCKS: "weakref.WeakValueDictionary[str, _PathLock]" = weakref.WeakValueDictionary()
+
+
+def _normalize_lock_key(path: Path) -> str:
+    resolved = str(path.resolve(strict=False))
+    return resolved.lower() if os.name == "nt" else resolved
+
+
+def _get_path_lock(path: Path) -> _PathLock:
+    key = _normalize_lock_key(path)
+    with _PATH_LOCKS_GUARD:
+        holder = _PATH_LOCKS.get(key)
+        if holder is None:
+            holder = _PathLock()
+            _PATH_LOCKS[key] = holder
+        return holder
+
+
+def _is_transient_windows_sharing_error(
+    exc: BaseException,
+    target: Path,
+    *,
+    is_write: bool,
+) -> bool:
+    """Return True only for Windows transient sharing contention (WinError 5 / 32).
+
+    Never matches on POSIX, never matches mocked PermissionError without winerror,
+    and never retries writes against genuinely read-only files (missing S_IWRITE).
+    """
+    if os.name != "nt":
+        return False
+    if not isinstance(exc, PermissionError):
+        return False
+    winerror = getattr(exc, "winerror", None)
+    if winerror not in _WIN_TRANSIENT_SHARING_ERRORS:
+        return False
+    if is_write:
+        try:
+            st = os.lstat(target)
+            if not (st.st_mode & stat.S_IWRITE):
+                return False
+        except FileNotFoundError:
+            # Target does not exist yet (e.g. staging dir promotion scanned briefly)
+            return True
+        except OSError:
+            return False
+    return True
+
+
+def _atomic_replace_path(
+    src: Path,
+    dst: Path,
+    *,
+    max_attempts: int = _WIN_ATOMIC_MAX_ATTEMPTS,
+    base_delay_s: float = _WIN_ATOMIC_BASE_DELAY_S,
+) -> None:
+    """Atomically replace `dst` with `src`, synchronizing in-process handles and retrying
+    transient Windows file-sharing errors (WinError 5 / 32) with strict bounded backoff.
+    """
+    holder = _get_path_lock(dst)
+    attempts = max(1, int(max_attempts))
+    for attempt in range(attempts):
+        try:
+            with holder.lock:
+                os.replace(src, dst)
+            return
+        except PermissionError as exc:
+            if (
+                attempt + 1 >= attempts
+                or not _is_transient_windows_sharing_error(exc, dst, is_write=True)
+            ):
+                raise
+            time.sleep(base_delay_s * (2**attempt))
+
+
+def _read_pointer_text(
+    pointer_path: Path,
+    *,
+    max_attempts: int = _WIN_ATOMIC_MAX_ATTEMPTS,
+    base_delay_s: float = _WIN_ATOMIC_BASE_DELAY_S,
+) -> str:
+    """Read a small pointer file while coordinating with in-process atomic replacements
+    and retrying transient Windows sharing contention from cross-process writers.
+    """
+    holder = _get_path_lock(pointer_path)
+    attempts = max(1, int(max_attempts))
+    for attempt in range(attempts):
+        try:
+            with holder.lock:
+                return pointer_path.read_text(encoding="utf-8")
+        except PermissionError as exc:
+            if (
+                attempt + 1 >= attempts
+                or not _is_transient_windows_sharing_error(
+                    exc, pointer_path, is_write=False
+                )
+            ):
+                raise
+            time.sleep(base_delay_s * (2**attempt))
+    raise DraftStorageError("Unable to read draft CURRENT pointer.")
 
 TOP_LEVEL_TRACKED_YAML: Tuple[str, ...] = (
     "manifest.yaml",
@@ -63,9 +187,21 @@ TOP_LEVEL_TRACKED_YAML: Tuple[str, ...] = (
     "anatomy.yaml",
     "profiles.yaml",
     "materials.yaml",
+    "assets.yaml",
+    "semantic_regions.yaml",
+    "geometry_bindings.yaml",
+    "parameter_targets.yaml",
 )
 REQUIRED_MODEL_YAML: frozenset[str] = frozenset({"manifest.yaml", "parameters.yaml"})
-OPTIONAL_TOP_LEVEL_YAML: Tuple[str, ...] = ("anatomy.yaml", "profiles.yaml", "materials.yaml")
+OPTIONAL_TOP_LEVEL_YAML: Tuple[str, ...] = (
+    "anatomy.yaml",
+    "profiles.yaml",
+    "materials.yaml",
+    "assets.yaml",
+    "semantic_regions.yaml",
+    "geometry_bindings.yaml",
+    "parameter_targets.yaml",
+)
 MANIFEST_EXTRA_FILE_FIELDS: Tuple[str, ...] = (
     "files",
     "definitions",
@@ -96,6 +232,10 @@ class UnsafeIdentifierError(DraftStorageError):
 
 class PathEscapeError(DraftStorageError):
     """Raised when a path or symlink escapes the permitted directory boundary."""
+
+
+class AssetIntegrityError(DraftStorageError):
+    """Raised when a committed content-addressed mesh blob is missing, unreadable, or fails SHA-256 verification."""
 
 
 @dataclass(frozen=True)
@@ -251,8 +391,8 @@ def validate_draft_relative_path(
             raise UnsafeIdentifierError(f"Reserved filesystem name '{seg}' is not allowed in '{raw_path}'.")
 
     normalized = "/".join(parts)
-    if normalized == CURRENT_POINTER_FILENAME or parts[0] == REVISIONS_DIRNAME:
-        raise PathEscapeError(f"Internal snapshot path '{normalized}' cannot be modified directly.")
+    if normalized == CURRENT_POINTER_FILENAME or parts[0] in (REVISIONS_DIRNAME, ASSETS_DIRNAME):
+        raise PathEscapeError(f"Internal snapshot or asset path '{normalized}' cannot be modified directly.")
     if not normalized.endswith(".yaml"):
         raise UnsafeIdentifierError(
             f"Unsupported model file '{normalized}': only '.yaml' model-definition files are allowed."
@@ -329,7 +469,7 @@ def collect_tracked_model_files(
     Tracked files:
     - manifest.yaml (required)
     - parameters.yaml (if present)
-    - anatomy.yaml, profiles.yaml, materials.yaml (if present)
+    - anatomy.yaml, profiles.yaml, materials.yaml, assets.yaml, semantic_regions.yaml (if present)
     - Component YAML files & any additional definition YAML files declared by manifest.yaml
     - Built-in model preset YAML files under presets/*.yaml
 
@@ -626,6 +766,60 @@ def assert_path_within_root(
     return resolved_candidate
 
 
+def read_verified_blob_under_root(
+    root_dir: Path,
+    content_sha256: str,
+    *,
+    expected_byte_length: Optional[int] = None,
+) -> bytes:
+    """Read and verify an immutable SHA-256 asset blob strictly confined under `root_dir`.
+
+    Fails closed with `PathEscapeError` on symlinks/escapes and `AssetIntegrityError`
+    on missing, unreadable, wrong-length, or hash-mismatched blobs. Never mutates disk.
+    """
+    if not isinstance(content_sha256, str) or not _SHA256_HEX_RE.match(content_sha256):
+        raise UnsafeIdentifierError("Invalid content_sha256 digest for asset blob lookup.")
+    if os.path.lexists(root_dir) and os.path.islink(root_dir):
+        raise PathEscapeError(f"Symlinks are not allowed for draft root '{root_dir.name}'.")
+    resolved_root = root_dir.resolve(strict=False)
+    candidate = resolved_root / ASSET_BLOBS_REL / content_sha256[:2] / f"{content_sha256}.blob"
+    blob_path = assert_path_within_root(
+        candidate,
+        resolved_root,
+        allow_equal=False,
+        reject_symlinks=True,
+        label=f"asset blob '{content_sha256[:12]}'",
+    )
+    if not os.path.lexists(blob_path):
+        raise AssetIntegrityError(
+            f"Committed asset blob '{content_sha256[:12]}' is missing from draft storage."
+        )
+    if os.path.islink(blob_path) or not blob_path.is_file():
+        raise AssetIntegrityError(
+            f"Committed asset blob '{content_sha256[:12]}' is not a regular file."
+        )
+    try:
+        data = blob_path.read_bytes()
+    except PermissionError:
+        raise
+    except OSError as exc:
+        raise AssetIntegrityError(
+            f"Unable to read committed asset blob '{content_sha256[:12]}': {exc.strerror or 'I/O error'}."
+        ) from exc
+
+    if expected_byte_length is not None and len(data) != expected_byte_length:
+        raise AssetIntegrityError(
+            f"Committed asset blob '{content_sha256[:12]}' byte length mismatch "
+            f"(expected {expected_byte_length}, found {len(data)})."
+        )
+    actual_sha = hashlib.sha256(data).hexdigest()
+    if actual_sha != content_sha256:
+        raise AssetIntegrityError(
+            f"Committed asset blob '{content_sha256[:12]}' failed SHA-256 integrity verification."
+        )
+    return data
+
+
 class DraftStorage:
     """Manages safe directory initialization, discovery, and confinement for user drafts."""
 
@@ -744,7 +938,7 @@ class DraftStorage:
         if not safe_pointer.is_file():
             raise DraftStorageError("Draft CURRENT pointer must be a regular file.")
         try:
-            raw_text = safe_pointer.read_text(encoding="utf-8").strip()
+            raw_text = _read_pointer_text(safe_pointer).strip()
         except PermissionError:
             raise
         except (OSError, UnicodeDecodeError) as exc:
@@ -894,11 +1088,11 @@ class DraftStorage:
         tmp_name = f".{resolved.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
         tmp_path = parent / tmp_name
         try:
-            with tmp_path.open("w", encoding="utf-8") as handle:
+            with tmp_path.open("w", encoding="utf-8", newline="") as handle:
                 handle.write(content)
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.replace(tmp_path, resolved)
+            _atomic_replace_path(tmp_path, resolved)
         except PermissionError:
             try:
                 if tmp_path.exists():
@@ -950,7 +1144,7 @@ class DraftStorage:
                 )
             if final_dir.exists():
                 raise DraftStorageError(f"Draft '{draft_id}' already exists.")
-            os.replace(stage_dir, final_dir)
+            _atomic_replace_path(stage_dir, final_dir)
             self._fsync_directory_best_effort(self._drafts_dir)
             return final_dir
         except Exception:
@@ -1017,7 +1211,7 @@ class DraftStorage:
                 )
 
             # Promote hidden staging dir to immutable snapshot dir (still invisible until CURRENT flips)
-            os.replace(stage_dir, snap_dir)
+            _atomic_replace_path(stage_dir, snap_dir)
             self._fsync_directory_best_effort(revisions_dir)
 
             # Atomically flip CURRENT pointer (atomic on both POSIX and Windows)
@@ -1071,7 +1265,7 @@ class DraftStorage:
         # Clean up legacy flat model files after a draft has migrated to CURRENT + revisions/
         try:
             for child in list(draft_root.iterdir()):
-                if child.name in (CURRENT_POINTER_FILENAME, REVISIONS_DIRNAME):
+                if child.name in (CURRENT_POINTER_FILENAME, REVISIONS_DIRNAME, ASSETS_DIRNAME):
                     continue
                 if child.is_symlink():
                     continue
@@ -1093,6 +1287,165 @@ class DraftStorage:
             "removedStaging": sorted(removed_staging),
             "removedLegacyFiles": sorted(removed_legacy),
         }
+
+    def resolve_draft_blob_path(self, draft_id: str, content_sha256: str) -> Path:
+        """Resolve canonical confined path for a draft's immutable SHA-256 asset blob."""
+        clean_id = validate_safe_identifier(draft_id, "draft_id")
+        if not isinstance(content_sha256, str) or not _SHA256_HEX_RE.match(content_sha256):
+            raise UnsafeIdentifierError("Invalid content_sha256 digest for asset blob lookup.")
+        draft_root = self.resolve_draft_dir(clean_id)
+        candidate = draft_root / ASSET_BLOBS_REL / content_sha256[:2] / f"{content_sha256}.blob"
+        return assert_path_within_root(
+            candidate,
+            draft_root,
+            allow_equal=False,
+            reject_symlinks=True,
+            label=f"asset blob '{content_sha256[:12]}'",
+        )
+
+    def store_draft_blob(
+        self,
+        draft_id: str,
+        content_sha256: str,
+        raw_bytes: bytes,
+    ) -> Tuple[Path, bool]:
+        """Atomically persist immutable content-addressed bytes inside `<draft_root>/assets/blobs/sha256/`.
+
+        - Verifies `sha256(raw_bytes) == content_sha256`.
+        - Enforces confinement and symlink rejection at every path component.
+        - If a blob already exists at the canonical hash path, verifies exact byte equality
+          before reusing it and FAILS CLOSED (`AssetIntegrityError`) on any discrepancy.
+        - Returns ``(blob_path, newly_written)``.
+        """
+        if not isinstance(raw_bytes, (bytes, bytearray)) or len(raw_bytes) == 0:
+            raise DraftStorageError("Asset blob payload must be non-empty bytes.")
+        actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+        if not isinstance(content_sha256, str) or not _SHA256_HEX_RE.match(content_sha256):
+            raise UnsafeIdentifierError("Invalid content_sha256 digest.")
+        if actual_sha != content_sha256:
+            raise AssetIntegrityError("Uploaded asset bytes do not match declared SHA-256 digest.")
+
+        draft_root = self.resolve_draft_dir(draft_id)
+        if not draft_root.is_dir():
+            raise DraftStorageError(f"Draft '{draft_id}' does not exist.")
+
+        target_blob = self.resolve_draft_blob_path(draft_id, content_sha256)
+        shard_dir = target_blob.parent
+        staging_dir = assert_path_within_root(
+            draft_root / ASSET_STAGING_REL,
+            draft_root,
+            allow_equal=False,
+            reject_symlinks=True,
+            label="asset staging directory",
+        )
+
+        # If canonical blob already exists, verify exact byte equality before reuse (fail closed!)
+        if os.path.lexists(target_blob):
+            if os.path.islink(target_blob) or not target_blob.is_file():
+                raise AssetIntegrityError(
+                    f"Existing asset blob path '{content_sha256[:12]}' is not a regular confined file."
+                )
+            try:
+                existing_bytes = target_blob.read_bytes()
+            except PermissionError:
+                raise
+            except OSError as exc:
+                raise AssetIntegrityError(
+                    f"Unable to verify existing asset blob '{content_sha256[:12]}': {exc.strerror or 'I/O error'}."
+                ) from exc
+            existing_sha = hashlib.sha256(existing_bytes).hexdigest()
+            if existing_sha != content_sha256 or existing_bytes != bytes(raw_bytes):
+                raise AssetIntegrityError(
+                    f"Integrity conflict at immutable blob '{content_sha256[:12]}': existing bytes differ from digest."
+                )
+            return target_blob, False
+
+        try:
+            shard_dir.mkdir(parents=True, exist_ok=True)
+            staging_dir.mkdir(parents=True, exist_ok=True)
+        except PermissionError:
+            raise
+        except OSError as exc:
+            raise DraftStorageError(
+                f"Unable to initialize asset storage directory: {exc.strerror or 'I/O error'}."
+            ) from exc
+
+        # Re-check confinement after mkdir
+        assert_path_within_root(
+            shard_dir,
+            draft_root,
+            allow_equal=False,
+            reject_symlinks=True,
+            label="asset shard directory",
+        )
+        tmp_path = assert_path_within_root(
+            staging_dir / f".blob-{content_sha256[:16]}-{os.getpid()}-{uuid.uuid4().hex[:8]}.tmp",
+            staging_dir,
+            allow_equal=False,
+            reject_symlinks=True,
+            label="staged asset blob",
+        )
+
+        try:
+            with tmp_path.open("wb") as handle:
+                handle.write(raw_bytes)
+                handle.flush()
+                os.fsync(handle.fileno())
+            _atomic_replace_path(tmp_path, target_blob)
+            self._fsync_directory_best_effort(shard_dir)
+            return target_blob, True
+        except Exception:
+            try:
+                if tmp_path.exists():
+                    tmp_path.unlink()
+            except OSError:
+                pass
+            raise
+
+    def read_verified_draft_blob(
+        self,
+        draft_id: str,
+        content_sha256: str,
+        *,
+        expected_byte_length: Optional[int] = None,
+    ) -> bytes:
+        """Read an immutable draft asset blob and verify confinement, length, and SHA-256.
+
+        Fails closed with `AssetIntegrityError` if missing, symlinked, or corrupted.
+        Never modifies or auto-repairs committed blob bytes.
+        """
+        draft_root = self.resolve_draft_dir(draft_id)
+        return read_verified_blob_under_root(
+            draft_root,
+            content_sha256,
+            expected_byte_length=expected_byte_length,
+        )
+
+    def cleanup_asset_staging(self, draft_id: str) -> List[str]:
+        """Clean ONLY orphaned temporary files under `<draft_root>/assets/.staging/`.
+
+        NEVER deletes committed blobs under `<draft_root>/assets/blobs/`.
+        """
+        removed: List[str] = []
+        draft_root = self.resolve_draft_dir(draft_id)
+        staging_dir = draft_root / ASSET_STAGING_REL
+        if not os.path.lexists(staging_dir) or os.path.islink(staging_dir) or not staging_dir.is_dir():
+            return removed
+        try:
+            for child in list(staging_dir.iterdir()):
+                if child.is_symlink() or not is_staging_name(child.name):
+                    continue
+                try:
+                    if child.is_dir():
+                        shutil.rmtree(child, ignore_errors=False)
+                    else:
+                        child.unlink()
+                    removed.append(f"{ASSETS_DIRNAME}/.staging/{child.name}")
+                except OSError:
+                    continue
+        except OSError:
+            pass
+        return sorted(removed)
 
     def recover_draft(self, draft_id: str) -> Dict[str, List[str]]:
         """Recover from an interrupted transaction by cleaning orphaned staging and unreferenced snapshots.
@@ -1128,24 +1481,47 @@ class DraftStorage:
                 }
 
             revisions_dir = draft_root / REVISIONS_DIRNAME
-            active_snap_id = self.read_current_snapshot_id(draft_root)
-            if active_snap_id is not None and revisions_dir.is_dir() and not revisions_dir.is_symlink():
+            try:
+                active_snap_id = self.read_current_snapshot_id(draft_root)
+            except DraftStorageError:
+                active_snap_id = None
+                pointer_corrupt = True
+            else:
+                pointer_corrupt = False
+
+            # Only clean superseded revisions when CURRENT is valid AND its active snapshot exists.
+            if (
+                not pointer_corrupt
+                and active_snap_id is not None
+                and revisions_dir.is_dir()
+                and not revisions_dir.is_symlink()
+                and (revisions_dir / active_snap_id).is_dir()
+            ):
                 summary = self._cleanup_superseded_artifacts(
                     draft_root, revisions_dir, active_snap_id=active_snap_id
                 )
                 summary["removedStaging"] = sorted(
-                    set(summary["removedStaging"]) | set(removed_root_staging)
+                    set(summary["removedStaging"])
+                    | set(removed_root_staging)
+                    | set(self.cleanup_asset_staging(clean_id))
                 )
                 return summary
 
-            # Flat draft with interrupted first-time versioning attempt: clean unreferenced revisions/
+            # Missing/corrupt CURRENT or missing active snapshot: NEVER delete committed
+            # snapshots or rewrite CURRENT. Clean only temporary .staging-* / .tmp artifacts.
             removed_revisions: List[str] = []
             removed_staging = list(removed_root_staging)
+            has_root_manifest = (draft_root / "manifest.yaml").is_file()
             if os.path.lexists(revisions_dir) and not revisions_dir.is_symlink() and revisions_dir.is_dir():
                 try:
                     for child in list(revisions_dir.iterdir()):
                         if child.is_symlink():
                             continue
+                        if not is_staging_name(child.name):
+                            # Preserve every non-staging snapshot directory when CURRENT is
+                            # missing, corrupt, or dangling (only allow cleanup on intact flat drafts).
+                            if not has_root_manifest or pointer_corrupt or active_snap_id is not None:
+                                continue
                         try:
                             if child.is_dir():
                                 shutil.rmtree(child, ignore_errors=False)
@@ -1160,9 +1536,10 @@ class DraftStorage:
                 except OSError:
                     pass
 
+            removed_staging.extend(self.cleanup_asset_staging(clean_id))
             return {
                 "removedRevisions": sorted(removed_revisions),
-                "removedStaging": sorted(removed_staging),
+                "removedStaging": sorted(set(removed_staging)),
                 "removedLegacyFiles": [],
             }
 
@@ -1232,7 +1609,11 @@ class DraftStorage:
                     {
                         "modelId": name,
                         "code": "invalid_model",
+                        "recoveryCode": "symlink_escape_detected",
                         "error": f"Refusing to load draft '{name}': symbolic links are not allowed in draft storage.",
+                        "guidance": [
+                            "Remove symbolic links from ANATOMIA_DATA_DIR/models/drafts/ and reload the catalog.",
+                        ],
                         "origin": ORIGIN_USER_DEFINED,
                     }
                 )
@@ -1277,6 +1658,40 @@ class DraftStorage:
             # Probe directory readability, resolve active snapshot if versioned, and check manifest.yaml
             try:
                 list(resolved.iterdir())
+                revisions_dir = resolved / REVISIONS_DIRNAME
+                pointer_path = resolved / CURRENT_POINTER_FILENAME
+                root_manifest = resolved / "manifest.yaml"
+                if (
+                    os.path.lexists(revisions_dir)
+                    and not os.path.islink(revisions_dir)
+                    and revisions_dir.is_dir()
+                    and not os.path.lexists(pointer_path)
+                    and not os.path.lexists(root_manifest)
+                ):
+                    available_snaps = sorted(
+                        c.name
+                        for c in revisions_dir.iterdir()
+                        if c.is_dir() and not c.is_symlink() and not is_staging_name(c.name)
+                    )
+                    errors.append(
+                        {
+                            "modelId": clean_id,
+                            "code": "invalid_model",
+                            "recoveryCode": "missing_current_pointer",
+                            "error": (
+                                f"Draft '{clean_id}' is missing its CURRENT pointer while versioned revisions exist. "
+                                "Anatomia will not automatically select an older snapshot."
+                            ),
+                            "availableSnapshots": available_snaps,
+                            "guidance": [
+                                "Anatomia preserved all files under revisions/ and did not rewrite CURRENT.",
+                                "Inspect revisions/ externally, restore a valid CURRENT pointer if appropriate, then click Reload Latest.",
+                            ],
+                            "origin": ORIGIN_USER_DEFINED,
+                        }
+                    )
+                    continue
+
                 content_dir = self.resolve_draft_content_dir(resolved)
                 manifest_path = content_dir / "manifest.yaml"
                 if os.path.lexists(manifest_path) and os.path.islink(manifest_path):
@@ -1284,7 +1699,11 @@ class DraftStorage:
                         {
                             "modelId": clean_id,
                             "code": "invalid_model",
+                            "recoveryCode": "symlink_escape_detected",
                             "error": f"Draft '{clean_id}' manifest.yaml cannot be a symbolic link.",
+                            "guidance": [
+                                "Replace the symbolic link with a regular manifest.yaml file inside the draft directory and reload.",
+                            ],
                             "origin": ORIGIN_USER_DEFINED,
                         }
                     )
@@ -1294,17 +1713,50 @@ class DraftStorage:
                         {
                             "modelId": clean_id,
                             "code": "invalid_model",
+                            "recoveryCode": "incomplete_snapshot",
                             "error": f"Incomplete draft '{clean_id}': missing manifest.yaml.",
+                            "guidance": [
+                                "Restore the missing manifest.yaml file in the active draft snapshot and reload.",
+                            ],
                             "origin": ORIGIN_USER_DEFINED,
                         }
                     )
                     continue
             except DraftStorageError as exc:
+                err_lower = str(exc).lower()
+                rec_code = (
+                    "missing_snapshot"
+                    if "snapshot" in err_lower and "missing" in err_lower
+                    else "corrupt_current_pointer"
+                    if "current" in err_lower
+                    else "symlink_escape_detected"
+                    if isinstance(exc, PathEscapeError)
+                    else "storage_io_error"
+                )
                 errors.append(
                     {
                         "modelId": clean_id,
                         "code": "invalid_model",
+                        "recoveryCode": rec_code,
                         "error": str(exc),
+                        "guidance": [
+                            "Anatomia did not rewrite CURRENT or delete snapshots.",
+                            "Repair or restore the affected draft directory externally, then click Reload Latest.",
+                        ],
+                        "origin": ORIGIN_USER_DEFINED,
+                    }
+                )
+                continue
+            except PermissionError as exc:
+                errors.append(
+                    {
+                        "modelId": clean_id,
+                        "code": "invalid_model",
+                        "recoveryCode": "permission_denied",
+                        "error": f"Permission denied reading draft '{clean_id}': {exc.strerror or 'access denied'}.",
+                        "guidance": [
+                            "Restore filesystem read permissions on the draft directory and click Reload Latest.",
+                        ],
                         "origin": ORIGIN_USER_DEFINED,
                     }
                 )
@@ -1314,7 +1766,11 @@ class DraftStorage:
                     {
                         "modelId": clean_id,
                         "code": "invalid_model",
+                        "recoveryCode": "storage_io_error",
                         "error": f"Unable to read draft '{clean_id}': {exc}",
+                        "guidance": [
+                            "Verify draft filesystem integrity and click Reload Latest.",
+                        ],
                         "origin": ORIGIN_USER_DEFINED,
                     }
                 )

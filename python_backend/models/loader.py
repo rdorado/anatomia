@@ -6,10 +6,34 @@ import os
 import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
-from ..core.expressions import CompiledMetricGraph, ExpressionError
 from ..core.serialization.yaml_loader import YAMLLoadError, load_yaml_file, load_yaml_string
+from ..schemas.asset_schema import MeshAssetRecord, parse_asset_manifest
+from ..schemas.geometry_binding_schema import (
+    GEOMETRY_BINDING_FILENAME,
+    MAX_GEOMETRY_BINDINGS_FILE_BYTES,
+    GeometryBindingDiagnostic,
+    GeometryBindingDocument,
+    GeometryBindingValidationError,
+    empty_geometry_binding_document,
+    parse_geometry_binding_document,
+)
+from ..schemas.parameter_target_schema import (
+    MAX_PARAMETER_TARGETS_FILE_BYTES,
+    PARAMETER_TARGET_FILENAME,
+    ParameterTargetDiagnostic,
+    ParameterTargetDocument,
+    ParameterTargetValidationError,
+    empty_parameter_target_document,
+    parse_parameter_target_document,
+)
+from ..schemas.semantic_region_schema import (
+    SEMANTIC_REGION_FILENAME,
+    SemanticRegionDocument,
+    empty_semantic_region_document,
+    parse_semantic_region_document,
+)
 from ..schemas.model_schema import (
     DEFAULT_MODEL_STATUS,
     ORIGIN_PACKAGED,
@@ -20,10 +44,15 @@ from ..schemas.model_schema import (
     MigrationSpec,
     ModelDefinition,
     ModelPreset,
+    compute_geometry_config_revision,
     parse_component_descriptor,
     validate_component_graph,
 )
-from ..schemas.parameter_schema import SchemaValidationError, parse_parameter_definitions
+from ..schemas.parameter_schema import (
+    SchemaValidationError,
+    parse_parameter_definitions,
+    validate_parameter_replacements,
+)
 from .draft_storage import (
     DraftStorage,
     DraftStorageError,
@@ -36,6 +65,9 @@ from .draft_storage import (
     validate_model_version,
     validate_safe_identifier,
 )
+
+if TYPE_CHECKING:
+    from .registry import PluginRegistry
 
 
 class ModelNotFoundError(KeyError):
@@ -111,36 +143,15 @@ def _dir_signature(model_dir: Path, *, reject_symlinks: bool = False) -> Tuple[T
     return tuple(items)
 
 
-def _validate_derived_metrics(
-    anatomy: Dict[str, Any],
-    parameter_ids: set[str],
-    source: str,
-) -> None:
-    head_exprs = anatomy.get("derivedHeadMetrics", {})
-    if not isinstance(head_exprs, dict):
-        raise SchemaValidationError(f"{source}: 'derivedHeadMetrics' must be a mapping.")
-    if head_exprs:
-        try:
-            CompiledMetricGraph(head_exprs, allowed_inputs=parameter_ids)
-        except ExpressionError as exc:
-            raise SchemaValidationError(f"{source}: invalid derivedHeadMetrics: {exc}") from exc
-
-    body_exprs = anatomy.get("derivedBodyMetrics", {})
-    if not isinstance(body_exprs, dict):
-        raise SchemaValidationError(f"{source}: 'derivedBodyMetrics' must be a mapping.")
-    if body_exprs:
-        try:
-            CompiledMetricGraph(body_exprs, allowed_inputs=parameter_ids)
-        except ExpressionError as exc:
-            raise SchemaValidationError(f"{source}: invalid derivedBodyMetrics: {exc}") from exc
-
-
 def load_model_definition(
     model_dir: Path,
     *,
     origin: str = ORIGIN_PACKAGED,
     expected_draft_id: Optional[str] = None,
     root_boundary: Optional[Path] = None,
+    registry: Optional["PluginRegistry"] = None,
+    draft_storage: Optional[DraftStorage] = None,
+    blob_root_override: Optional[Path] = None,
 ) -> ModelDefinition:
     if origin not in VALID_MODEL_ORIGINS:
         raise SchemaValidationError(f"Invalid model origin {origin!r}.")
@@ -380,13 +391,14 @@ def load_model_definition(
     # Validate component dependency graph and attachment compatibility at load time
     validate_component_graph(components, str(manifest_path))
 
-    # Validate parameter affectsComponents references
+    # Validate parameter affectsComponents references and lifecycle replacement graph
     for pid, pdef in parameters.items():
         for cid in pdef.affects_components:
             if cid not in components:
                 raise SchemaValidationError(
                     f"{params_path}: parameter '{pid}' affectsComponents references unknown component '{cid}'."
                 )
+    validate_parameter_replacements(parameters, str(params_path))
 
     anatomy_path = _safe_child_file(
         model_dir, "anatomy.yaml", reject_symlinks=reject_symlinks, label="anatomy.yaml"
@@ -394,7 +406,6 @@ def load_model_definition(
     anatomy = load_yaml_file(anatomy_path) if anatomy_path.exists() else {}
     if not isinstance(anatomy, dict):
         raise SchemaValidationError(f"{anatomy_path}: anatomy must be a mapping.")
-    _validate_derived_metrics(anatomy, set(parameters.keys()), str(anatomy_path))
 
     profiles_path = _safe_child_file(
         model_dir, "profiles.yaml", reject_symlinks=reject_symlinks, label="profiles.yaml"
@@ -409,6 +420,153 @@ def load_model_definition(
     materials = load_yaml_file(materials_path) if materials_path.exists() else {}
     if not isinstance(materials, dict):
         raise SchemaValidationError(f"{materials_path}: materials must be a mapping.")
+
+    assets_path = _safe_child_file(
+        model_dir, "assets.yaml", reject_symlinks=reject_symlinks, label="assets.yaml"
+    )
+    assets: Dict[str, MeshAssetRecord] = {}
+    if assets_path.exists():
+        assets = parse_asset_manifest(load_yaml_file(assets_path), str(assets_path))
+
+    semantic_regions_path = _safe_child_file(
+        model_dir,
+        SEMANTIC_REGION_FILENAME,
+        reject_symlinks=reject_symlinks,
+        label=SEMANTIC_REGION_FILENAME,
+    )
+    semantic_regions: SemanticRegionDocument = empty_semantic_region_document()
+    if semantic_regions_path.exists():
+        semantic_regions = parse_semantic_region_document(
+            load_yaml_file(semantic_regions_path),
+            source=str(semantic_regions_path),
+        )
+
+    geometry_bindings_path = _safe_child_file(
+        model_dir,
+        GEOMETRY_BINDING_FILENAME,
+        reject_symlinks=reject_symlinks,
+        label=GEOMETRY_BINDING_FILENAME,
+    )
+    geometry_bindings: GeometryBindingDocument = empty_geometry_binding_document()
+    if geometry_bindings_path.exists():
+        try:
+            binding_size = geometry_bindings_path.stat().st_size
+        except OSError as exc:
+            raise SchemaValidationError(
+                f"{geometry_bindings_path}: failed to stat {GEOMETRY_BINDING_FILENAME}: {exc}"
+            ) from exc
+        if binding_size > MAX_GEOMETRY_BINDINGS_FILE_BYTES:
+            raise GeometryBindingValidationError(
+                f"{GEOMETRY_BINDING_FILENAME}: document size ({binding_size} bytes) exceeds "
+                f"maximum allowed limit ({MAX_GEOMETRY_BINDINGS_FILE_BYTES} bytes).",
+                diagnostics=(
+                    GeometryBindingDiagnostic(
+                        severity="error",
+                        code="binding_document_size_exceeded",
+                        path="",
+                        message=(
+                            f"Geometry binding document size ({binding_size} bytes) exceeds "
+                            f"maximum allowed limit ({MAX_GEOMETRY_BINDINGS_FILE_BYTES} bytes)."
+                        ),
+                    ),
+                ),
+            )
+        try:
+            binding_bytes = geometry_bindings_path.read_bytes()
+        except OSError as exc:
+            raise SchemaValidationError(
+                f"{geometry_bindings_path}: failed to read {GEOMETRY_BINDING_FILENAME}: {exc}"
+            ) from exc
+        if len(binding_bytes) > MAX_GEOMETRY_BINDINGS_FILE_BYTES:
+            raise GeometryBindingValidationError(
+                f"{GEOMETRY_BINDING_FILENAME}: document size ({len(binding_bytes)} bytes) exceeds "
+                f"maximum allowed limit ({MAX_GEOMETRY_BINDINGS_FILE_BYTES} bytes).",
+                diagnostics=(
+                    GeometryBindingDiagnostic(
+                        severity="error",
+                        code="binding_document_size_exceeded",
+                        path="",
+                        message=(
+                            f"Geometry binding document size ({len(binding_bytes)} bytes) exceeds "
+                            f"maximum allowed limit ({MAX_GEOMETRY_BINDINGS_FILE_BYTES} bytes)."
+                        ),
+                    ),
+                ),
+            )
+        try:
+            binding_text = binding_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise YAMLLoadError(
+                f"{geometry_bindings_path}: {GEOMETRY_BINDING_FILENAME} must be valid UTF-8."
+            ) from exc
+        geometry_bindings = parse_geometry_binding_document(
+            load_yaml_string(binding_text, source=str(geometry_bindings_path)),
+            source=str(geometry_bindings_path),
+        )
+
+    # Load optional persistent parameter-to-binding targets (`parameter_targets.yaml`, ANAT-306A)
+    parameter_targets_path = _safe_child_file(
+        model_dir,
+        PARAMETER_TARGET_FILENAME,
+        reject_symlinks=reject_symlinks,
+        label=PARAMETER_TARGET_FILENAME,
+    )
+    parameter_targets: ParameterTargetDocument = empty_parameter_target_document()
+    if parameter_targets_path.exists():
+        try:
+            target_size = parameter_targets_path.stat().st_size
+        except OSError as exc:
+            raise YAMLLoadError(
+                f"{parameter_targets_path}: failed to stat {PARAMETER_TARGET_FILENAME}: {exc}"
+            ) from exc
+        if target_size > MAX_PARAMETER_TARGETS_FILE_BYTES:
+            raise ParameterTargetValidationError(
+                f"{PARAMETER_TARGET_FILENAME}: document size ({target_size} bytes) exceeds "
+                f"maximum allowed limit ({MAX_PARAMETER_TARGETS_FILE_BYTES} bytes).",
+                [
+                    ParameterTargetDiagnostic(
+                        severity="error",
+                        code="target_document_size_exceeded",
+                        path="",
+                        message=(
+                            f"Document size ({target_size} bytes) exceeds "
+                            f"maximum allowed limit ({MAX_PARAMETER_TARGETS_FILE_BYTES} bytes)."
+                        ),
+                    )
+                ],
+            )
+        try:
+            target_bytes = parameter_targets_path.read_bytes()
+        except OSError as exc:
+            raise YAMLLoadError(
+                f"{parameter_targets_path}: failed to read {PARAMETER_TARGET_FILENAME}: {exc}"
+            ) from exc
+        if len(target_bytes) > MAX_PARAMETER_TARGETS_FILE_BYTES:
+            raise ParameterTargetValidationError(
+                f"{PARAMETER_TARGET_FILENAME}: document size ({len(target_bytes)} bytes) exceeds "
+                f"maximum allowed limit ({MAX_PARAMETER_TARGETS_FILE_BYTES} bytes).",
+                [
+                    ParameterTargetDiagnostic(
+                        severity="error",
+                        code="target_document_size_exceeded",
+                        path="",
+                        message=(
+                            f"Document size ({len(target_bytes)} bytes) exceeds "
+                            f"maximum allowed limit ({MAX_PARAMETER_TARGETS_FILE_BYTES} bytes)."
+                        ),
+                    )
+                ],
+            )
+        try:
+            target_text = target_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise YAMLLoadError(
+                f"{parameter_targets_path}: {PARAMETER_TARGET_FILENAME} must be valid UTF-8."
+            ) from exc
+        parameter_targets = parse_parameter_target_document(
+            load_yaml_string(target_text, source=str(parameter_targets_path)),
+            source=str(parameter_targets_path),
+        )
 
     # Load packaged/draft sparse presets safely
     presets: List[ModelPreset] = []
@@ -482,7 +640,7 @@ def load_model_definition(
     except DraftStorageError as exc:
         raise SchemaValidationError(f"{model_dir}: {exc}") from exc
 
-    return ModelDefinition(
+    model_def = ModelDefinition(
         schema_version=manifest["schema_version"].strip(),
         model_id=model_id,
         model_version=model_version,
@@ -517,7 +675,41 @@ def load_model_definition(
         revision=manifest_revision,
         manifest_revision=manifest_revision,
         model_revision=model_revision,
+        assets=assets,
+        semantic_regions=semantic_regions,
+        geometry_bindings=geometry_bindings,
+        parameter_targets=parameter_targets,
     )
+    object.__setattr__(
+        model_def,
+        "geometry_config_revision",
+        compute_geometry_config_revision(model_def),
+    )
+
+    # Validate plugin-declared (or fallback) derived metric expressions, profiles,
+    # cross-document geometry bindings, and parameter-to-binding targets.
+    from ..services.expression_validator import validate_model_expressions
+    from ..services.geometry_binding_service import validate_model_geometry_bindings
+    from ..services.parameter_target_service import validate_model_parameter_targets
+    from ..services.profile_validator import validate_model_profiles
+
+    validate_model_expressions(model_def, registry=registry, source=str(anatomy_path))
+    validate_model_profiles(model_def, registry=registry, source=str(profiles_path))
+    validate_model_geometry_bindings(
+        model_def,
+        draft_storage=draft_storage,
+        blob_root_override=blob_root_override,
+        raise_on_error=True,
+    )
+    validate_model_parameter_targets(
+        model_def,
+        registry=registry,
+        draft_storage=draft_storage,
+        blob_root_override=blob_root_override,
+        validate_bindings=False,
+        raise_on_error=True,
+    )
+    return model_def
 
 
 class ModelLoader:
@@ -528,9 +720,11 @@ class ModelLoader:
         models_root: Union[str, Path],
         *,
         draft_storage: Optional[DraftStorage] = None,
+        registry: Optional["PluginRegistry"] = None,
     ) -> None:
         self._root = Path(models_root).resolve()
         self._draft_storage = draft_storage
+        self._registry = registry
         self._lock = threading.Lock()
         self._cache: Dict[Tuple[str, str], Tuple[Tuple[Tuple[str, int, int], ...], ModelDefinition]] = {}
 
@@ -625,6 +819,8 @@ class ModelLoader:
                     origin=entry.origin,
                     expected_draft_id=expected_draft_id,
                     root_boundary=root_boundary,
+                    registry=self._registry,
+                    draft_storage=self._draft_storage,
                 )
             except (FileNotFoundError, OSError, SchemaValidationError, DraftStorageError):
                 if is_draft and self._draft_storage is not None and attempt < 2:
@@ -668,8 +864,9 @@ class ModelLoader:
             draft_root = self._draft_storage.resolve_draft_dir(clean_id)
             if draft_root.is_dir():
                 for attempt in range(3):
-                    content_dir = self._draft_storage.resolve_draft_content_dir(draft_root)
+                    content_dir: Optional[Path] = None
                     try:
+                        content_dir = self._draft_storage.resolve_draft_content_dir(draft_root)
                         return self.load_entry(
                             DiscoveredModelEntry(
                                 identifier=clean_id,
@@ -684,7 +881,7 @@ class ModelLoader:
                                 latest_dir = self._draft_storage.resolve_draft_content_dir(draft_root)
                             except (OSError, DraftStorageError):
                                 latest_dir = content_dir
-                            if latest_dir != content_dir:
+                            if content_dir is None or latest_dir != content_dir:
                                 continue
                         raise
 
@@ -692,6 +889,7 @@ class ModelLoader:
             for draft_id, candidate_dir in draft_entries:
                 loaded: Optional[ModelDefinition] = None
                 current_dir = candidate_dir
+                last_exc: Optional[Exception] = None
                 for attempt in range(3):
                     try:
                         loaded = self.load_entry(
@@ -702,8 +900,10 @@ class ModelLoader:
                             ),
                             force_reload=force_reload,
                         )
+                        last_exc = None
                         break
-                    except Exception:
+                    except Exception as exc:
+                        last_exc = exc
                         if attempt < 2:
                             try:
                                 d_root = self._draft_storage.resolve_draft_dir(draft_id)
@@ -716,6 +916,23 @@ class ModelLoader:
                         break
                 if loaded is not None and loaded.model_id == clean_id:
                     return loaded
+                if last_exc is not None:
+                    # If this failing draft's manifest explicitly declares `model_id == clean_id`,
+                    # surface its real validation error instead of masking it as ModelNotFoundError.
+                    try:
+                        mpath = _safe_child_file(
+                            current_dir,
+                            "manifest.yaml",
+                            reject_symlinks=True,
+                            label="manifest.yaml",
+                        )
+                        if mpath.is_file():
+                            raw_m = load_yaml_file(mpath)
+                            if isinstance(raw_m, dict) and raw_m.get("model_id") == clean_id:
+                                raise last_exc
+                    except Exception as peek_exc:
+                        if peek_exc is last_exc:
+                            raise
 
         raise ModelNotFoundError(clean_id, self.list_model_ids())
 

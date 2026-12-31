@@ -4,13 +4,16 @@ import {
   type ComponentDescriptorSchema,
   type CreateDraftParameterDefinition,
   type CreateDraftParameterRequest,
+  type DeleteDraftParameterRequest,
   type ModelCatalogError,
   type ModelDetail,
   type ModelParameterValue,
   type ModelSummary,
+  type ParameterDependencyReport,
   type ParameterOption,
   type ParameterSchema,
   type UpdateDraftParameterChanges,
+  type UpdateDraftParameterLifecycleRequest,
   type UpdateDraftParameterRequest,
 } from '../../api/backendClient';
 import type { ModelSelectionError } from '../modelSelectionState';
@@ -703,14 +706,32 @@ export function isParameterDuplicateIdError(
   );
 }
 
-export function isParameterRevisionConflictError(
+const DELETION_BLOCKED_ERROR_CODES: ReadonlySet<string> = new Set([
+  'bound_parameter_protected',
+  'parameter_has_dependencies',
+  'deletion_blocked_caution',
+  'deletion_blocked',
+  'incomplete_dependency_analysis',
+]);
+
+export function isParameterDeletionBlockedError(
   err: unknown
 ): err is DraftParameterApiError {
   return (
     err instanceof DraftParameterApiError &&
-    err.code !== 'duplicate_parameter_id' &&
-    (err.code === 'revision_conflict' || err.status === 409)
+    err.status === 409 &&
+    typeof err.code === 'string' &&
+    DELETION_BLOCKED_ERROR_CODES.has(err.code)
   );
+}
+
+export function isParameterRevisionConflictError(
+  err: unknown
+): err is DraftParameterApiError {
+  if (!(err instanceof DraftParameterApiError)) return false;
+  if (err.code === 'revision_conflict') return true;
+  if (err.status === 409 && !err.code) return true;
+  return false;
 }
 
 export function createDraftParameterConflict(
@@ -1510,6 +1531,280 @@ export function createDraftParameterSubmissionGuard(): DraftParameterSubmissionG
   };
 }
 
+export interface ParameterDependencyLoadState {
+  status: 'idle' | 'loading' | 'loaded' | 'error';
+  report: ParameterDependencyReport | null;
+  error: string | null;
+}
+
+export interface ParameterDeletionUiState {
+  visible: boolean;
+  enabled: boolean;
+  safetyStatus:
+    | 'potentially_safe'
+    | 'caution'
+    | 'blocked'
+    | 'loading'
+    | 'error'
+    | 'unavailable';
+  reason: string | null;
+  reasons: string[];
+}
+
+export interface DraftParameterDeleteConflict {
+  message: string;
+  parameterId: string;
+  currentModelRevision: string | null;
+  currentMetadata: ModelSummary | null;
+  currentParameter: ParameterSchema | null;
+}
+
+export function buildDeleteDraftParameterPayload(
+  expectedModelRevision: string | null | undefined
+): DeleteDraftParameterRequest {
+  const revision =
+    typeof expectedModelRevision === 'string' ? expectedModelRevision.trim() : '';
+  if (!revision) {
+    throw new Error(
+      'Model revision token is missing. Reload the draft before deleting a parameter.'
+    );
+  }
+  return {
+    expectedModelRevision: revision,
+  };
+}
+
+export function createDraftParameterDeleteConflict(
+  err: DraftParameterApiError,
+  parameterId: string
+): DraftParameterDeleteConflict {
+  const currentMetadata = err.currentMetadata ?? null;
+  const currentModelRevision =
+    (typeof err.currentModelRevision === 'string' && err.currentModelRevision.trim()
+      ? err.currentModelRevision.trim()
+      : null) ??
+    (typeof err.currentRevision === 'string' && err.currentRevision.trim()
+      ? err.currentRevision.trim()
+      : null) ??
+    (typeof currentMetadata?.modelRevision === 'string' &&
+    currentMetadata.modelRevision.trim()
+      ? currentMetadata.modelRevision.trim()
+      : null);
+
+  return {
+    message:
+      err.message ||
+      'Draft was modified since you loaded it. Reload the latest draft and re-check dependencies before deleting.',
+    parameterId,
+    currentModelRevision,
+    currentMetadata,
+    currentParameter: err.currentParameter ?? null,
+  };
+}
+
+export function evaluateParameterDeletionUiState(
+  editable: boolean,
+  param: ParameterSchema | null | undefined,
+  depState: ParameterDependencyLoadState,
+  busy: boolean,
+  loadedModelRevision?: string | null
+): ParameterDeletionUiState {
+  if (!editable || !param) {
+    return {
+      visible: false,
+      enabled: false,
+      safetyStatus: 'unavailable',
+      reason: null,
+      reasons: [],
+    };
+  }
+
+  if (depState.status === 'idle' || depState.status === 'loading') {
+    return {
+      visible: true,
+      enabled: false,
+      safetyStatus: 'loading',
+      reason: 'Analyzing parameter dependencies before enabling deletion…',
+      reasons: [],
+    };
+  }
+
+  if (depState.status === 'error' || !depState.report) {
+    const errMsg =
+      depState.error ||
+      'Dependency analysis could not be completed. Deletion is disabled.';
+    return {
+      visible: true,
+      enabled: false,
+      safetyStatus: 'error',
+      reason: errMsg,
+      reasons: [errMsg],
+    };
+  }
+
+  const report = depState.report;
+  const safety = report.deletionSafety;
+  const blockingMessages = (safety.blockingReasons ?? []).map((r) => r.message);
+  const warningMessages = (safety.warnings ?? []).map((w) => w.message);
+  const incompleteMessages = (report.incompleteSources ?? []).map((s) => s.message);
+
+  if (report.analysisComplete === false || incompleteMessages.length > 0) {
+    const reasons =
+      blockingMessages.length > 0 ? blockingMessages : incompleteMessages;
+    return {
+      visible: true,
+      enabled: false,
+      safetyStatus: 'blocked',
+      reason:
+        reasons[0] ??
+        'Dependency analysis is incomplete. Deletion is blocked until all sources can be inspected.',
+      reasons,
+    };
+  }
+
+  if (param.bindingStatus !== 'unbound' || report.bindingStatus !== 'unbound') {
+    const msg =
+      blockingMessages[0] ??
+      `Parameter '${param.id}' is bound to procedural geometry and cannot be deleted.`;
+    return {
+      visible: true,
+      enabled: false,
+      safetyStatus: 'blocked',
+      reason: msg,
+      reasons: blockingMessages.length > 0 ? blockingMessages : [msg],
+    };
+  }
+
+  if (safety.safetyStatus === 'blocked' || blockingMessages.length > 0) {
+    const msg =
+      blockingMessages[0] ??
+      `Parameter '${param.id}' has blocking dependencies and cannot be deleted.`;
+    return {
+      visible: true,
+      enabled: false,
+      safetyStatus: 'blocked',
+      reason: msg,
+      reasons: blockingMessages.length > 0 ? blockingMessages : [msg],
+    };
+  }
+
+  if (safety.safetyStatus === 'caution' || warningMessages.length > 0) {
+    const msg =
+      warningMessages[0] ??
+      `Parameter '${param.id}' is classified as caution and cannot be deleted.`;
+    return {
+      visible: true,
+      enabled: false,
+      safetyStatus: 'caution',
+      reason: msg,
+      reasons: warningMessages.length > 0 ? warningMessages : [msg],
+    };
+  }
+
+  if ((report.counts?.totalReferences ?? 0) > 0) {
+    const msg = `Parameter '${param.id}' still has ${report.counts.totalReferences} reference(s) and cannot be deleted.`;
+    return {
+      visible: true,
+      enabled: false,
+      safetyStatus: 'blocked',
+      reason: msg,
+      reasons: [msg],
+    };
+  }
+
+  if (
+    safety.safetyStatus !== 'potentially_safe' ||
+    !safety.potentiallySafeToDelete ||
+    safety.deletable === false
+  ) {
+    const msg = `Parameter '${param.id}' did not pass deletion safety checks.`;
+    return {
+      visible: true,
+      enabled: false,
+      safetyStatus: 'blocked',
+      reason: msg,
+      reasons: [msg],
+    };
+  }
+
+  if (!loadedModelRevision || !loadedModelRevision.trim()) {
+    const msg = 'Model revision token is unavailable. Reload the draft before deleting.';
+    return {
+      visible: true,
+      enabled: false,
+      safetyStatus: 'unavailable',
+      reason: msg,
+      reasons: [msg],
+    };
+  }
+
+  return {
+    visible: true,
+    enabled: !busy,
+    safetyStatus: 'potentially_safe',
+    reason: null,
+    reasons: [],
+  };
+}
+
+/**
+ * Reconciles category and parameter selection cleanly after deleting a parameter.
+ * Prefers another parameter in the same category when available, falls back to
+ * any remaining parameter in another category, and returns `null` for 0-parameter models.
+ */
+export function reconcileSelectionAfterParameterDeletion(
+  nextDetail: ModelDetail | null | undefined,
+  deletedParameterId: string,
+  preferredCategoryId?: string | null
+): { categoryId: string | null; parameterId: string | null } {
+  if (!nextDetail) {
+    return { categoryId: null, parameterId: null };
+  }
+  const categories = getSortedParameterCategories(nextDetail);
+  const remaining = (Array.isArray(nextDetail.parameters) ? nextDetail.parameters : []).filter(
+    (p) => p.id !== deletedParameterId
+  );
+
+  if (remaining.length === 0) {
+    return {
+      categoryId:
+        preferredCategoryId && categories.some((c) => c.id === preferredCategoryId)
+          ? preferredCategoryId
+          : categories[0]?.id ?? null,
+      parameterId: null,
+    };
+  }
+
+  if (preferredCategoryId && categories.some((c) => c.id === preferredCategoryId)) {
+    const inPreferred = getParametersForCategory(nextDetail, preferredCategoryId).filter(
+      (p) => p.id !== deletedParameterId
+    );
+    if (inPreferred.length > 0) {
+      return {
+        categoryId: preferredCategoryId,
+        parameterId: inPreferred[0].id,
+      };
+    }
+  }
+
+  for (const cat of categories) {
+    const inCat = getParametersForCategory(nextDetail, cat.id).filter(
+      (p) => p.id !== deletedParameterId
+    );
+    if (inCat.length > 0) {
+      return {
+        categoryId: cat.id,
+        parameterId: inCat[0].id,
+      };
+    }
+  }
+
+  return {
+    categoryId: remaining[0].category ?? null,
+    parameterId: remaining[0].id,
+  };
+}
+
 /**
  * Determines whether updating a parameter definition affects Developer Mode's
  * 3D preview output for the currently generated components.
@@ -1563,6 +1858,16 @@ export function doesParameterSchemaChangeAffectPreview(
   if (!previousDetail || !nextDetail) return true;
   if (previousDetail.modelId !== nextDetail.modelId) return true;
 
+  if (
+    typeof previousDetail.geometryConfigRevision === 'string' &&
+    previousDetail.geometryConfigRevision.trim().length > 0 &&
+    typeof nextDetail.geometryConfigRevision === 'string' &&
+    nextDetail.geometryConfigRevision.trim().length > 0 &&
+    previousDetail.geometryConfigRevision !== nextDetail.geometryConfigRevision
+  ) {
+    return true;
+  }
+
   const prevById = new Map(previousDetail.parameters.map((p) => [p.id, p]));
   const nextById = new Map(nextDetail.parameters.map((p) => [p.id, p]));
 
@@ -1589,4 +1894,450 @@ export function doesParameterSchemaChangeAffectPreview(
   }
 
   return false;
+}
+
+// ============================================================================
+// Parameter Lifecycle (Deprecation & Replacement) Helpers — ANAT-224D.3C
+// ============================================================================
+
+export interface DraftParameterLifecycleValues {
+  deprecated: boolean;
+  replacementParameter: string | null;
+}
+
+export interface DraftParameterLifecycleFieldErrors {
+  deprecated?: string;
+  replacementParameter?: string;
+}
+
+export interface DraftParameterLifecycleValidationResult {
+  valid: boolean;
+  normalized: DraftParameterLifecycleValues;
+  fieldErrors: DraftParameterLifecycleFieldErrors;
+  summaryError: string | null;
+}
+
+export interface DraftParameterLifecycleConflict {
+  message: string;
+  currentModelRevision: string | null;
+  currentMetadata: ModelSummary | null;
+  currentParameter: ParameterSchema | null;
+  localValues: DraftParameterLifecycleValues;
+}
+
+export interface ReplacementParameterCandidate {
+  parameter: ParameterSchema;
+  compatible: boolean;
+  reason: string | null;
+}
+
+export function isParameterDeprecated(
+  param: Pick<ParameterSchema, 'deprecated'> | null | undefined
+): boolean {
+  return Boolean(param?.deprecated);
+}
+
+export function extractParameterLifecycleValues(
+  param: Pick<ParameterSchema, 'deprecated' | 'replacementParameter'>
+): DraftParameterLifecycleValues {
+  const deprecated = Boolean(param.deprecated);
+  const rawReplacement =
+    typeof param.replacementParameter === 'string' && param.replacementParameter.trim().length > 0
+      ? param.replacementParameter.trim()
+      : null;
+  return {
+    deprecated,
+    replacementParameter: deprecated ? rawReplacement : null,
+  };
+}
+
+export function applyDeprecatedToggle(
+  values: DraftParameterLifecycleValues,
+  nextDeprecated: boolean
+): DraftParameterLifecycleValues {
+  if (!nextDeprecated) {
+    return {
+      deprecated: false,
+      replacementParameter: null,
+    };
+  }
+  return {
+    deprecated: true,
+    replacementParameter: values.replacementParameter ?? null,
+  };
+}
+
+export function hasDraftParameterLifecycleChanges(
+  param: Pick<ParameterSchema, 'deprecated' | 'replacementParameter'>,
+  values: DraftParameterLifecycleValues
+): boolean {
+  const baseline = extractParameterLifecycleValues(param);
+  const normalizedReplacement =
+    values.deprecated &&
+    typeof values.replacementParameter === 'string' &&
+    values.replacementParameter.trim().length > 0
+      ? values.replacementParameter.trim()
+      : null;
+  return (
+    Boolean(values.deprecated) !== baseline.deprecated ||
+    normalizedReplacement !== baseline.replacementParameter
+  );
+}
+
+function getEffectiveVectorDimension(param: ParameterSchema): number {
+  if (typeof param.vectorSize === 'number' && Number.isFinite(param.vectorSize) && param.vectorSize > 0) {
+    return Math.floor(param.vectorSize);
+  }
+  if (Array.isArray(param.default)) {
+    return param.default.length;
+  }
+  return 0;
+}
+
+export function checkReplacementCompatibility(
+  sourceParam: ParameterSchema,
+  targetParam: ParameterSchema
+): { compatible: boolean; reason: string | null } {
+  if (sourceParam.id === targetParam.id) {
+    return {
+      compatible: false,
+      reason: `Parameter '${sourceParam.id}' cannot reference itself as a replacement.`,
+    };
+  }
+
+  if (sourceParam.type !== targetParam.type) {
+    return {
+      compatible: false,
+      reason: `Incompatible type: '${sourceParam.type}' cannot be replaced by '${targetParam.type}'.`,
+    };
+  }
+
+  if (sourceParam.type === 'vector') {
+    const srcDim = getEffectiveVectorDimension(sourceParam);
+    const tgtDim = getEffectiveVectorDimension(targetParam);
+    if (srcDim <= 0 || tgtDim <= 0 || srcDim !== tgtDim) {
+      return {
+        compatible: false,
+        reason: `Vector dimension mismatch: ${srcDim}D cannot be replaced by ${tgtDim}D.`,
+      };
+    }
+  } else if (sourceParam.type === 'enum') {
+    const srcValues = new Set(
+      (sourceParam.options ?? [])
+        .map((opt) => opt?.value)
+        .filter((v): v is string => typeof v === 'string' && v.length > 0)
+    );
+    const tgtValues = new Set(
+      (targetParam.options ?? [])
+        .map((opt) => opt?.value)
+        .filter((v): v is string => typeof v === 'string' && v.length > 0)
+    );
+    if (srcValues.size === 0 || tgtValues.size === 0) {
+      return {
+        compatible: false,
+        reason: 'Enum option compatibility cannot be established without declared options.',
+      };
+    }
+    const missing = [...srcValues].filter((v) => !tgtValues.has(v)).sort();
+    if (missing.length > 0) {
+      return {
+        compatible: false,
+        reason: `Target enum is missing option value(s): ${missing.join(', ')}.`,
+      };
+    }
+  }
+
+  return { compatible: true, reason: null };
+}
+
+function validateHypotheticalReplacementGraph(
+  sourceParam: ParameterSchema,
+  candidateDeprecated: boolean,
+  candidateReplacement: string | null,
+  allParameters: readonly ParameterSchema[]
+): {
+  valid: boolean;
+  fieldErrors: DraftParameterLifecycleFieldErrors;
+  summaryError: string | null;
+} {
+  const byId = new Map<string, ParameterSchema>();
+  for (const p of allParameters) {
+    byId.set(p.id, p);
+  }
+  byId.set(sourceParam.id, {
+    ...sourceParam,
+    deprecated: candidateDeprecated,
+    replacementParameter: candidateReplacement,
+  });
+
+  if (candidateReplacement !== null) {
+    if (!candidateDeprecated) {
+      const msg = `Cannot set replacementParameter '${candidateReplacement}' while deprecated is false.`;
+      return {
+        valid: false,
+        fieldErrors: { replacementParameter: msg },
+        summaryError: msg,
+      };
+    }
+    if (!PARAM_ID_RE.test(candidateReplacement)) {
+      const msg = `Replacement parameter identifier '${candidateReplacement}' is invalid.`;
+      return {
+        valid: false,
+        fieldErrors: { replacementParameter: msg },
+        summaryError: msg,
+      };
+    }
+    if (candidateReplacement === sourceParam.id) {
+      const msg = `Parameter '${sourceParam.id}' cannot reference itself as replacementParameter.`;
+      return {
+        valid: false,
+        fieldErrors: { replacementParameter: msg },
+        summaryError: msg,
+      };
+    }
+    const targetParam = byId.get(candidateReplacement);
+    if (!targetParam) {
+      const msg = `Replacement parameter '${candidateReplacement}' does not exist in this model.`;
+      return {
+        valid: false,
+        fieldErrors: { replacementParameter: msg },
+        summaryError: msg,
+      };
+    }
+    const compat = checkReplacementCompatibility(sourceParam, targetParam);
+    if (!compat.compatible) {
+      const msg = compat.reason ?? 'Selected replacement parameter is incompatible.';
+      return {
+        valid: false,
+        fieldErrors: { replacementParameter: msg },
+        summaryError: msg,
+      };
+    }
+  }
+
+  // Build adjacency map matching backend validate_parameter_replacements()
+  const adj = new Map<string, string | null>();
+  for (const [pid, pdef] of byId.entries()) {
+    const repl =
+      typeof pdef.replacementParameter === 'string' && pdef.replacementParameter.trim().length > 0
+        ? pdef.replacementParameter.trim()
+        : null;
+    adj.set(pid, repl);
+  }
+
+  // Iterative 3-color traversal (0 = unvisited, 1 = visiting, 2 = verified)
+  const sortedIds = [...byId.keys()].sort();
+  const state = new Map<string, number>();
+
+  for (const start of sortedIds) {
+    if (!adj.get(start) || state.get(start) === 2) {
+      continue;
+    }
+
+    const path: string[] = [];
+    const pathIndex = new Map<string, number>();
+    let curr: string | null = start;
+
+    while (curr !== null) {
+      const st = state.get(curr) ?? 0;
+      if (st === 2) break;
+      if (st === 1) {
+        const cycleStart = pathIndex.get(curr) ?? 0;
+        const cycle = [...path.slice(cycleStart), curr].join(' -> ');
+        const msg = `Circular parameter replacement chain detected: ${cycle}.`;
+        return {
+          valid: false,
+          fieldErrors: { replacementParameter: msg },
+          summaryError: msg,
+        };
+      }
+
+      state.set(curr, 1);
+      pathIndex.set(curr, path.length);
+      path.push(curr);
+
+      const nxt: string | null = adj.get(curr) ?? null;
+      if (nxt === null) {
+        const terminalParam = byId.get(curr);
+        if (terminalParam?.deprecated) {
+          const chain = path.join(' -> ');
+          const msg =
+            curr === sourceParam.id && candidateDeprecated && candidateReplacement === null
+              ? `Other deprecated parameter(s) reference '${sourceParam.id}' as a replacement (${chain}). Assign an active replacement before deprecating.`
+              : `Invalid replacement chain (${chain}): terminal target '${curr}' is deprecated without an active replacement.`;
+          return {
+            valid: false,
+            fieldErrors: {
+              replacementParameter: msg,
+            },
+            summaryError: msg,
+          };
+        }
+      } else if (!byId.has(nxt)) {
+        const msg = `Replacement target '${nxt}' does not exist in this model.`;
+        return {
+          valid: false,
+          fieldErrors: { replacementParameter: msg },
+          summaryError: msg,
+        };
+      }
+
+      curr = nxt;
+    }
+
+    for (const node of path) {
+      state.set(node, 2);
+    }
+  }
+
+  return {
+    valid: true,
+    fieldErrors: {},
+    summaryError: null,
+  };
+}
+
+export function getReplacementParameterCandidates(
+  sourceParam: ParameterSchema,
+  allParameters: readonly ParameterSchema[]
+): ReplacementParameterCandidate[] {
+  const candidates: ReplacementParameterCandidate[] = [];
+  for (const target of allParameters) {
+    if (target.id === sourceParam.id) {
+      continue;
+    }
+    const compat = checkReplacementCompatibility(sourceParam, target);
+    if (!compat.compatible) {
+      candidates.push({
+        parameter: target,
+        compatible: false,
+        reason: compat.reason,
+      });
+      continue;
+    }
+
+    const graphCheck = validateHypotheticalReplacementGraph(
+      sourceParam,
+      true,
+      target.id,
+      allParameters
+    );
+    candidates.push({
+      parameter: target,
+      compatible: graphCheck.valid,
+      reason: graphCheck.valid ? null : graphCheck.summaryError,
+    });
+  }
+
+  candidates.sort((a, b) => {
+    const labelA = (a.parameter.label || a.parameter.id).toLowerCase();
+    const labelB = (b.parameter.label || b.parameter.id).toLowerCase();
+    if (labelA !== labelB) return labelA.localeCompare(labelB);
+    return a.parameter.id.localeCompare(b.parameter.id);
+  });
+
+  return candidates;
+}
+
+export function getCompatibleReplacementParameters(
+  sourceParam: ParameterSchema,
+  allParameters: readonly ParameterSchema[]
+): ParameterSchema[] {
+  return getReplacementParameterCandidates(sourceParam, allParameters)
+    .filter((entry) => entry.compatible)
+    .map((entry) => entry.parameter);
+}
+
+export function validateDraftParameterLifecycleForm(
+  param: ParameterSchema,
+  values: DraftParameterLifecycleValues,
+  allParameters: readonly ParameterSchema[]
+): DraftParameterLifecycleValidationResult {
+  const deprecated = Boolean(values.deprecated);
+  const rawReplacement =
+    typeof values.replacementParameter === 'string' &&
+    values.replacementParameter.trim().length > 0
+      ? values.replacementParameter.trim()
+      : null;
+
+  const check = validateHypotheticalReplacementGraph(
+    param,
+    deprecated,
+    rawReplacement,
+    allParameters
+  );
+
+  return {
+    valid: check.valid,
+    normalized: {
+      deprecated,
+      replacementParameter: deprecated ? rawReplacement : null,
+    },
+    fieldErrors: check.fieldErrors,
+    summaryError: check.summaryError,
+  };
+}
+
+export function buildUpdateDraftParameterLifecyclePayload(
+  param: ParameterSchema,
+  values: DraftParameterLifecycleValues,
+  allParameters: readonly ParameterSchema[],
+  expectedModelRevision: string | null | undefined
+): UpdateDraftParameterLifecycleRequest {
+  const revision =
+    typeof expectedModelRevision === 'string' ? expectedModelRevision.trim() : '';
+  if (!revision) {
+    throw new Error(
+      'Model revision token is missing. Reload the draft before updating parameter lifecycle.'
+    );
+  }
+  const validation = validateDraftParameterLifecycleForm(param, values, allParameters);
+  if (!validation.valid) {
+    throw new Error(validation.summaryError || 'Parameter lifecycle settings are invalid.');
+  }
+  if (!hasDraftParameterLifecycleChanges(param, validation.normalized)) {
+    throw new Error('No parameter lifecycle changes to save.');
+  }
+  return {
+    expectedModelRevision: revision,
+    changes: {
+      deprecated: validation.normalized.deprecated,
+      replacementParameter: validation.normalized.deprecated
+        ? validation.normalized.replacementParameter
+        : null,
+    },
+  };
+}
+
+export function createDraftParameterLifecycleConflict(
+  err: DraftParameterApiError,
+  localValues: DraftParameterLifecycleValues
+): DraftParameterLifecycleConflict {
+  const currentMetadata = err.currentMetadata ?? null;
+  const currentModelRevision =
+    (typeof err.currentModelRevision === 'string' && err.currentModelRevision.trim()
+      ? err.currentModelRevision.trim()
+      : null) ??
+    (typeof err.currentRevision === 'string' && err.currentRevision.trim()
+      ? err.currentRevision.trim()
+      : null) ??
+    (typeof currentMetadata?.modelRevision === 'string' &&
+    currentMetadata.modelRevision.trim()
+      ? currentMetadata.modelRevision.trim()
+      : null);
+
+  return {
+    message:
+      err.message ||
+      'Draft was modified since you loaded it. Review the latest lifecycle settings, then reload or retry with your edits.',
+    currentModelRevision,
+    currentMetadata,
+    currentParameter: err.currentParameter ?? null,
+    localValues: {
+      deprecated: Boolean(localValues.deprecated),
+      replacementParameter: localValues.deprecated
+        ? localValues.replacementParameter ?? null
+        : null,
+    },
+  };
 }

@@ -197,6 +197,14 @@ export function buildModelGenerationRequest(
     resolution: resolvedResolution,
     values: scopedValues,
   };
+  if (
+    typeof matchingDetail.geometryConfigRevision === 'string' &&
+    matchingDetail.geometryConfigRevision.trim().length > 0 &&
+    (matchingDetail.origin === 'user-defined' ||
+      matchingDetail.modelId !== DEFAULT_SCULPT_MODEL_ID)
+  ) {
+    req.geometryConfigRevision = matchingDetail.geometryConfigRevision.trim();
+  }
 
   if (components && components.length > 0) {
     req.components = components;
@@ -224,7 +232,7 @@ export function buildGenerationCacheKey(req: ModelGenerationRequest): string {
   for (const key of Object.keys(req.values).sort()) {
     sortedValues[key] = req.values[key];
   }
-  return JSON.stringify({
+  const keyPayload: Record<string, unknown> = {
     modelId: req.modelId,
     resolution: req.resolution,
     components: req.components ?? null,
@@ -233,7 +241,14 @@ export function buildGenerationCacheKey(req: ModelGenerationRequest): string {
     lipColor: req.lipColor ?? null,
     lipIntensity: req.lipIntensity ?? null,
     skinTone: req.skinTone ?? null,
-  });
+  };
+  if (
+    typeof req.geometryConfigRevision === 'string' &&
+    req.geometryConfigRevision.trim().length > 0
+  ) {
+    keyPayload.geometryConfigRevision = req.geometryConfigRevision.trim();
+  }
+  return JSON.stringify(keyPayload);
 }
 
 /**
